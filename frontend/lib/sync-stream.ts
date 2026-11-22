@@ -2,7 +2,8 @@
  * SSE 流读取：用 fetch 而非 EventSource，以便附带 Authorization Bearer 头。
  */
 
-import { getToken, notifyUnauthorized } from "@/lib/api"
+import { getToken, notifyAccessDenied, notifyUnauthorized } from "@/lib/api"
+import { getAccessHeaders } from "@/lib/access-tracking"
 
 export type ProgressStage =
   | "captcha"
@@ -39,6 +40,7 @@ async function streamSSE(
     method: "POST",
     headers: {
       Accept: "text/event-stream",
+      ...await getAccessHeaders(path),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
     signal,
@@ -50,6 +52,11 @@ async function streamSSE(
   }
   if (!res.ok) {
     const body = await res.text().catch(() => "")
+    if (res.status === 403) {
+      try {
+        if ((JSON.parse(body) as { code?: string }).code === "access_denied") notifyAccessDenied()
+      } catch { /* not an access-policy response */ }
+    }
     throw new Error(`${path} 请求失败 (${res.status}): ${body || res.statusText}`)
   }
   if (!res.body) {

@@ -8,9 +8,26 @@
  *   - 401 时触发 onUnauthorized，让上层清空 state、回到登录页
  */
 
+import { getAccessHeaders, isSameOriginRequest } from "@/lib/access-tracking"
+
 const TOKEN_KEY = "uh_token"
 
 let unauthorizedHandler: (() => void) | null = null
+let accessDeniedHandler: (() => void) | null = null
+
+export function setAccessDeniedHandler(fn: (() => void) | null) {
+  accessDeniedHandler = fn
+}
+
+export function notifyAccessDenied() {
+  setToken(null)
+  accessDeniedHandler?.()
+}
+
+export function isAccessDenied(error: unknown): boolean {
+  const value = error as { status?: number; body?: { code?: string } } | null
+  return value?.status === 403 && value?.body?.code === "access_denied"
+}
 
 export function setUnauthorizedHandler(fn: (() => void) | null) {
   unauthorizedHandler = fn
@@ -72,9 +89,10 @@ export async function apiFetch<T = unknown>(
     headers.set("Content-Type", "application/json")
   }
   const token = getToken()
-  if (token && !headers.has("Authorization")) {
+  if (token && isSameOriginRequest(url) && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`)
   }
+  for (const [key, value] of Object.entries(await getAccessHeaders(url))) headers.set(key, value)
 
   const requestOptions = { ...options, headers }
   let res: Response
@@ -100,6 +118,10 @@ export async function apiFetch<T = unknown>(
     } catch {
       body = text
     }
+  }
+
+  if (res.status === 403 && (body as { code?: string } | undefined)?.code === "access_denied") {
+    notifyAccessDenied()
   }
 
   if (!res.ok) {

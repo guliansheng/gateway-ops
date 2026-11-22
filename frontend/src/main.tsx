@@ -1,6 +1,6 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { BrowserRouter, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import '@fontsource-variable/geist'
 import '@fontsource-variable/geist-mono'
 import { ThemeProvider } from '@/components/theme-provider'
@@ -12,6 +12,7 @@ import { AppShell } from '@/components/app-shell'
 import { Toaster } from '@/components/ui/sonner'
 import DashboardPage from '@/app/page'
 import SettingsPage from '@/app/settings-page'
+import { PublicAccessReporter } from '@/components/access-page-reporter'
 import ChannelsPage from '@/app/channels-page'
 import CaptchaPage from '@/app/captcha-page'
 import NotificationsPage from '@/app/notifications-page'
@@ -47,6 +48,7 @@ createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ThemeProvider attribute="class" defaultTheme="light" enableSystem disableTransitionOnChange>
       <BrowserRouter>
+        <PublicAccessReporter />
         <Routes>
           <Route path="public/relay-monitor/:stationID" element={<PublicRelayMonitorPage />} />
           <Route path="public/model-pricing/:stationID" element={<PublicModelPricingPage />} />
@@ -58,6 +60,8 @@ createRoot(document.getElementById('root')!).render(
             <Route path="captcha" element={<CaptchaPage />} />
             <Route path="notifications" element={<NotificationsPage />} />
             <Route path="settings" element={<SettingsPage />} />
+            <Route path="settings/access" element={<Navigate to="/settings" replace />} />
+            <Route path="login" element={<Navigate to="/" replace />} />
             <Route path="relay-stations" element={<RelayStationsPage />} />
             <Route path="operations/costs" element={<OperationsCostsPage />} />
             <Route path="operations/local-pool" element={<LocalPoolPage />} />

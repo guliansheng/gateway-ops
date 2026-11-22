@@ -11,11 +11,13 @@ import {
 } from "react"
 import {
   apiFetch,
+  isAccessDenied,
+  setAccessDeniedHandler,
   setToken,
   setUnauthorizedHandler,
 } from "@/lib/api"
 
-type AuthStatus = "loading" | "anonymous" | "authenticated"
+type AuthStatus = "loading" | "anonymous" | "authenticated" | "blocked"
 
 interface AuthContextValue {
   status: AuthStatus
@@ -63,12 +65,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setUsername(me.username)
         setStatus("authenticated")
       })
-      .catch(() => {
+      .catch((error: unknown) => {
         if (cancelled) return
-        // me 失败：本地 token（如果有）已失效；显示登录页
+        // Access-policy denial is not an expired session and must not mount login.
         setToken(null)
         setUsername(null)
-        setStatus("anonymous")
+        setStatus(isAccessDenied(error) ? "blocked" : "anonymous")
       })
     return () => {
       cancelled = true
@@ -82,7 +84,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUsername(null)
       setStatus("anonymous")
     })
-    return () => setUnauthorizedHandler(null)
+    setAccessDeniedHandler(() => {
+      setUsername(null)
+      setAuthDisabled(false)
+      setStatus("blocked")
+    })
+    return () => {
+      setUnauthorizedHandler(null)
+      setAccessDeniedHandler(null)
+    }
   }, [])
 
   const login = useCallback(async (u: string, p: string) => {

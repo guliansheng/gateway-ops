@@ -38,8 +38,8 @@ export function SecuritySettingsCard() {
     } finally { setSaving(false) }
   }
 
-  return <Card className="border border-border shadow-none md:col-span-2">
-    <CardHeader className="pb-2"><CardTitle className="flex items-center gap-2 text-base font-semibold"><ShieldCheck className="size-4" />公开页面 iframe 放行策略</CardTitle></CardHeader>
+  return <Card className="border border-border shadow-none">
+    <CardHeader className="gap-2 pb-3"><CardTitle className="flex items-center gap-2 text-base font-semibold"><ShieldCheck className="size-4 text-brand" />公开页面 iframe 放行策略</CardTitle></CardHeader>
     <CardContent className="space-y-3 text-sm">
       <p className="text-xs leading-5 text-muted-foreground">仅放行公开监控、模型价格、服务状态及帮助页；后台、登录页和管理 API 始终禁止嵌入。这不会授予跨域读取 API 的权限。</p>
       <label htmlFor="public-frame-origins" className="block space-y-2"><span className="text-xs font-medium">允许嵌入的来源（每行一个完整 HTTPS 域名，最多 20 个）</span><Textarea id="public-frame-origins" value={origins} onChange={(event) => setOrigins(event.target.value)} disabled={!loaded || saving} placeholder="https://qidian7.top" className="min-h-28 font-mono text-xs" maxLength={5120} /><span className="block text-[11px] leading-5 text-muted-foreground">不允许通配符、路径、查询参数或 HTTP。子域名和非默认端口需要单独添加；清空后保存将禁止所有嵌入。多层 iframe 的每一层来源都必须在白名单中。</span></label>

@@ -151,11 +151,13 @@ func main() {
 	router.Use(gin.Recovery())
 	// 信任代理决定 Gin 从哪里取客户端 IP：登录限流按 IP 计数依赖它。
 	// 默认只信任回环与私有网段，避免外部直接伪造 X-Forwarded-For 绕过限流。
+	// Always apply the configured list, including an empty list. Gin otherwise
+	// trusts every proxy by default, making spoofed forwarding headers effective.
+	if err := router.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
+		log.Error("set trusted proxies failed", "err", err)
+		os.Exit(1)
+	}
 	if len(cfg.Server.TrustedProxies) > 0 {
-		if err := router.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
-			log.Error("set trusted proxies failed", "err", err)
-			os.Exit(1)
-		}
 		log.Info("trusted proxies configured", "count", len(cfg.Server.TrustedProxies))
 	} else {
 		log.Warn("no trusted proxies configured; client IP will be the direct peer address")
@@ -171,7 +173,7 @@ func main() {
 		log.Info("no embedded frontend, run vite dev server separately for UI")
 	}
 
-	api.Register(router, &api.Deps{
+	accessSecurity := api.Register(router, &api.Deps{
 		DB:            db,
 		Cipher:        cipher,
 		Auth:          authSvc,
@@ -219,6 +221,11 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Error("http shutdown error", "err", err)
+	}
+	auditCtx, auditCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer auditCancel()
+	if err := accessSecurity.Close(auditCtx); err != nil {
+		log.Error("access audit shutdown error", "err", err)
 	}
 	log.Info("bye")
 }

@@ -39,6 +39,7 @@ func login(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, err)
 		return
 	}
+	noteAccessLogin(c, in.Username)
 	ip := c.ClientIP()
 	token, exp, err := d.Auth.Login(ip, in.Username, in.Password)
 	if err != nil {
@@ -64,6 +65,7 @@ func login(c *gin.Context, d *Deps) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": err.Error()})
 		return
 	}
+	c.Set("authSubject", d.Auth.Username())
 	c.JSON(http.StatusOK, gin.H{
 		"data": gin.H{
 			"token":      token,

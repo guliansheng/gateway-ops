@@ -76,7 +76,7 @@ export function MonitorHeader() {
     { to: "/settings", label: "安全与运行设置", icon: Settings2 },
   ]
   const systemActive = ["/captcha", "/notifications", "/settings"].some((path) => location.pathname.startsWith(path))
-  const isPathActive = (to: string, end = false) => end ? location.pathname === to : location.pathname.startsWith(to)
+  const isPathActive = (to: string, end = false) => end || to === "/settings" ? location.pathname === to : location.pathname.startsWith(to)
 
   return (
     <header className="sticky top-0 z-20 border-b border-border bg-background/95 backdrop-blur-sm">

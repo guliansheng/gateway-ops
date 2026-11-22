@@ -22,6 +22,10 @@ func TestRegisterExposesUserChargeRoutes(t *testing.T) {
 		"PUT /api/relay-stations/:id/accounts/user-charge-excluded": false,
 		"GET /api/dashboard/unlinked-accounts":                      false,
 		"PUT /api/relay-stations/:id/dynamic-monitor":               false,
+		"GET /api/access-settings":                                  false,
+		"PUT /api/access-settings":                                  false,
+		"GET /api/access-logs":                                      false,
+		"GET /api/access-warnings":                                  false,
 	}
 	for _, route := range engine.Routes() {
 		key := route.Method + " " + route.Path
