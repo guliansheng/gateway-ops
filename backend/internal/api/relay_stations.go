@@ -33,6 +33,7 @@ func registerRelayStations(g *gin.RouterGroup, d *Deps) {
 	gp.GET("/:id/user-risk-config", func(c *gin.Context) { relayStationUserRiskConfig(c, d) })
 	gp.PUT("/:id/user-risk-config", func(c *gin.Context) { updateRelayStationUserRiskConfig(c, d) })
 	gp.GET("/:id/user-risk-auto-disable-logs", func(c *gin.Context) { relayStationUserRiskAutoDisableLogs(c, d) })
+	gp.GET("/:id/user-risk-auto-disable-associations/preview", func(c *gin.Context) { relayStationUserRiskAutoDisableAssociationsPreview(c, d) })
 	gp.POST("/:id/users/batch-limits", func(c *gin.Context) { updateRelayStationUserLimits(c, d) })
 	gp.POST("/:id/users/batch-delete", func(c *gin.Context) { deleteRelayStationUsers(c, d) })
 	gp.POST("/:id/accounts/batch-clone", func(c *gin.Context) { batchCloneRelayAccounts(c, d) })
@@ -459,57 +460,254 @@ func updateRelayStationUserRiskConfig(c *gin.Context, d *Deps) {
 }
 
 type relayUserAutoDisableLogView struct {
-	ID          uint                   `json:"id"`
-	UserID      int64                  `json:"user_id"`
-	Email       string                 `json:"email"`
-	Username    string                 `json:"username,omitempty"`
-	RiskScore   int                    `json:"risk_score"`
-	Threshold   int                    `json:"threshold"`
-	Reasons     []relay.UserRiskReason `json:"reasons"`
-	TriggeredAt time.Time              `json:"triggered_at"`
+	ID                  uint                          `json:"id"`
+	UserID              int64                         `json:"user_id"`
+	Email               string                        `json:"email"`
+	Username            string                        `json:"username,omitempty"`
+	RegistrationIP      string                        `json:"registration_ip,omitempty"`
+	AssociationEvidence relay.UserAssociationEvidence `json:"association_evidence"`
+	RiskScore           int                           `json:"risk_score"`
+	Threshold           int                           `json:"threshold"`
+	Reasons             []relay.UserRiskReason        `json:"reasons"`
+	ReasonsUnavailable  bool                          `json:"reasons_unavailable,omitempty"`
+	TriggeredAt         time.Time                     `json:"triggered_at"`
 }
 
 func relayStationUserRiskAutoDisableLogs(c *gin.Context, d *Deps) {
+	relayStationUserRiskAutoDisableLogsInternal(c, d, false)
+}
+
+func relayStationUserRiskAutoDisableAssociationsPreview(c *gin.Context, d *Deps) {
+	relayStationUserRiskAutoDisableLogsInternal(c, d, true)
+}
+
+// History reads local records only. Preview is an explicit bounded read-only
+// operation; neither path evaluates risk or writes snapshots or cache.
+func relayStationUserRiskAutoDisableLogsInternal(c *gin.Context, d *Deps, preview bool) {
 	id, err := uintParam(c, "id")
-	if err != nil {
-		fail(c, http.StatusBadRequest, err)
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_STATION_ID", "error": "无效的站点标识"})
 		return
 	}
 	limit := 100
 	if raw := c.Query("limit"); raw != "" {
 		limit, err = strconv.Atoi(raw)
-		if err != nil || limit < 1 {
-			fail(c, http.StatusBadRequest, errors.New("limit 必须是正整数"))
+		if err != nil || limit < 1 || limit > 200 {
+			c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_LIMIT", "error": "limit 必须是 1 到 200 的正整数"})
 			return
 		}
 	}
-	config, err := d.Relay.UserRiskConfig(id)
+	readFailure := gin.H{"code": "HISTORY_READ_FAILED", "error": "无法读取历史记录"}
+	if preview {
+		readFailure = gin.H{"code": "PREVIEW_READ_FAILED", "error": "无法读取预演数据"}
+	}
+	ctx := c.Request.Context()
+	cursor := c.Query("cursor")
+	page, rawConfig, err := d.RelayStations.ReadUserAutoDisableHistory(ctx, id, limit, cursor, preview)
 	if err != nil {
-		fail(c, http.StatusNotFound, err)
+		switch {
+		case errors.Is(err, storage.ErrUserRiskHistoryStationNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"code": "STATION_NOT_FOUND", "error": "站点不存在"})
+		case errors.Is(err, storage.ErrInvalidUserAutoDisableCursor):
+			c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_HISTORY_CURSOR", "error": "无效的历史游标"})
+		default:
+			c.JSON(http.StatusInternalServerError, readFailure)
+		}
 		return
 	}
-	logs, err := d.RelayStations.ListUserAutoDisableLogs(id, limit)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, err)
-		return
-	}
-	items := make([]relayUserAutoDisableLogView, 0, len(logs))
-	for _, item := range logs {
-		reasons := make([]relay.UserRiskReason, 0)
-		if strings.TrimSpace(item.ReasonsJSON) != "" {
-			if err := json.Unmarshal([]byte(item.ReasonsJSON), &reasons); err != nil {
-				fail(c, http.StatusInternalServerError, fmt.Errorf("解码用户 %d 的自动禁用原因失败: %w", item.UserID, err))
-				return
-			}
+	items := make([]relayUserAutoDisableLogView, 0, len(page.Items))
+	associationDataComplete := true
+	for _, item := range page.Items {
+		evidence, reasons, reasonsValid := relay.UserAutoDisableLogSnapshots(item)
+		registrationIP := ""
+		if evidence.Registration != nil {
+			registrationIP = evidence.Registration.IP
+		}
+		if evidence.Registration == nil || evidence.Status == "partial" || evidence.Status == "unavailable" {
+			associationDataComplete = false
 		}
 		items = append(items, relayUserAutoDisableLogView{
 			ID: item.ID, UserID: item.UserID, Email: item.Email, Username: item.Username,
-			RiskScore: item.RiskScore, Threshold: item.Threshold, Reasons: reasons, TriggeredAt: item.TriggeredAt,
+			RegistrationIP: registrationIP, AssociationEvidence: evidence,
+			RiskScore: item.RiskScore, Threshold: item.Threshold, Reasons: reasons, ReasonsUnavailable: !reasonsValid, TriggeredAt: item.TriggeredAt,
 		})
 	}
+	if preview {
+		// No verified registration subject is available to add edges. Report
+		// saved associations without using cache rows or contacting the station.
+		matches := d.Relay.PreviewRegistrationAssociations(ctx, id, page.Items)
+		result := redactedAssociationPreview(items, page, matches)
+		countMatches := !page.HasMore && cursor == "" && int64(len(page.Items)) == page.Total
+		result["history_count_matches_total"] = countMatches
+		result["history_consistency_verified"] = true
+		result["history_consistency_scope"] = "request"
+		result["history_incomplete"] = !countMatches
+		result["loaded_association_data_complete"] = len(items) == 0
+		result["association_data_complete"] = countMatches && len(items) == 0
+		result["registration_verification_available"] = false
+		result["scope"] = "bounded_history"
+		c.JSON(http.StatusOK, gin.H{"data": result})
+		return
+	}
+	config := relay.ParseUserRiskConfig(rawConfig)
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
 		"logs": items, "config": config, "examples": relay.UserRiskExamples(config),
+		"association_data_complete": associationDataComplete,
+		"total":                     page.Total, "has_more": page.HasMore, "next_cursor": page.NextCursor,
+		"history_kind": "auto_disable_success", "history_incomplete": page.HasMore,
+		// COUNT and page queries are separate statements, and subsequent pages
+		// are separate requests; even a single page has no snapshot guarantee.
+		"history_consistency_verified": false,
 	}})
+}
+
+// redactedAssociationPreview reports saved associations using only safe
+// identifiers and aggregate counts. Current sources cannot add any edges.
+func redactedAssociationPreview(items []relayUserAutoDisableLogView, page storage.RelayUserAutoDisableLogPage, matches map[uint]relay.AssociationPreviewMatch) gin.H {
+	records := make([]gin.H, 0, len(items))
+	counts := map[string]int{"confirmed": 0, "already_confirmed": 0, "not_checked": 0, "no_current_user": 0, "ambiguous": 0, "missing_detail": 0, "timeout": 0, "incomplete": 0}
+	for _, item := range items {
+		evidence := item.AssociationEvidence
+		outcome, kind := "missing_detail", "none"
+		refsByKind := make(map[string][]int64)
+		for _, source := range evidence.Sources {
+			if source.Status != "confirmed" {
+				continue
+			}
+			sourceKind := ""
+			switch source.Kind {
+			case "registration_audit":
+				sourceKind, kind = "audit_log_detail", "audit_log_detail"
+				outcome = "already_confirmed"
+			case "same_ip_concurrent":
+				sourceKind = "usage_overlap"
+				if outcome == "missing_detail" {
+					outcome, kind = "already_confirmed", sourceKind
+				}
+			case "legacy_snapshot":
+				sourceKind = "legacy_snapshot"
+				if outcome == "missing_detail" {
+					outcome, kind = "already_confirmed", sourceKind
+				}
+			default:
+				continue
+			}
+			if _, exists := refsByKind[sourceKind]; !exists {
+				refsByKind[sourceKind] = []int64{}
+			}
+			for _, ref := range source.ReferenceIDs {
+				if ref > 0 {
+					refsByKind[sourceKind] = append(refsByKind[sourceKind], ref)
+				}
+			}
+		}
+		if match, ok := matches[item.ID]; ok && outcome == "missing_detail" {
+			// A historical cache hit is evidence about the past, not proof that
+			// the user exists or remains unique today.
+			outcome = match.Outcome
+		} else if outcome == "missing_detail" && (evidence.Status == "partial" || evidence.Status == "unavailable" || (evidence.Status == "legacy" && evidence.Registration == nil)) {
+			outcome = "incomplete"
+		}
+		counts[outcome]++
+		// The legacy single-source fields contain only IDs of source_kind;
+		// clients needing all references can use the typed sources array.
+		typedSources := make([]gin.H, 0, len(refsByKind))
+		for _, entry := range []struct{ kind, referenceType string }{{"audit_log_detail", "audit_log_id"}, {"usage_overlap", "user_id"}, {"legacy_snapshot", "none"}} {
+			if ids, ok := refsByKind[entry.kind]; ok {
+				typedSources = append(typedSources, gin.H{"kind": entry.kind, "reference_type": entry.referenceType, "reference_ids": ids})
+			}
+		}
+		refs := refsByKind[kind]
+		if refs == nil {
+			refs = []int64{}
+		}
+		record := gin.H{"log_id": item.ID, "user_id": item.UserID, "outcome": outcome, "source_kind": kind, "source_reference_ids": refs, "sources": typedSources, "would_write": false}
+		if match, ok := matches[item.ID]; ok {
+			record["registration_outcome"] = match.Outcome
+			if match.Outcome == "not_checked" {
+				record["registration_reason"] = "identity_unproven"
+			}
+		}
+		records = append(records, record)
+	}
+	groups := associationPreviewGroups(items)
+	return gin.H{
+		"mode": "dry-run", "writes": 0, "scanned_logs": len(items), "records": records,
+		"counts": counts, "groups_before": groups, "groups_after": groups, "expected_group_changes": 0,
+		"expected_group_changes_unit": "pairwise_group_merges", "group_statistics_scope": "loaded_records_only", "group_partition_monotonic": true,
+		"total": page.Total, "has_more": page.HasMore, "next_cursor": page.NextCursor,
+		"source": "local_snapshots",
+	}
+}
+
+func associationPreviewSourceConfirmed(e relay.UserAssociationEvidence, kind string) bool {
+	for _, source := range e.Sources {
+		if source.Kind == kind && source.Status == "confirmed" {
+			return true
+		}
+	}
+	return false
+}
+
+// associationPreviewGroups computes only aggregate sizes; internal IP keys are
+// never included in the response. Each saved log is counted exactly once.
+func associationPreviewGroups(items []relayUserAutoDisableLogView) gin.H {
+	parents := make([]int, len(items))
+	for i := range parents {
+		parents[i] = i
+	}
+	var root func(int) int
+	root = func(i int) int {
+		if parents[i] != i {
+			parents[i] = root(parents[i])
+		}
+		return parents[i]
+	}
+	owners := make(map[string]int)
+	join := func(i int, key string) {
+		if previous, ok := owners[key]; ok {
+			parents[root(i)] = root(previous)
+		} else {
+			owners[key] = i
+		}
+	}
+	validUserID := func(id int64) bool { return id > 0 && id <= 9007199254740991 }
+	for i, item := range items {
+		e := item.AssociationEvidence
+		if validUserID(item.UserID) {
+			join(i, "user:"+strconv.FormatInt(item.UserID, 10))
+			if e.Status == "legacy" || associationPreviewSourceConfirmed(e, "same_ip_concurrent") {
+				for _, userID := range e.ConcurrentUserIDs {
+					if validUserID(userID) && userID != item.UserID {
+						join(i, "user:"+strconv.FormatInt(userID, 10))
+					}
+				}
+			}
+		}
+		if e.Registration != nil && strings.TrimSpace(e.Registration.IP) != "" && (e.Status == "legacy" || associationPreviewSourceConfirmed(e, "registration_audit")) {
+			join(i, "registration:"+strings.TrimSpace(e.Registration.IP))
+		}
+	}
+	sizes := make(map[int]int)
+	accounts := make(map[int]map[int64]struct{})
+	for i, item := range items {
+		key := root(i)
+		sizes[key]++
+		if accounts[key] == nil {
+			accounts[key] = make(map[int64]struct{})
+		}
+		if validUserID(item.UserID) {
+			accounts[key][item.UserID] = struct{}{}
+		}
+	}
+	recordHistogram := make(map[string]int)
+	accountHistogram := make(map[string]int)
+	for key, size := range sizes {
+		recordHistogram[strconv.Itoa(size)]++
+		accountHistogram[strconv.Itoa(len(accounts[key]))]++
+	}
+	// size_histogram is retained for compatibility and counts saved records.
+	return gin.H{"count": len(sizes), "size_histogram": recordHistogram, "size_histogram_unit": "history_records", "record_count_histogram": recordHistogram, "account_count_histogram": accountHistogram}
 }
 
 func updateRelayDynamicMonitor(c *gin.Context, d *Deps) {

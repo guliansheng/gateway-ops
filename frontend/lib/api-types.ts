@@ -506,6 +506,7 @@ export interface UserRiskConfig {
   same_user_multi_ip_min_ips: number
   auto_disable_enabled: boolean
   auto_disable_threshold: number
+  auto_disable_whitelist_user_ids: number[]
 }
 
 export interface UserRiskExample {
@@ -531,6 +532,29 @@ export interface UserRiskReason {
   increment_score?: number
   score: number
   calculation: string
+  /** 同注册 IP 风险命中时保存的关联证据，旧记录可能缺失。 */
+  registration_ip?: string
+  /** 同 IP 并发时已确认关联的其他用户 ID，不代表这些用户已被封禁。 */
+  related_user_ids?: number[]
+}
+
+export interface UserAssociationEvidenceSource {
+  kind: string
+  status: string
+  reference_ids?: number[]
+  window_seconds?: number
+}
+
+export interface UserAssociationEvidence {
+  version: number
+  status: "complete" | "none" | "partial" | "unavailable" | "legacy" | string
+  registration?: {
+    ip: string
+    audit_log_ids?: number[]
+    match_method: string
+  }
+  concurrent_user_ids?: number[]
+  sources?: UserAssociationEvidenceSource[]
 }
 
 export interface RelayUserAutoDisableLog {
@@ -541,13 +565,30 @@ export interface RelayUserAutoDisableLog {
   risk_score: number
   threshold: number
   reasons: UserRiskReason[]
+  /** 成功记录仍可读取，但原有计分明细无法解析。 */
+  reasons_unavailable?: boolean
   triggered_at: string
+  /** 触发时保存的关联证据投影；当前历史读取不会从审计缓存补建关联。 */
+  registration_ip?: string
+  association_evidence?: UserAssociationEvidence
 }
 
 export interface RelayUserAutoDisableLogResponse {
   logs: RelayUserAutoDisableLog[]
   config: UserRiskConfig
   examples: UserRiskExample[]
+  /** 历史关联信息查询失败不影响成功封禁记录的读取。 */
+  association_data_complete?: boolean
+  total?: number
+  has_more?: boolean
+  next_cursor?: string
+  history_kind?: "auto_disable_success" | string
+  /** 当前页之后仍有记录；客户端汇总后也可标识读取异常或截断。 */
+  history_incomplete?: boolean
+  /** 是否证明所有读取来自同一个历史快照；缺失时不得当作已验证。 */
+  history_consistency_verified?: boolean
+  preview?: boolean
+  writes?: number
 }
 
 export interface RelayUserBalanceHistoryItem {

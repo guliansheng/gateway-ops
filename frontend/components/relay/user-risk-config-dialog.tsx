@@ -7,10 +7,12 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
+import { Textarea } from "@/components/ui/textarea"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { apiFetch } from "@/lib/api"
 import type { RelayUserRiskConfigResponse, UserRiskConfig, UserRiskExample } from "@/lib/api-types"
+import { formatUserRiskWhitelist, parseUserRiskWhitelist } from "@/lib/user-risk-whitelist"
 import { cn } from "@/lib/utils"
 
 interface UserRiskConfigDialogProps {
@@ -37,9 +39,10 @@ type UserRiskConfigDraft = {
   same_user_multi_ip_min_ips: string
   auto_disable_enabled: boolean
   auto_disable_threshold: string
+  auto_disable_whitelist_user_ids: string
 }
 
-type NumericRiskField = Exclude<keyof UserRiskConfigDraft, "enabled" | "auto_disable_enabled">
+type NumericRiskField = Exclude<keyof UserRiskConfigDraft, "enabled" | "auto_disable_enabled" | "auto_disable_whitelist_user_ids">
 
 function toDraft(config: UserRiskConfig): UserRiskConfigDraft {
   return {
@@ -59,6 +62,7 @@ function toDraft(config: UserRiskConfig): UserRiskConfigDraft {
     same_user_multi_ip_min_ips: String(config.same_user_multi_ip_min_ips),
     auto_disable_enabled: config.auto_disable_enabled,
     auto_disable_threshold: String(config.auto_disable_threshold),
+    auto_disable_whitelist_user_ids: formatUserRiskWhitelist(config.auto_disable_whitelist_user_ids),
   }
 }
 
@@ -80,6 +84,7 @@ function toConfig(draft: UserRiskConfigDraft): UserRiskConfig {
     same_user_multi_ip_min_ips: Number(draft.same_user_multi_ip_min_ips),
     auto_disable_enabled: draft.auto_disable_enabled,
     auto_disable_threshold: Number(draft.auto_disable_threshold),
+    auto_disable_whitelist_user_ids: parseUserRiskWhitelist(draft.auto_disable_whitelist_user_ids),
   }
 }
 
@@ -192,7 +197,14 @@ export function UserRiskConfigDialog({ open, stationID, onOpenChange, onSaved }:
 
   async function save() {
     if (!draft || busy) return
-    const config = toConfig(draft)
+    let config: UserRiskConfig
+    try {
+      config = toConfig(draft)
+    } catch (cause: unknown) {
+      const message = cause instanceof Error ? cause.message : "用户白名单 ID 格式无效"
+      setError(message)
+      return
+    }
     const validationError = validateConfig(config)
     if (validationError) {
       setError(validationError)
@@ -237,11 +249,16 @@ export function UserRiskConfigDialog({ open, stationID, onOpenChange, onSaved }:
 	          <Section icon={ListChecks} title="命中阈值" description="数量达到该值时开始计基础分，超过后按递增步长加分。">
 	            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">{thresholdFields.map((field) => <NumberField key={field.key} id={`risk-${field.key}`} label={field.label} value={draft[field.key]} suffix={field.suffix} description="范围：2–20" disabled={disabled} onChange={(v) => update(field.key, v)} />)}</div>
 	          </Section>
-	          <Section icon={ShieldCheck} title="自动禁用" tone="warning" description="只在风险数据完整时执行，管理员账号不会被禁用。" action={<Switch checked={draft.auto_disable_enabled} onCheckedChange={(value) => update("auto_disable_enabled", value)} disabled={disabled} aria-label="启用自动禁用" />}>
-	            <div className="rounded-md border border-warning/25 bg-warning/5 px-3 py-2.5"><p className="text-xs font-medium text-warning">自动禁用默认关闭 / 数据不完整时跳过</p><p className="mt-1 text-[11px] leading-4 text-muted-foreground">开启后，普通活跃用户分数达到设定值才会被禁用。</p></div>
+	          <Section icon={ShieldCheck} title="自动禁用" tone="warning" description="仅核验通过的规则计入动作分；管理员、非活动账号及白名单不会被自动禁用。" action={<Switch checked={draft.auto_disable_enabled} onCheckedChange={(value) => update("auto_disable_enabled", value)} disabled={disabled} aria-label="启用自动禁用" />}>
+	            <div className="rounded-md border border-warning/25 bg-warning/5 px-3 py-2.5"><p className="text-xs font-medium text-warning">自动禁用只依据已核验规则的动作分</p><p className="mt-1 text-[11px] leading-4 text-muted-foreground">当前仅支持同站当前用户 ID 的邮箱格式规则；处置前按 ID 重新读取账号。注册身份、并发 IP 与时间语义、零使用证据未核验，相关分数仅供观察，不补足自动禁用阈值。成功历史保存实际动作分与原因；邮箱格式命中不证明机器注册或账号关联。</p></div>
 	            <NumberField id="risk-disable-threshold" label="自动禁用风险阈值" value={draft.auto_disable_threshold} suffix="分" description="范围：1–100" disabled={disabled || !draft.auto_disable_enabled} onChange={(v) => update("auto_disable_threshold", v)} />
+            <div className="rounded-md border border-border bg-muted/15 p-2.5">
+              <Label htmlFor="risk-disable-whitelist" className="text-xs font-medium">自动禁用白名单用户 ID</Label>
+              <Textarea id="risk-disable-whitelist" value={draft.auto_disable_whitelist_user_ids} onChange={(event) => update("auto_disable_whitelist_user_ids", event.target.value)} disabled={disabled} placeholder="例如：42, 108，256\n也支持空格分隔" className="mt-1.5 min-h-20 resize-y text-xs" aria-label="自动禁用白名单用户 ID" />
+              <p className="mt-1 text-[10px] leading-4 text-muted-foreground">填写当前站点用户管理中显示的上游用户 #ID；支持空格、换行、中英文逗号，保存时会去重并排序，最多 1000 个不同 ID。白名单仅免自动封禁，不停评分、不自动解封，也不影响手动禁用。自动禁用关闭时仍可编辑。</p>
+            </div>
 	          </Section>
-	          <Section icon={ListChecks} title="场景分数示例" description="示例使用当前基础分、递增步长、命中阈值和自动禁用风险阈值计算；达到阈值的数量取最小值。">
+	          <Section icon={ListChecks} title="观察分示例" description="按已保存的基础分和递增步长计算示例。使用自动禁用配置阈值作数值参照，示例仅供人工复核。">
 	            <ExamplesTable examples={response?.examples ?? []} />
 	          </Section>
 	        </> : null}

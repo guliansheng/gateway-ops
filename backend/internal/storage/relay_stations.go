@@ -1,15 +1,22 @@
 package storage
 
 import (
+	"context"
+	"database/sql"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
 // RelayStations 管理中转站配置及其同步快照。
@@ -98,6 +105,15 @@ func (r *RelayStations) SetUserRiskConfig(id uint, config string) error {
 	return r.db.Model(&RelayStation{}).Where("id = ?", id).Update("user_risk_config_json", config).Error
 }
 
+// SetUserRiskConfigIfUnchanged 保留旧客户端省略的白名单时使用条件写入，
+// 避免读取后覆盖其它请求刚保存的白名单。旧记录的 NULL 与空配置等价。
+func (r *RelayStations) SetUserRiskConfigIfUnchanged(id uint, expectedRaw, config string) (bool, error) {
+	result := r.db.Model(&RelayStation{}).
+		Where("id = ? AND COALESCE(user_risk_config_json, '') = ?", id, expectedRaw).
+		Update("user_risk_config_json", config)
+	return result.RowsAffected > 0, result.Error
+}
+
 // UserRiskConfigRaw 返回当前中转站保存的用户风险配置 JSON。
 func (r *RelayStations) UserRiskConfigRaw(id uint) (string, error) {
 	var station RelayStation
@@ -112,14 +128,225 @@ func (r *RelayStations) RecordUserAutoDisableLog(log *RelayUserAutoDisableLog) e
 	return r.db.Create(log).Error
 }
 
+const registrationAuditCacheMaxRows = 20000
+
+// ListRegistrationAuditEvidence is used only by an explicit risk-data scan.
+// The reserved audit_log_id=0 row is a scan watermark, never audit evidence.
+func (r *RelayStations) ListRegistrationAuditEvidence(ctx context.Context, stationID uint) ([]RelayRegistrationAuditEvidence, error) {
+	var rows []RelayRegistrationAuditEvidence
+	err := r.db.WithContext(ctx).Where("relay_station_id = ?", stationID).
+		Order("CASE WHEN audit_log_id = 0 THEN 0 ELSE 1 END, last_seen_at DESC, audit_log_id DESC").
+		Limit(registrationAuditCacheMaxRows + 1).Find(&rows).Error
+	return rows, err
+}
+
+// ConfirmedRegistrationAuditEvidence reads local, recently completed scans only.
+// No remote request or mutation is ever performed for history display.
+func (r *RelayStations) ConfirmedRegistrationAuditEvidence(ctx context.Context, stationID uint, userIDs []int64) ([]RelayRegistrationAuditEvidence, error) {
+	if len(userIDs) == 0 {
+		return nil, nil
+	}
+	var rows []RelayRegistrationAuditEvidence
+	err := r.db.WithContext(ctx).Where(
+		"relay_station_id = ? AND audit_log_id > 0 AND matched_user_id IN ? AND match_status = ? AND scan_complete = ?",
+		stationID, userIDs, "confirmed", true,
+	).Find(&rows).Error
+	return rows, err
+}
+
+// ReplaceRegistrationAuditEvidence atomically publishes a station-scoped scan.
+// A locked watermark prevents an older scan overwriting a newer one. Scan
+// completeness controls cache reuse, not the lifetime of already confirmed
+// historical facts. Rows contain only a keyed email fingerprint, never an email
+// or request body.
+func (r *RelayStations) ReplaceRegistrationAuditEvidence(ctx context.Context, stationID uint, started time.Time, complete bool, rows []RelayRegistrationAuditEvidence) error {
+	if stationID == 0 || started.IsZero() {
+		return fmt.Errorf("invalid registration audit scan")
+	}
+	seen := make(map[int64]struct{}, len(rows))
+	for i := range rows {
+		if rows[i].AuditLogID <= 0 || (rows[i].RelayStationID != 0 && rows[i].RelayStationID != stationID) {
+			return fmt.Errorf("invalid registration audit projection")
+		}
+		if _, ok := seen[rows[i].AuditLogID]; ok {
+			return fmt.Errorf("duplicate registration audit projection")
+		}
+		seen[rows[i].AuditLogID] = struct{}{}
+		rows[i].RelayStationID = stationID
+		rows[i].LastSeenAt = started
+		rows[i].ScanComplete = complete
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var station RelayStation
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id").First(&station, stationID).Error; err != nil {
+			return err
+		}
+		var previous RelayRegistrationAuditEvidence
+		err := tx.Where("relay_station_id = ? AND audit_log_id = 0", stationID).First(&previous).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err == nil && previous.LastSeenAt.After(started) {
+			return fmt.Errorf("registration audit scan superseded")
+		}
+		if !complete && len(rows) > 0 {
+			var confirmedIDs []int64
+			ids := make([]int64, 0, len(rows))
+			for _, row := range rows {
+				ids = append(ids, row.AuditLogID)
+			}
+			if err := tx.Model(&RelayRegistrationAuditEvidence{}).
+				Where("relay_station_id = ? AND audit_log_id IN ? AND match_status = ? AND scan_complete = ?", stationID, ids, "confirmed", true).
+				Pluck("audit_log_id", &confirmedIDs).Error; err != nil {
+				return err
+			}
+			preserve := make(map[int64]struct{}, len(confirmedIDs))
+			for _, id := range confirmedIDs {
+				preserve[id] = struct{}{}
+			}
+			filtered := rows[:0]
+			for _, row := range rows {
+				if _, ok := preserve[row.AuditLogID]; !ok {
+					filtered = append(filtered, row)
+				}
+			}
+			rows = filtered
+		}
+		watermark := RelayRegistrationAuditEvidence{RelayStationID: stationID, AuditLogID: 0, Action: "scan", AuditCreatedAt: started, MatchStatus: "scan", LastSeenAt: started, ScanComplete: complete}
+		values := append([]RelayRegistrationAuditEvidence{watermark}, rows...)
+		return tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "relay_station_id"}, {Name: "audit_log_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"action", "audit_created_at", "status_code", "client_ip", "matched_user_id", "match_status", "email_fingerprint", "scan_complete", "source_verified", "detail_fetched_at", "last_seen_at", "retry_after", "last_error_code", "updated_at"}),
+		}).CreateInBatches(&values, 250).Error
+	})
+}
+
 // ListUserAutoDisableLogs 返回当前站点最近的自动禁用记录。
 func (r *RelayStations) ListUserAutoDisableLogs(stationID uint, limit int) ([]RelayUserAutoDisableLog, error) {
+	page, err := r.ListUserAutoDisableLogsPage(stationID, limit, "")
+	return page.Items, err
+}
+
+// RelayUserAutoDisableLogPage 是稳定的历史读取窗口。游标按 triggered_at/id
+// 倒序定位，因此新增记录不会让翻页重复或跳过已有记录。
+type RelayUserAutoDisableLogPage struct {
+	Items      []RelayUserAutoDisableLog
+	Total      int64
+	HasMore    bool
+	NextCursor string
+}
+
+func encodeUserAutoDisableCursor(item RelayUserAutoDisableLog) string {
+	raw := fmt.Sprintf("%s|%d", item.TriggeredAt.UTC().Format(time.RFC3339Nano), item.ID)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+// ErrInvalidUserAutoDisableCursor distinguishes user input from database errors.
+var ErrInvalidUserAutoDisableCursor = errors.New("无效的自动禁用历史游标")
+
+func decodeUserAutoDisableCursor(raw string) (time.Time, uint, error) {
+	if len(raw) > 80 {
+		return time.Time{}, 0, ErrInvalidUserAutoDisableCursor
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return time.Time{}, 0, ErrInvalidUserAutoDisableCursor
+	}
+	parts := strings.Split(string(decoded), "|")
+	if len(parts) != 2 {
+		return time.Time{}, 0, ErrInvalidUserAutoDisableCursor
+	}
+	at, err := time.Parse(time.RFC3339Nano, parts[0])
+	if err != nil {
+		return time.Time{}, 0, ErrInvalidUserAutoDisableCursor
+	}
+	id, err := strconv.ParseInt(parts[1], 10, strconv.IntSize)
+	if err != nil || id <= 0 {
+		return time.Time{}, 0, ErrInvalidUserAutoDisableCursor
+	}
+	return at, uint(id), nil
+}
+
+func (r *RelayStations) userRiskHistoryDB(ctx context.Context) *gorm.DB {
+	// History handlers return fixed errors. Keep driver details out of SQL logs
+	// without disabling the normal access audit.
+	return r.db.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
+}
+
+func normalizeUserAutoDisablePageLimit(limit int) int {
 	if limit <= 0 || limit > 200 {
-		limit = 100
+		return 100
+	}
+	return limit
+}
+
+var ErrUserRiskHistoryStationNotFound = errors.New("站点不存在")
+
+// ReadUserAutoDisableHistory reads the station config and local history. A
+// preview takes one repeatable-read snapshot. A subsequent cursor request
+// starts a new snapshot at the supplied position.
+func (r *RelayStations) ReadUserAutoDisableHistory(ctx context.Context, stationID uint, limit int, cursor string, preview bool) (RelayUserAutoDisableLogPage, string, error) {
+	limit = normalizeUserAutoDisablePageLimit(limit)
+	if preview {
+		// Combine up to 20 ordinary pages in one bounded query.
+		const maxPages, maxRecords = 20, 2000
+		limit = min(limit*maxPages, maxRecords)
+	}
+	var station RelayStation
+	var page RelayUserAutoDisableLogPage
+	read := func(db *gorm.DB) error {
+		if err := db.Select("id", "user_risk_config_json").First(&station, stationID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrUserRiskHistoryStationNotFound
+			}
+			return err
+		}
+		var err error
+		page, err = listUserAutoDisableLogsPage(db, stationID, limit, cursor)
+		return err
+	}
+	db := r.userRiskHistoryDB(ctx)
+	var err error
+	if preview {
+		err = db.Transaction(read, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	} else {
+		err = read(db)
+	}
+	if err != nil {
+		return RelayUserAutoDisableLogPage{}, "", err
+	}
+	return page, station.UserRiskConfigJSON, nil
+}
+
+// ListUserAutoDisableLogsPage 返回本地历史，不触发远端同步或写入。
+func (r *RelayStations) ListUserAutoDisableLogsPage(stationID uint, limit int, cursor string) (RelayUserAutoDisableLogPage, error) {
+	return listUserAutoDisableLogsPage(r.userRiskHistoryDB(context.Background()), stationID, normalizeUserAutoDisablePageLimit(limit), cursor)
+}
+
+func listUserAutoDisableLogsPage(db *gorm.DB, stationID uint, limit int, cursor string) (RelayUserAutoDisableLogPage, error) {
+	query := db.Where("relay_station_id = ?", stationID)
+	if cursor != "" {
+		at, id, err := decodeUserAutoDisableCursor(cursor)
+		if err != nil {
+			return RelayUserAutoDisableLogPage{}, err
+		}
+		query = query.Where("(triggered_at < ?) OR (triggered_at = ? AND id < ?)", at, at, id)
+	}
+	var total int64
+	if err := db.Model(&RelayUserAutoDisableLog{}).Where("relay_station_id = ?", stationID).Count(&total).Error; err != nil {
+		return RelayUserAutoDisableLogPage{}, err
 	}
 	var list []RelayUserAutoDisableLog
-	err := r.db.Where("relay_station_id = ?", stationID).Order("triggered_at DESC, id DESC").Limit(limit).Find(&list).Error
-	return list, err
+	if err := query.Order("triggered_at DESC, id DESC").Limit(limit + 1).Find(&list).Error; err != nil {
+		return RelayUserAutoDisableLogPage{}, err
+	}
+	page := RelayUserAutoDisableLogPage{Items: list, Total: total}
+	if len(page.Items) > limit {
+		page.HasMore = true
+		page.Items = page.Items[:limit]
+		page.NextCursor = encodeUserAutoDisableCursor(page.Items[len(page.Items)-1])
+	}
+	return page, nil
 }
 
 // ReplaceSnapshot 用一次成功同步的完整结果替换站点镜像。映射不随同步删除，
@@ -148,6 +375,9 @@ func (r *RelayStations) ReplaceSnapshot(
 	syncedAt time.Time,
 ) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := trackNewAccountTests(tx, stationID, accounts, syncedAt); err != nil {
+			return err
+		}
 		var previous []RelayChannel
 		if err := tx.Where("relay_station_id = ?", stationID).Find(&previous).Error; err != nil {
 			return err

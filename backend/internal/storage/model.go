@@ -466,20 +466,52 @@ type RelayStation struct {
 func (RelayStation) TableName() string { return "relay_stations" }
 
 // RelayUserAutoDisableLog 保存一次成功的自动禁用结果，原因字段是当时计算出的风险信号快照。
+// AssociationEvidenceJSON 是与 ReasonsJSON 相互独立的关联证据快照：即使风险项得分为 0，
+// 只要注册归属或并发关联可信就照常保存；旧记录的该列为空，读取时按只读 legacy 投影处理。
 type RelayUserAutoDisableLog struct {
-	ID             uint      `gorm:"primaryKey" json:"id"`
-	RelayStationID uint      `gorm:"not null;index" json:"relay_station_id"`
-	UserID         int64     `gorm:"not null;index" json:"user_id"`
-	Email          string    `gorm:"size:256;not null" json:"email"`
-	Username       string    `gorm:"size:256" json:"username,omitempty"`
-	RiskScore      int       `gorm:"not null" json:"risk_score"`
-	Threshold      int       `gorm:"not null" json:"threshold"`
-	ReasonsJSON    string    `gorm:"type:text;not null" json:"-"`
-	TriggeredAt    time.Time `gorm:"not null;index" json:"triggered_at"`
-	CreatedAt      time.Time `json:"created_at"`
+	ID                      uint      `gorm:"primaryKey" json:"id"`
+	RelayStationID          uint      `gorm:"not null;index:idx_relay_user_auto_disable_log_cursor,priority:1" json:"relay_station_id"`
+	UserID                  int64     `gorm:"not null;index" json:"user_id"`
+	Email                   string    `gorm:"size:256;not null" json:"email"`
+	Username                string    `gorm:"size:256" json:"username,omitempty"`
+	RiskScore               int       `gorm:"not null" json:"risk_score"`
+	Threshold               int       `gorm:"not null" json:"threshold"`
+	ReasonsJSON             string    `gorm:"type:text;not null" json:"-"`
+	AssociationEvidenceJSON string    `gorm:"type:text;not null;default:'{}'" json:"-"`
+	TriggeredAt             time.Time `gorm:"not null;index:idx_relay_user_auto_disable_log_cursor,priority:2,sort:desc" json:"triggered_at"`
+	CreatedAt               time.Time `json:"created_at"`
 }
 
 func (RelayUserAutoDisableLog) TableName() string { return "relay_user_auto_disable_logs" }
+
+// RelayRegistrationAuditEvidence 是注册审计详情的最小投影缓存，可随时重新同步。
+// 它只保存定位关联所需的稳定字段：邮箱与完整审计请求体永不落库，
+// 未匹配/删除/冲突等失败状态同样保留，供预演和历史读取解释“为什么没有证据”。
+type RelayRegistrationAuditEvidence struct {
+	ID               uint      `gorm:"primaryKey" json:"id"`
+	RelayStationID   uint      `gorm:"not null;uniqueIndex:idx_relay_registration_audit_evidence_scope,priority:1" json:"relay_station_id"`
+	AuditLogID       int64     `gorm:"not null;uniqueIndex:idx_relay_registration_audit_evidence_scope,priority:2" json:"audit_log_id"`
+	Action           string    `gorm:"size:64;not null" json:"action"`
+	AuditCreatedAt   time.Time `gorm:"not null;index" json:"audit_created_at"`
+	StatusCode       int       `gorm:"not null;default:0" json:"status_code"`
+	ClientIP         string    `gorm:"size:64;not null;default:''" json:"client_ip,omitempty"`
+	MatchedUserID    int64     `gorm:"not null;default:0;index" json:"matched_user_id,omitempty"`
+	MatchStatus      string    `gorm:"size:32;not null;default:''" json:"match_status"`
+	EmailFingerprint string    `gorm:"size:64;not null;default:''" json:"-"` // keyed digest, never the email or request body
+	ScanComplete     bool      `gorm:"not null;default:false" json:"-"`
+	// Old rows default false: they may contain synthesized action/time values.
+	SourceVerified  bool       `gorm:"not null;default:false" json:"-"`
+	DetailFetchedAt *time.Time `json:"detail_fetched_at,omitempty"`
+	LastSeenAt      time.Time  `gorm:"not null" json:"last_seen_at"`
+	RetryAfter      *time.Time `json:"retry_after,omitempty"`
+	LastErrorCode   string     `gorm:"size:64" json:"last_error_code,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+func (RelayRegistrationAuditEvidence) TableName() string {
+	return "relay_registration_audit_evidence"
+}
 
 // RelayGroup 是从中转站管理端同步的销售分组快照。
 type RelayGroup struct {

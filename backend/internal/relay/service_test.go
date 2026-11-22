@@ -1225,18 +1225,18 @@ func TestUserRiskConfigValidationAndExamples(t *testing.T) {
 	if len(examples) < 5 {
 		t.Fatalf("risk examples are incomplete: %#v", examples)
 	}
-	if examples[2].Scenario != "同一 IP 注册 30 个账号（达到自动禁用风险阈值 80 分）" || examples[2].Score != 81 {
-		t.Fatalf("registration threshold example = %#v, want 30 accounts at 81 points", examples[2])
+	if examples[2].Scenario != "同一 IP 注册 30 个账号（观察分 ≥ 80 分）" || examples[2].Score != 81 || examples[2].Recommendation != "高风险，建议人工复核" {
+		t.Fatalf("registration threshold example = %#v, want 30 accounts at 81 observation points", examples[2])
 	}
-	if examples[4].Scenario != "同 IP 下不同账号 11 个账号同时调用（达到自动禁用风险阈值 80 分）" || examples[4].Score != 80 {
-		t.Fatalf("concurrency threshold example = %#v, want 11 different accounts at 80 points", examples[4])
+	if examples[4].Scenario != "同 IP 下不同账号 11 个账号同时调用（观察分 ≥ 80 分）" || examples[4].Score != 80 || examples[4].Recommendation != "高风险，建议人工复核" {
+		t.Fatalf("concurrency threshold example = %#v, want 11 different accounts at 80 observation points", examples[4])
 	}
 	config.AutoDisableThreshold = 90
 	examples = UserRiskExamples(config)
-	if examples[2].Scenario != "同一 IP 注册 35 个账号（达到自动禁用风险阈值 90 分）" || examples[2].Score != 91 {
+	if examples[2].Scenario != "同一 IP 注册 35 个账号（观察分 ≥ 90 分）" || examples[2].Score != 91 {
 		t.Fatalf("custom registration threshold example = %#v, want 35 accounts at 91 points", examples[2])
 	}
-	if examples[4].Scenario != "同 IP 下不同账号 13 个账号同时调用（达到自动禁用风险阈值 90 分）" || examples[4].Score != 90 {
+	if examples[4].Scenario != "同 IP 下不同账号 13 个账号同时调用（观察分 ≥ 90 分）" || examples[4].Score != 90 {
 		t.Fatalf("custom concurrency threshold example = %#v, want 13 different accounts at 90 points", examples[4])
 	}
 	config.AutoDisableThreshold = 0

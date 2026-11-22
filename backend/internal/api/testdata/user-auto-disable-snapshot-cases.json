@@ -1,0 +1,16 @@
+{
+  "cases": [
+    {"name":"empty legacy","raw":"","projection":{"version":1,"status":"legacy","registration":{"ip":"203.0.113.20","match_method":"legacy_snapshot"},"sources":[{"kind":"legacy_snapshot","status":"confirmed"}]}},
+    {"name":"default legacy","raw":" { } ","projection":{"version":1,"status":"legacy","registration":{"ip":"203.0.113.20","match_method":"legacy_snapshot"},"sources":[{"kind":"legacy_snapshot","status":"confirmed"}]}},
+    {"name":"null legacy","raw":"null","projection":{"version":1,"status":"legacy","registration":{"ip":"203.0.113.20","match_method":"legacy_snapshot"},"sources":[{"kind":"legacy_snapshot","status":"confirmed"}]}},
+    {"name":"broken JSON","raw":"{not-json","projection":{"version":1,"status":"unavailable"}},
+    {"name":"array instead of object","raw":"[]","projection":{"version":1,"status":"unavailable"}},
+    {"name":"unsupported version","raw":"{\"version\":2,\"status\":\"complete\"}","projection":{"version":1,"status":"unavailable"}},
+    {"name":"missing status","raw":"{\"version\":1}","projection":{"version":1,"status":"unavailable"}},
+    {"name":"forged confirmed source","raw":"{\"version\":1,\"status\":\"complete\",\"registration\":{\"ip\":\"203.0.113.20\",\"match_method\":\"registration_audit_email_exact\"},\"sources\":[{\"kind\":\"registration_audit\",\"status\":\"confirmed\"}]}","projection":{"version":1,"status":"unavailable"}},
+    {"name":"mismatched reference IDs","raw":"{\"version\":1,\"status\":\"complete\",\"registration\":{\"ip\":\"203.0.113.20\",\"match_method\":\"registration_audit_email_exact\",\"audit_log_ids\":[7]},\"sources\":[{\"kind\":\"registration_audit\",\"status\":\"confirmed\",\"reference_ids\":[8]}]}","projection":{"version":1,"status":"unavailable"}},
+    {"name":"valid saved source","raw":"{\"version\":1,\"status\":\"complete\",\"registration\":{\"ip\":\"203.0.113.20\",\"match_method\":\"registration_audit_email_exact\",\"audit_log_ids\":[7]},\"sources\":[{\"kind\":\"registration_audit\",\"status\":\"confirmed\",\"reference_ids\":[7]}]}","projection":{"version":1,"status":"complete","registration":{"ip":"203.0.113.20","match_method":"registration_audit_email_exact","audit_log_ids":[7]},"sources":[{"kind":"registration_audit","status":"confirmed","reference_ids":[7]}]}},
+    {"name":"unknown source status beside confirmed edge","raw":"{\"version\":1,\"status\":\"complete\",\"registration\":{\"ip\":\"203.0.113.20\",\"match_method\":\"registration_audit_email_exact\",\"audit_log_ids\":[7]},\"sources\":[{\"kind\":\"registration_audit\",\"status\":\"confirmed\",\"reference_ids\":[7]},{\"kind\":\"same_ip_concurrent\",\"status\":\"unexpected\"}]}","projection":{"version":1,"status":"unavailable"}},
+    {"name":"unknown source kind beside confirmed edge","raw":"{\"version\":1,\"status\":\"complete\",\"registration\":{\"ip\":\"203.0.113.20\",\"match_method\":\"registration_audit_email_exact\",\"audit_log_ids\":[7]},\"sources\":[{\"kind\":\"registration_audit\",\"status\":\"confirmed\",\"reference_ids\":[7]},{\"kind\":\"unexpected\",\"status\":\"partial\"}]}","projection":{"version":1,"status":"unavailable"}}
+  ]
+}

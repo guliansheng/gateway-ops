@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -13,13 +14,15 @@ import (
 )
 
 const (
-	userRiskMaxWeight              = 100
-	userRiskMaxLookbackMinutes     = 60
-	userRiskMaxConcurrencyWindow   = 300
-	userRiskMaxThreshold           = 100
-	userRiskMaxConcurrentMinimum   = 20
-	userRiskDefaultLookbackMinutes = 15
-	userRiskCacheTTL               = 30 * time.Second
+	userRiskMaxWeight               = 100
+	userRiskMaxLookbackMinutes      = 60
+	userRiskMaxConcurrencyWindow    = 300
+	userRiskMaxThreshold            = 100
+	userRiskMaxConcurrentMinimum    = 20
+	userRiskMaxAutoDisableWhitelist = 1000
+	userRiskMaxWhitelistUserID      = int64(9007199254740991) // JavaScript Number.MAX_SAFE_INTEGER
+	userRiskDefaultLookbackMinutes  = 15
+	userRiskCacheTTL                = 30 * time.Second
 )
 
 type userRiskCacheEntry struct {
@@ -47,8 +50,9 @@ type UserRiskConfig struct {
 	SameIPConcurrentMinUsers  int `json:"same_ip_concurrent_min_users"`
 	SameUserMultiIPMinIPs     int `json:"same_user_multi_ip_min_ips"`
 
-	AutoDisableEnabled   bool `json:"auto_disable_enabled"`
-	AutoDisableThreshold int  `json:"auto_disable_threshold"`
+	AutoDisableEnabled          bool    `json:"auto_disable_enabled"`
+	AutoDisableThreshold        int     `json:"auto_disable_threshold"`
+	AutoDisableWhitelistUserIDs []int64 `json:"auto_disable_whitelist_user_ids"`
 }
 
 // Defaults keep automatic disabling off. Quantity-based signals gain points
@@ -71,6 +75,7 @@ func DefaultUserRiskConfig() UserRiskConfig {
 		SameUserMultiIPMinIPs:           2,
 		AutoDisableEnabled:              false,
 		AutoDisableThreshold:            80,
+		AutoDisableWhitelistUserIDs:     []int64{},
 	}
 }
 
@@ -79,9 +84,18 @@ func DefaultUserRiskConfig() UserRiskConfig {
 func ParseUserRiskConfig(raw string) UserRiskConfig {
 	config := DefaultUserRiskConfig()
 	if strings.TrimSpace(raw) != "" {
-		_ = json.Unmarshal([]byte(raw), &config)
+		if err := json.Unmarshal([]byte(raw), &config); err != nil {
+			// A malformed persisted policy must not partially enable automatic
+			// disabling with an empty or incomplete whitelist.
+			return DefaultUserRiskConfig()
+		}
 	}
-	return config.Normalize()
+	config = config.Normalize()
+	if err := config.Validate(); err != nil {
+		// Never truncate protected IDs to make a damaged policy executable.
+		config.AutoDisableEnabled = false
+	}
+	return config
 }
 
 func (c UserRiskConfig) Normalize() UserRiskConfig {
@@ -104,7 +118,25 @@ func (c UserRiskConfig) Normalize() UserRiskConfig {
 	if c.AutoDisableThreshold <= 0 {
 		c.AutoDisableThreshold = defaults.AutoDisableThreshold
 	}
+	c.AutoDisableWhitelistUserIDs = normalizeAutoDisableWhitelistUserIDs(c.AutoDisableWhitelistUserIDs)
 	return c
+}
+
+// normalizeAutoDisableWhitelistUserIDs makes saved configurations deterministic
+// without silently turning invalid input into a successful save.
+func normalizeAutoDisableWhitelistUserIDs(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return []int64{}
+	}
+	result := append([]int64(nil), ids...)
+	sort.Slice(result, func(i, j int) bool { return result[i] < result[j] })
+	unique := result[:0]
+	for _, id := range result {
+		if len(unique) == 0 || unique[len(unique)-1] != id {
+			unique = append(unique, id)
+		}
+	}
+	return unique
 }
 
 func (c UserRiskConfig) Validate() error {
@@ -140,19 +172,55 @@ func (c UserRiskConfig) Validate() error {
 	if c.AutoDisableThreshold < 1 || c.AutoDisableThreshold > userRiskMaxThreshold {
 		return fmt.Errorf("自动禁用风险阈值必须是 1 到 %d", userRiskMaxThreshold)
 	}
+	if len(c.AutoDisableWhitelistUserIDs) > userRiskMaxAutoDisableWhitelist {
+		return fmt.Errorf("自动禁用用户白名单不能超过 %d 个用户", userRiskMaxAutoDisableWhitelist)
+	}
+	for _, id := range c.AutoDisableWhitelistUserIDs {
+		if id < 1 || id > userRiskMaxWhitelistUserID {
+			return fmt.Errorf("自动禁用用户白名单 ID 必须是 1 到 %d 的整数", userRiskMaxWhitelistUserID)
+		}
+	}
 	return nil
 }
 
 func (s *Service) SaveUserRiskConfig(stationID uint, config UserRiskConfig) (UserRiskConfig, error) {
+	preserveWhitelist := config.AutoDisableWhitelistUserIDs == nil
+	var expectedRaw string
 	config = config.Normalize()
 	if err := config.Validate(); err != nil {
 		return UserRiskConfig{}, err
+	}
+	if preserveWhitelist {
+		// Older clients omit this field. Only an explicit [] clears the list.
+		raw, err := s.stations.UserRiskConfigRaw(stationID)
+		if err != nil {
+			return UserRiskConfig{}, err
+		}
+		expectedRaw = raw
+		current := DefaultUserRiskConfig()
+		if strings.TrimSpace(raw) != "" {
+			if err := json.Unmarshal([]byte(raw), &current); err != nil {
+				return UserRiskConfig{}, fmt.Errorf("读取已有用户白名单失败，请显式提供白名单: %w", err)
+			}
+		}
+		config.AutoDisableWhitelistUserIDs = normalizeAutoDisableWhitelistUserIDs(current.AutoDisableWhitelistUserIDs)
+		if err := config.Validate(); err != nil {
+			return UserRiskConfig{}, err
+		}
 	}
 	body, err := json.Marshal(config)
 	if err != nil {
 		return UserRiskConfig{}, fmt.Errorf("编码用户风险配置失败: %w", err)
 	}
-	if err := s.stations.SetUserRiskConfig(stationID, string(body)); err != nil {
+	if preserveWhitelist {
+		saved, err := s.stations.SetUserRiskConfigIfUnchanged(stationID, expectedRaw, string(body))
+		if err != nil {
+			return UserRiskConfig{}, err
+		}
+		if !saved {
+			return UserRiskConfig{}, errors.New("用户风险配置已被修改，请刷新后重试")
+		}
+	} else if err := s.stations.SetUserRiskConfig(stationID, string(body)); err != nil {
 		return UserRiskConfig{}, err
 	}
 	return config, nil
@@ -179,20 +247,15 @@ func UserRiskExamples(config UserRiskConfig) []UserRiskExample {
 		if score > userRiskMaxWeight {
 			score = userRiskMaxWeight
 		}
-		return UserRiskExample{Name: name, Scenario: scenario, Score: score, Recommendation: recommendationForScore(score, config.AutoDisableThreshold)}
+		return UserRiskExample{Name: name, Scenario: scenario, Score: score, Recommendation: recommendationForObservationScore(score)}
 	}
 	thresholdExample := func(name, scenarioPrefix, scenarioSuffix string, baseWeight, incrementWeight, hitThreshold int) UserRiskExample {
 		count, score, reached := minimumObservedForRiskThreshold(baseWeight, incrementWeight, hitThreshold, config.AutoDisableThreshold)
 		if reached {
-			return makeExample(name, fmt.Sprintf("%s %d %s（达到自动禁用风险阈值 %d 分）", scenarioPrefix, count, scenarioSuffix, config.AutoDisableThreshold), score)
+			return makeExample(name, fmt.Sprintf("%s %d %s（观察分 ≥ %d 分）", scenarioPrefix, count, scenarioSuffix, config.AutoDisableThreshold), score)
 		}
 		maxScore := progressiveRiskScore(baseWeight, incrementWeight, hitThreshold, hitThreshold+userRiskMaxWeight)
-		return UserRiskExample{
-			Name:           name,
-			Scenario:       fmt.Sprintf("%s无法单独达到自动禁用风险阈值 %d 分（单项最高 %d 分）", scenarioPrefix, config.AutoDisableThreshold, maxScore),
-			Score:          maxScore,
-			Recommendation: "需叠加其他风险信号或调整权重",
-		}
+		return makeExample(name, fmt.Sprintf("%s的单项最高观察分为 %d 分", scenarioPrefix, maxScore), maxScore)
 	}
 	registration := func(count int) int {
 		return progressiveRiskScore(config.RegistrationIPWeight, config.RegistrationIPIncrementWeight, config.RegistrationIPMinAccounts, count)
@@ -246,10 +309,7 @@ func progressiveRiskScore(baseWeight, incrementWeight, threshold, observed int) 
 	return score
 }
 
-func recommendationForScore(score, threshold int) string {
-	if threshold > 0 && score >= threshold {
-		return "达到自动禁用阈值"
-	}
+func recommendationForObservationScore(score int) string {
 	if score >= 80 {
 		return "高风险，建议人工复核"
 	}
@@ -264,6 +324,7 @@ func recommendationForScore(score, threshold int) string {
 
 type userRiskSignals struct {
 	SameIPConcurrentUsers map[int64]int
+	SameIPRelatedUserIDs  map[int64][]int64
 	SameUserConcurrentIPs map[int64]int
 	Complete              bool
 }
@@ -349,13 +410,27 @@ func userRiskSignalsFromUsage(events []riskUsageEvent, window time.Duration) use
 		func(event riskUsageEvent) string { return fmt.Sprintf("%d", event.UserID) },
 		func(event riskUsageEvent) string { return event.IPAddress },
 	)
+	relatedUsers := make(map[int64]map[int64]struct{})
 	// Account for brief calls with no reliable duration using the configured start window.
 	for i, left := range events {
+		associationIP := userRiskAssociationIP(left.IPAddress)
 		for _, right := range events[i+1:] {
 			if !left.coincides(right, window) {
 				continue
 			}
 			if left.IPAddress == right.IPAddress && left.UserID != right.UserID {
+				// Keep evidence separate from the existing maxima/scoring. Only
+				// an actual same-valid-IP coincident pair establishes a relation.
+				if left.UserID > 0 && right.UserID > 0 && associationIP != "" {
+					if relatedUsers[left.UserID] == nil {
+						relatedUsers[left.UserID] = make(map[int64]struct{})
+					}
+					if relatedUsers[right.UserID] == nil {
+						relatedUsers[right.UserID] = make(map[int64]struct{})
+					}
+					relatedUsers[left.UserID][right.UserID] = struct{}{}
+					relatedUsers[right.UserID][left.UserID] = struct{}{}
+				}
 				if usersByIP[left.UserID] < 2 {
 					usersByIP[left.UserID] = 2
 				}
@@ -368,7 +443,14 @@ func userRiskSignalsFromUsage(events []riskUsageEvent, window time.Duration) use
 			}
 		}
 	}
-	return userRiskSignals{SameIPConcurrentUsers: usersByIP, SameUserConcurrentIPs: ipsByUser, Complete: true}
+	relatedUserIDs := make(map[int64][]int64, len(relatedUsers))
+	for userID, ids := range relatedUsers {
+		for id := range ids {
+			relatedUserIDs[userID] = append(relatedUserIDs[userID], id)
+		}
+		sort.Slice(relatedUserIDs[userID], func(i, j int) bool { return relatedUserIDs[userID][i] < relatedUserIDs[userID][j] })
+	}
+	return userRiskSignals{SameIPConcurrentUsers: usersByIP, SameIPRelatedUserIDs: relatedUserIDs, SameUserConcurrentIPs: ipsByUser, Complete: true}
 }
 func riskUsageEvents(raw []remoteUsage, now time.Time, lookback time.Duration) []riskUsageEvent {
 	cutoff := now.Add(-lookback)
@@ -449,29 +531,56 @@ func (s *Service) userRiskSignals(ctx context.Context, stationID uint, baseURL, 
 
 // UserRiskReason 是一次风险命中的可解释快照，记录触发条件、观察值和具体算式。
 type UserRiskReason struct {
-	Key            string `json:"key"`
-	Label          string `json:"label"`
-	Condition      string `json:"condition"`
-	Observed       int    `json:"observed,omitempty"`
-	ObservedValue  string `json:"observed_value,omitempty"`
-	Threshold      int    `json:"threshold,omitempty"`
-	BaseScore      int    `json:"base_score,omitempty"`
-	IncrementScore int    `json:"increment_score,omitempty"`
-	Score          int    `json:"score"`
-	Calculation    string `json:"calculation"`
+	Key            string  `json:"key"`
+	Label          string  `json:"label"`
+	Condition      string  `json:"condition"`
+	Observed       int     `json:"observed,omitempty"`
+	ObservedValue  string  `json:"observed_value,omitempty"`
+	Threshold      int     `json:"threshold,omitempty"`
+	BaseScore      int     `json:"base_score,omitempty"`
+	IncrementScore int     `json:"increment_score,omitempty"`
+	Score          int     `json:"score"`
+	Calculation    string  `json:"calculation"`
+	RegistrationIP string  `json:"registration_ip,omitempty"`
+	RelatedUserIDs []int64 `json:"related_user_ids,omitempty"`
 }
 
 type userRiskEvaluation struct {
-	Score   int
-	Level   string
-	Reasons []string
-	Details []UserRiskReason
+	Score        int
+	Level        string
+	Reasons      []string
+	Details      []UserRiskReason
+	Associations UserAssociationEvidence
+}
+
+const suspiciousEmailFormatCondition = "邮箱为 Gmail，且本地部分按 . 或 _ 分成两段、每段至少 2 个字符，第二段长度至少 5 且包含数字"
+
+func associationEvidenceForRisk(user remoteUser, info registrationIPInfo, signals userRiskSignals, config UserRiskConfig) UserAssociationEvidence {
+	evidence := UserAssociationEvidence{Version: 1, Status: "none"}
+	// This builder handles fresh observations only. SourceVerified authenticates
+	// audit fields, not registration ownership; Complete does not certify usage
+	// IP provenance or timestamp/duration semantics. Neither creates a new edge.
+	// Saved historical snapshots remain handled by the separate legacy/versioned
+	// parser and are not reinterpreted using current observations.
+	if related := userRiskRelatedIDs(user.ID, signals.SameIPRelatedUserIDs[user.ID]); len(related) > 0 {
+		evidence.Sources = append(evidence.Sources, AssociationEvidenceSource{Kind: "same_ip_concurrent", Status: "partial", WindowSeconds: config.ConcurrencyWindowSeconds})
+		evidence.Status = "partial"
+	}
+	if info.ExactMatch {
+		evidence.Sources = append(evidence.Sources, AssociationEvidenceSource{Kind: "registration_audit", Status: "partial"})
+	} else if info.MatchStatus != "" && info.MatchStatus != "confirmed" {
+		evidence.Sources = append(evidence.Sources, AssociationEvidenceSource{Kind: "registration_audit", Status: info.MatchStatus})
+	}
+	if info.Incomplete || info.ExactMatch || !signals.Complete || info.MatchStatus == "partial" || info.MatchStatus == "ambiguous" {
+		evidence.Status = "partial"
+	}
+	return normalizeAssociationEvidence(evidence)
 }
 
 func evaluateUserRisk(user remoteUser, info registrationIPInfo, usage UserUsageStats, signals userRiskSignals, config UserRiskConfig) userRiskEvaluation {
 	config = config.Normalize()
 	if !config.Enabled {
-		return userRiskEvaluation{Score: 0, Level: "normal"}
+		return userRiskEvaluation{Score: 0, Level: "normal", Associations: UserAssociationEvidence{Version: 1, Status: "none"}}
 	}
 	score := 0
 	reasons := make([]string, 0, 5)
@@ -483,11 +592,20 @@ func evaluateUserRisk(user remoteUser, info registrationIPInfo, usage UserUsageS
 		}
 		score += itemScore
 		reasons = append(reasons, fmt.Sprintf("%s：%d %s，基础 %d 分，递增 %d 分/%s（+%d）", label, observed, unit, base, increment, unit, itemScore))
-		details = append(details, UserRiskReason{
+		detail := UserRiskReason{
 			Key: key, Label: label, Condition: condition, Observed: observed, Threshold: threshold,
 			BaseScore: base, IncrementScore: increment, Score: itemScore,
 			Calculation: fmt.Sprintf("min(100, %d + max(%d - %d, 0) × %d) = %d 分", base, observed, threshold, increment, itemScore),
-		})
+		}
+		switch key {
+		case "registration_ip":
+			if info.ExactMatch {
+				detail.RegistrationIP = userRiskAssociationIP(info.IP)
+			}
+		case "same_ip_concurrent":
+			detail.RelatedUserIDs = userRiskRelatedIDs(user.ID, signals.SameIPRelatedUserIDs[user.ID])
+		}
+		details = append(details, detail)
 	}
 	addBinary := func(key, label, condition, observedValue string, weight int) {
 		if weight <= 0 {
@@ -507,7 +625,7 @@ func evaluateUserRisk(user remoteUser, info registrationIPInfo, usage UserUsageS
 		addQuantity("same_user_multi_ip", "同账号同时使用", ips, config.SameUserMultiIPMinIPs, config.SameUserMultiIPWeight, config.SameUserMultiIPIncrementWeight, "个 IP", fmt.Sprintf("同一账号在 %d 秒并发窗口内使用的 IP 数 ≥ %d", config.ConcurrencyWindowSeconds, config.SameUserMultiIPMinIPs))
 	}
 	if suspiciousEmail(user.Email) {
-		addBinary("suspicious_email", "疑似机器注册邮箱", "邮箱为 Gmail，且本地部分按 . 或 _ 分成两段、每段至少 2 个字符，第二段长度至少 5 且包含数字", "命中（1）", config.SuspiciousEmailWeight)
+		addBinary("suspicious_email", "疑似机器注册邮箱", suspiciousEmailFormatCondition, "命中（1）", config.SuspiciousEmailWeight)
 	}
 	if time.Since(user.CreatedAt) <= 24*time.Hour && user.LastUsedAt == nil && usage.TotalTokens == 0 {
 		observed := fmt.Sprintf("创建时间 %s；last_used_at 为空；观察窗口 Token = %d", user.CreatedAt.Format(time.RFC3339), usage.TotalTokens)
@@ -525,7 +643,13 @@ func evaluateUserRisk(user remoteUser, info registrationIPInfo, usage UserUsageS
 	case score >= 25:
 		level = "low"
 	}
-	return userRiskEvaluation{Score: score, Level: level, Reasons: reasons, Details: details}
+	return userRiskEvaluation{
+		Score:        score,
+		Level:        level,
+		Reasons:      reasons,
+		Details:      details,
+		Associations: associationEvidenceForRisk(user, info, signals, config),
+	}
 }
 
 func scoreUserRisk(user remoteUser, info registrationIPInfo, usage UserUsageStats, signals userRiskSignals, config UserRiskConfig) (int, string, []string) {
@@ -535,36 +659,72 @@ func scoreUserRisk(user remoteUser, info registrationIPInfo, usage UserUsageStat
 
 var errRiskDataIncomplete = errors.New("用户风险数据不完整，跳过自动禁用")
 
-func (s *Service) autoDisableRiskUsers(ctx context.Context, stationID uint, station *storage.RelayStation, users []remoteUser, evaluations map[int64]userRiskEvaluation, config UserRiskConfig, complete bool) error {
-	if !config.AutoDisableEnabled {
+func isAutoDisableWhitelisted(userID int64, whitelist []int64) bool {
+	if userID <= 0 || userID > userRiskMaxWhitelistUserID {
+		return false
+	}
+	for _, allowedID := range whitelist {
+		if allowedID == userID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) autoDisableRiskUsers(ctx context.Context, stationID uint, station *storage.RelayStation, users []remoteUser, config UserRiskConfig, candidatesComplete bool) error {
+	if !config.Enabled || !config.AutoDisableEnabled {
 		return nil
 	}
-	if !complete {
+	config = config.Normalize()
+	if err := config.Validate(); err != nil {
+		return fmt.Errorf("用户风险配置无效，跳过自动禁用: %w", err)
+	}
+	if !candidatesComplete || station == nil || stationID == 0 || station.ID != stationID || !riskActionUserIDsValid(users) || ctx.Err() != nil {
 		return errRiskDataIncomplete
 	}
-	apiKey, err := s.cipher.Decrypt(station.APIKeyCipher)
-	if err != nil {
-		return err
-	}
-	for _, user := range users {
-		if strings.EqualFold(strings.TrimSpace(user.Role), "admin") || !strings.EqualFold(strings.TrimSpace(user.Status), "active") {
+	var apiKey string
+	for _, candidate := range users {
+		if isAutoDisableWhitelisted(candidate.ID, config.AutoDisableWhitelistUserIDs) || evaluateUserRiskForAction(candidate, config).Score < config.AutoDisableThreshold {
 			continue
 		}
-		evaluation := evaluations[user.ID]
-		if evaluation.Score < config.AutoDisableThreshold {
+		if apiKey == "" {
+			var err error
+			apiKey, err = s.cipher.Decrypt(station.APIKeyCipher)
+			if err != nil {
+				return err
+			}
+		}
+		user, err := s.fetchRiskActionUser(ctx, station.BaseURL, apiKey, candidate.ID)
+		if err != nil {
+			return err
+		}
+		// The listing only shortlists candidates. The current target's format
+		// score alone determines the action and its saved reason.
+		reason := evaluateUserRiskForAction(user, config)
+		if reason.Score < config.AutoDisableThreshold {
 			continue
 		}
-		endpoint := fmt.Sprintf("%s/api/v1/admin/users/%d", strings.TrimRight(station.BaseURL, "/"), user.ID)
-		if err := s.put(ctx, endpoint, apiKey, map[string]any{"status": "disabled"}); err != nil {
-			return fmt.Errorf("自动禁用用户 %d 失败: %w", user.ID, err)
-		}
-		reasonsJSON, err := json.Marshal(evaluation.Details)
+		reasonsJSON, err := json.Marshal([]UserRiskReason{reason})
 		if err != nil {
 			return fmt.Errorf("编码自动禁用用户 %d 的风险原因失败: %w", user.ID, err)
 		}
+		// The upstream update has no conditional/versioned mutation contract.
+		// An immediate reread bounds staleness but does not make this atomic.
+		endpoint := riskActionUserEndpoint(station.BaseURL, user.ID)
+		if _, err := s.riskActionRequest(ctx, http.MethodPut, endpoint, apiKey, strings.NewReader(`{"status":"disabled"}`)); err != nil {
+			return fmt.Errorf("自动禁用用户 %d 未获成功确认", user.ID)
+		}
 		if err := s.stations.RecordUserAutoDisableLog(&storage.RelayUserAutoDisableLog{
-			RelayStationID: stationID, UserID: user.ID, Email: user.Email, Username: user.Username,
-			RiskScore: evaluation.Score, Threshold: config.AutoDisableThreshold, ReasonsJSON: string(reasonsJSON), TriggeredAt: time.Now().UTC(),
+			RelayStationID: station.ID,
+			UserID:         user.ID,
+			Email:          user.Email,
+			Username:       user.Username,
+			RiskScore:      reason.Score,
+			Threshold:      config.AutoDisableThreshold,
+			ReasonsJSON:    string(reasonsJSON),
+			// This action reads no association sources, so it cannot certify their absence.
+			AssociationEvidenceJSON: `{"version":1,"status":"unavailable"}`,
+			TriggeredAt:             time.Now().UTC(),
 		}); err != nil {
 			return fmt.Errorf("用户 %d 已自动禁用，但写入自动禁用记录失败: %w", user.ID, err)
 		}
@@ -581,36 +741,26 @@ func (s *Service) EvaluateUserRisks(ctx context.Context, stationID uint) error {
 	if !config.Enabled || !config.AutoDisableEnabled {
 		return nil
 	}
+	// Do not let JSON key aliases or repeated fields override action settings
+	// such as the whitelist. Legacy absence of an optional field still uses
+	// the existing configuration defaults.
+	if _, valid := associationObjectFields([]byte(station.UserRiskConfigJSON), []string{
+		"enabled", "auto_disable_enabled", "auto_disable_threshold", "auto_disable_whitelist_user_ids", "suspicious_email_weight",
+	}); !valid || stationID == 0 || station.ID != stationID || ctx.Err() != nil {
+		return errRiskDataIncomplete
+	}
 	apiKey, err := s.cipher.Decrypt(station.APIKeyCipher)
 	if err != nil {
 		return err
 	}
-	users, err := s.fetchUsers(ctx, station.BaseURL, apiKey, "")
+	// Preserve the existing candidate-list completeness gate. Each qualifying
+	// target is reread by ID. Registration and usage do not participate in this
+	// action path, so their missing evidence does not block the format rule.
+	users, candidatesComplete, err := s.fetchUsersWithCompleteness(ctx, station.BaseURL, apiKey, "")
 	if err != nil {
-		return err
+		return errRiskDataIncomplete
 	}
-	registrationIPs, auditComplete := s.registrationIPs(ctx, station.BaseURL, apiKey, users)
-	signals, usageComplete := s.userRiskSignals(ctx, stationID, station.BaseURL, apiKey, config)
-	usageSince := time.Now().Add(-time.Duration(config.LookbackMinutes) * time.Minute)
-	usageUntil := time.Now()
-	usageIDs := make(map[int64]struct{})
-	for _, user := range users {
-		isAdmin := strings.EqualFold(strings.TrimSpace(user.Role), "admin")
-		isActive := strings.EqualFold(strings.TrimSpace(user.Status), "active")
-		isNew := time.Since(user.CreatedAt) <= 24*time.Hour
-		if !isAdmin && isActive && isNew && user.LastUsedAt == nil {
-			usageIDs[user.ID] = struct{}{}
-		}
-	}
-	userUsage := make(map[int64]UserUsageStats, len(users))
-	failedUsers := s.fetchUserUsageStats(ctx, station.BaseURL, apiKey, usageSince, usageUntil, usageIDs, userUsage)
-	complete := auditComplete && usageComplete && failedUsers == 0
-	evaluations := make(map[int64]userRiskEvaluation, len(users))
-	for _, user := range users {
-		info := registrationIPs[user.ID]
-		evaluations[user.ID] = evaluateUserRisk(user, info, userUsage[user.ID], signals, config)
-	}
-	return s.autoDisableRiskUsers(ctx, stationID, station, users, evaluations, config, complete)
+	return s.autoDisableRiskUsers(ctx, stationID, station, users, config, candidatesComplete)
 }
 
 func (s *Service) EvaluateUserRisksAll(ctx context.Context) (int, error) {

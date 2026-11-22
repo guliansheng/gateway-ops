@@ -3,6 +3,7 @@ package relay
 
 import (
 	"context"
+	"crypto/hmac"
 	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -1256,12 +1257,18 @@ type remoteUserPage struct {
 }
 
 type remoteAuditLog struct {
-	ID          int64           `json:"id"`
-	CreatedAt   time.Time       `json:"created_at"`
-	Action      string          `json:"action"`
-	ClientIP    string          `json:"client_ip"`
-	StatusCode  int             `json:"status_code"`
-	RequestBody json.RawMessage `json:"request_body"`
+	ID                int64           `json:"id"`
+	CreatedAt         time.Time       `json:"created_at"`
+	Action            string          `json:"action"`
+	ClientIP          string          `json:"client_ip"`
+	StatusCode        int             `json:"status_code"`
+	RequestBody       json.RawMessage `json:"request_body"`
+	DetailUnavailable bool            `json:"-"`
+	SourceIPConflict  bool            `json:"-"`
+	SourceConflict    bool            `json:"-"`
+	SourceVerified    bool            `json:"-"` // original list/detail fields, not synthesized cache values
+	DetailFetchedAt   *time.Time      `json:"-"`
+	LastErrorCode     string          `json:"-"`
 }
 
 type remoteAuditLogPage struct {
@@ -2686,7 +2693,7 @@ func (s *Service) Users(ctx context.Context, stationID uint, query UserListQuery
 	}
 	users := filterUsersBySearch(allUsers, query.Search)
 	usage, failedUsers := s.userUsage(ctx, stationID, station.BaseURL, apiKey, users, query.RangeName, query.Since)
-	registrationIPs, auditComplete := s.registrationIPs(ctx, station.BaseURL, apiKey, allUsers)
+	registrationIPs, auditComplete, _ := s.registrationIPsForStation(ctx, stationID, station.BaseURL, apiKey, allUsers)
 	riskConfig := ParseUserRiskConfig(station.UserRiskConfigJSON)
 	riskSignals, usageRiskComplete := s.userRiskSignals(ctx, stationID, station.BaseURL, apiKey, riskConfig)
 	riskDataComplete := auditComplete && usageRiskComplete && failedUsers == 0
@@ -2753,122 +2760,650 @@ type registrationIPInfo struct {
 	IP         string
 	Count      int
 	BurstCount int
+	ExactMatch bool
+	// SourceVerified is separate from score inputs: legacy cache may still be
+	// used for scoring, but never creates new confirmed association evidence.
+	SourceVerified bool
+	AuditLogIDs    []int64
+	MatchStatus    string
+	Incomplete     bool
 }
 
-// registrationIPs 优先用注册审计 request_body 中的邮箱精确绑定用户；
-// 只有旧审计没有邮箱时才使用创建时间近邻回退，避免高并发注册被错误串号。
+const registrationAuditMaxPages = 100
+const registrationAuditCacheReuseTTL = 5 * time.Minute
+
+type registrationIPScan struct {
+	Info                  map[int64]registrationIPInfo
+	Audits                []remoteAuditLog
+	Complete              bool
+	AuditSnapshotComplete bool
+	// ActionComplete is deliberately stricter than display/cache completeness.
+	// It only certifies the observed single-page response, not a cross-resource
+	// identity snapshot or an immutable upstream audit snapshot.
+	ActionComplete bool
+	StartedAt      time.Time
+}
+
+// registrationIPs keeps the narrow, side-effect-free helper used by unit
+// fixtures. Production callers use registrationIPsForStation so a successful
+// scan is also published to the local, minimal audit projection.
 func (s *Service) registrationIPs(ctx context.Context, baseURL, apiKey string, users []remoteUser) (map[int64]registrationIPInfo, bool) {
-	logs := make([]remoteAuditLog, 0, 500)
-	complete := true
-	for page := 1; page <= 100; page++ {
-		var result remoteAuditLogPage
-		endpoint := fmt.Sprintf("%s/api/v1/admin/audit-logs?action=auth.register&page=%d&page_size=500", strings.TrimRight(baseURL, "/"), page)
-		if err := s.get(ctx, endpoint, apiKey, &result); err != nil {
-			return map[int64]registrationIPInfo{}, false
+	scan := s.registrationIPsScan(ctx, baseURL, apiKey, users)
+	return scan.Info, scan.Complete
+}
+
+func (s *Service) registrationIPsForStation(ctx context.Context, stationID uint, baseURL, apiKey string, users []remoteUser) (map[int64]registrationIPInfo, bool, bool) {
+	var cached []storage.RelayRegistrationAuditEvidence
+	if s != nil && s.stations != nil && stationID > 0 {
+		rows, err := s.stations.ListRegistrationAuditEvidence(ctx, stationID)
+		if err == nil {
+			cached = rows
+			if info, ok := registrationIPsFromCache(stationID, apiKey, users, cached, time.Now().UTC()); ok {
+				// Existing cache rows contain no proof that the audit listing was a
+				// single consistent snapshot, even when every source is verified.
+				return info, true, false
+			}
 		}
-		logs = append(logs, result.Items...)
-		if len(result.Items) == 0 || (result.Pages > 0 && page >= result.Pages) || (result.Total > 0 && len(logs) >= result.Total) {
-			break
+	}
+	scan := s.registrationIPsScanWithCache(ctx, baseURL, apiKey, users, cached)
+	if s == nil || s.stations == nil || stationID == 0 || scan.StartedAt.IsZero() {
+		return scan.Info, false, false
+	}
+	rows := registrationAuditEvidenceRows(stationID, apiKey, users, scan)
+	if err := s.stations.ReplaceRegistrationAuditEvidence(ctx, stationID, scan.StartedAt, scan.AuditSnapshotComplete, rows); err != nil {
+		return scan.Info, false, false
+	}
+	return scan.Info, scan.Complete, scan.ActionComplete
+}
+
+// registrationIPsScan accepts only exact email matches from successful
+// registration audits. Creation time narrows which detail records to request,
+// but never proves ownership; ambiguous emails and unavailable details stay
+// incomplete. It also retains a minimal in-memory audit list for the cache
+// publisher; request bodies never leave this function.
+func (s *Service) registrationIPsScan(ctx context.Context, baseURL, apiKey string, users []remoteUser) registrationIPScan {
+	return s.registrationIPsScanWithCache(ctx, baseURL, apiKey, users, nil)
+}
+
+func (s *Service) registrationIPsScanWithCache(ctx context.Context, baseURL, apiKey string, users []remoteUser, cached []storage.RelayRegistrationAuditEvidence) registrationIPScan {
+	startedAt := time.Now().UTC()
+	retryAfterByAuditID := make(map[int64]storage.RelayRegistrationAuditEvidence)
+	for _, row := range cached {
+		if row.AuditLogID > 0 && row.MatchStatus == "detail_unavailable" && row.RetryAfter != nil {
+			retryAfterByAuditID[row.AuditLogID] = row
 		}
-		if page == 100 {
-			complete = false
+	}
+	result := make(map[int64]registrationIPInfo, len(users))
+	usersByEmail := make(map[string][]remoteUser, len(users))
+	for _, user := range users {
+		result[user.ID] = registrationIPInfo{MatchStatus: "missing_email", Incomplete: true}
+		if email := normalizeRiskEmail(user.Email); email != "" {
+			usersByEmail[email] = append(usersByEmail[email], user)
 		}
 	}
 
-	userByEmail := make(map[string]remoteUser, len(users))
-	for _, user := range users {
-		if email := normalizeRiskEmail(user.Email); email != "" {
-			userByEmail[email] = user
+	logs := make([]remoteAuditLog, 0, 200)
+	complete := true
+	auditSnapshotComplete := true
+	actionPageComplete := true
+	seenAuditIDs := make(map[int64]struct{})
+	for page := 1; page <= registrationAuditMaxPages; page++ {
+		var auditPage remoteAuditLogPage
+		endpoint := fmt.Sprintf("%s/api/v1/admin/audit-logs?action=auth.register&page=%d&page_size=200", strings.TrimRight(baseURL, "/"), page)
+		if err := s.get(ctx, endpoint, apiKey, &auditPage); err != nil {
+			complete = false
+			auditSnapshotComplete = false
+			actionPageComplete = false
+			break
+		}
+		// Count equality cannot certify multiple mutable pages. Require one
+		// explicit page whose metadata covers the entire observed list. This
+		// still does not prove a shared identity/audit snapshot across requests.
+		if page != 1 || auditPage.Page != 1 || auditPage.Pages != 1 || auditPage.Total != len(auditPage.Items) || len(auditPage.Items) > 200 {
+			actionPageComplete = false
+		}
+		for _, item := range auditPage.Items {
+			if item.ID <= 0 {
+				complete = false
+				auditSnapshotComplete = false
+				continue
+			}
+			if _, exists := seenAuditIDs[item.ID]; exists {
+				complete = false
+				auditSnapshotComplete = false
+				continue
+			}
+			seenAuditIDs[item.ID] = struct{}{}
+			logs = append(logs, item)
+		}
+		if len(auditPage.Items) == 0 {
+			if (auditPage.Total > 0 && len(logs) < auditPage.Total) || (auditPage.Pages > 0 && page < auditPage.Pages) {
+				complete = false
+				auditSnapshotComplete = false
+			}
+			break
+		}
+		if auditPage.Pages > 0 && page >= auditPage.Pages {
+			if auditPage.Total > 0 && len(logs) < auditPage.Total {
+				complete = false
+				auditSnapshotComplete = false
+			}
+			break
+		}
+		if auditPage.Total > 0 && len(logs) >= auditPage.Total {
+			break
+		}
+		if auditPage.Pages <= 0 && auditPage.Total <= 0 && len(auditPage.Items) < 200 {
+			break
+		}
+		if page == registrationAuditMaxPages {
+			complete = false
+			auditSnapshotComplete = false
 		}
 	}
-	matched := make(map[int64]remoteAuditLog)
-	matchedDistance := make(map[int64]time.Duration)
+
+	// List endpoints may omit request_body. Bound detail fan-out so large audit
+	// snapshots do not serialize thousands of upstream round trips or flood it.
+	const detailWorkers = 8
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	workerCount := detailWorkers
+	if len(logs) < workerCount {
+		workerCount = len(logs)
+	}
+	for worker := 0; worker < workerCount; worker++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for index := range jobs {
+				if auditRegistrationEmail(logs[index].RequestBody) != "" || logs[index].ID <= 0 {
+					continue
+				}
+				listLog := logs[index]
+				if cached, ok := retryAfterByAuditID[listLog.ID]; ok && cached.RetryAfter != nil && time.Now().Before(*cached.RetryAfter) {
+					logs[index].DetailUnavailable = true
+					logs[index].LastErrorCode = cached.LastErrorCode
+					if logs[index].LastErrorCode == "" {
+						logs[index].LastErrorCode = "detail_fetch_failed"
+					}
+					continue
+				}
+				var detail remoteAuditLog
+				endpoint := fmt.Sprintf("%s/api/v1/admin/audit-logs/%d", strings.TrimRight(baseURL, "/"), listLog.ID)
+				if err := s.get(ctx, endpoint, apiKey, &detail); err != nil {
+					logs[index].DetailUnavailable = true
+					logs[index].LastErrorCode = "detail_fetch_failed"
+					continue
+				}
+				fetchedAt := time.Now().UTC()
+				detail.DetailFetchedAt = &fetchedAt
+				if detail.ID != 0 && detail.ID != listLog.ID {
+					logs[index].DetailFetchedAt = detail.DetailFetchedAt
+					logs[index].DetailUnavailable = true
+					logs[index].LastErrorCode = "detail_id_mismatch"
+					continue
+				}
+				detailIDVerified := detail.ID == listLog.ID
+				timeConsistent := listLog.CreatedAt.IsZero() || detail.CreatedAt.IsZero() || listLog.CreatedAt.Equal(detail.CreatedAt)
+				if detail.ID == 0 {
+					detail.ID = listLog.ID
+				}
+				if listLog.Action != "" && detail.Action != "" && listLog.Action != detail.Action {
+					detail.SourceConflict = true
+				}
+				if listLog.StatusCode != 0 && detail.StatusCode != 0 && listLog.StatusCode != detail.StatusCode {
+					detail.SourceConflict = true
+				}
+				if detail.CreatedAt.IsZero() {
+					detail.CreatedAt = listLog.CreatedAt
+				}
+				if detail.Action == "" {
+					detail.Action = listLog.Action
+				}
+				if detail.StatusCode == 0 {
+					detail.StatusCode = listLog.StatusCode
+				}
+				listIP := userRiskAssociationIP(listLog.ClientIP)
+				detailIP := userRiskAssociationIP(detail.ClientIP)
+				if listIP != "" && detailIP != "" && listIP != detailIP {
+					detail.SourceIPConflict = true
+				}
+				if detail.ClientIP == "" {
+					detail.ClientIP = listLog.ClientIP
+				}
+				// These fields came from at least one original response, not from
+				// the cache publisher's former fallbacks. Conflicting raw values
+				// are never provenance for a newly reconstructed association.
+				detail.SourceVerified = detailIDVerified && timeConsistent && !detail.CreatedAt.IsZero() && !detail.CreatedAt.After(time.Now().UTC()) && detail.Action == "auth.register" && detail.StatusCode >= 200 && detail.StatusCode < 300 && !detail.SourceConflict && !detail.SourceIPConflict && userRiskAssociationIP(detail.ClientIP) != "" && auditRegistrationEmail(detail.RequestBody) != ""
+				logs[index] = detail
+			}
+		}()
+	}
+	for index := range logs {
+		if auditRegistrationEmail(logs[index].RequestBody) == "" && logs[index].ID > 0 {
+			jobs <- index
+		}
+	}
+	close(jobs)
+	workers.Wait()
 	for _, log := range logs {
-		if log.StatusCode < 200 || log.StatusCode >= 300 || strings.TrimSpace(log.ClientIP) == "" {
+		if log.DetailUnavailable {
+			complete = false
+			auditSnapshotComplete = false
+		}
+		// Unverified records with no matchable email can still represent a
+		// missing contributor; do not infer absence from an incomplete detail.
+		if !log.SourceVerified {
+			actionPageComplete = false
+		}
+	}
+
+	type matchedRegistration struct {
+		log remoteAuditLog
+		ip  string
+	}
+	matched := make(map[int64][]matchedRegistration, len(users))
+	taintedOwners := make(map[int64]bool)
+	for _, log := range logs {
+		if log.DetailUnavailable {
 			continue
 		}
 		email := auditRegistrationEmail(log.RequestBody)
 		if email == "" {
 			continue
 		}
-		user, ok := userByEmail[email]
-		if !ok {
+		owners := usersByEmail[email]
+		if len(owners) == 0 {
 			continue
 		}
-		distance := absDuration(log.CreatedAt.Sub(user.CreatedAt))
-		_, exists := matched[user.ID]
-		if exists && distance >= matchedDistance[user.ID] {
+		if log.SourceConflict || log.SourceIPConflict {
+			for _, owner := range owners {
+				taintedOwners[owner.ID] = true
+				entry := result[owner.ID]
+				entry.MatchStatus = "source_conflict"
+				entry.Incomplete = true
+				result[owner.ID] = entry
+			}
+			complete = false
 			continue
 		}
-		matched[user.ID] = log
-		matchedDistance[user.ID] = distance
+		if log.StatusCode < 200 || log.StatusCode >= 300 {
+			continue
+		}
+		ip := userRiskAssociationIP(log.ClientIP)
+		if ip == "" {
+			for _, owner := range owners {
+				taintedOwners[owner.ID] = true
+				entry := result[owner.ID]
+				entry.MatchStatus = "invalid_ip"
+				entry.Incomplete = true
+				result[owner.ID] = entry
+			}
+			complete = false
+			continue
+		}
+		if len(owners) != 1 {
+			for _, owner := range owners {
+				taintedOwners[owner.ID] = true
+				entry := result[owner.ID]
+				entry.MatchStatus = "ambiguous"
+				entry.Incomplete = true
+				result[owner.ID] = entry
+			}
+			complete = false
+			continue
+		}
+		matched[owners[0].ID] = append(matched[owners[0].ID], matchedRegistration{log: log, ip: ip})
 	}
 
-	// 兼容没有 request_body 的旧审计：只为尚未精确匹配的用户做近邻回退，
-	// 每条审计日志最多归属一个用户。
-	usedFallbackLogs := make(map[int64]struct{})
-	for _, log := range matched {
-		if log.ID > 0 {
-			usedFallbackLogs[log.ID] = struct{}{}
-		}
-	}
-	for _, user := range users {
-		if _, exists := matched[user.ID]; exists {
+	ipUsers := make(map[string]map[int64]struct{})
+	burstUsers := make(map[string]map[int64]map[int64]struct{})
+	uniqueUserIP := make(map[int64]string, len(matched))
+	for userID, records := range matched {
+		if taintedOwners[userID] {
 			continue
 		}
-		var best remoteAuditLog
-		bestDistance := time.Duration(1<<63 - 1)
-		for _, log := range logs {
-			if log.StatusCode < 200 || log.StatusCode >= 300 || strings.TrimSpace(log.ClientIP) == "" || auditRegistrationEmail(log.RequestBody) != "" {
-				continue
-			}
-			if log.ID > 0 {
-				if _, exists := usedFallbackLogs[log.ID]; exists {
-					continue
-				}
-			}
-			delta := log.CreatedAt.Sub(user.CreatedAt)
-			if delta < -3*time.Second || delta > 15*time.Second {
-				continue
-			}
-			if distance := absDuration(delta); distance < bestDistance {
-				best, bestDistance = log, distance
-			}
+		ips := make(map[string]struct{})
+		for _, record := range records {
+			ips[record.ip] = struct{}{}
 		}
-		if best.ClientIP != "" {
-			matched[user.ID] = best
-			if best.ID > 0 {
-				usedFallbackLogs[best.ID] = struct{}{}
+		if len(ips) != 1 {
+			taintedOwners[userID] = true
+			entry := result[userID]
+			entry.MatchStatus = "source_conflict"
+			entry.Incomplete = true
+			entry.ExactMatch = false
+			complete = false
+			result[userID] = entry
+			continue
+		}
+		for ip := range ips {
+			uniqueUserIP[userID] = ip
+			if ipUsers[ip] == nil {
+				ipUsers[ip] = make(map[int64]struct{})
 			}
+			ipUsers[ip][userID] = struct{}{}
 		}
 	}
-
-	counts := make(map[string]int)
-	burst := make(map[string]map[int64]int)
-	for _, log := range matched {
-		ip, _ := normalizeUsageIPAddress(log.ClientIP)
+	for userID, records := range matched {
+		ip := uniqueUserIP[userID]
 		if ip == "" {
 			continue
 		}
-		counts[ip]++
-		minute := log.CreatedAt.Truncate(time.Minute).Unix()
-		if burst[ip] == nil {
-			burst[ip] = make(map[int64]int)
+		for _, record := range records {
+			minute := record.log.CreatedAt.Truncate(time.Minute).Unix()
+			if burstUsers[ip] == nil {
+				burstUsers[ip] = make(map[int64]map[int64]struct{})
+			}
+			if burstUsers[ip][minute] == nil {
+				burstUsers[ip][minute] = make(map[int64]struct{})
+			}
+			burstUsers[ip][minute][userID] = struct{}{}
 		}
-		burst[ip][minute]++
 	}
-	result := make(map[int64]registrationIPInfo, len(matched))
-	for userID, log := range matched {
-		ip, _ := normalizeUsageIPAddress(log.ClientIP)
-		peak := 0
-		for _, count := range burst[ip] {
-			if count > peak {
-				peak = count
+	for userID, entry := range result {
+		records := matched[userID]
+		ip := uniqueUserIP[userID]
+		if ip != "" {
+			entry.IP = ip
+			entry.Count = len(ipUsers[ip])
+			entry.ExactMatch = true
+			entry.SourceVerified = len(records) > 0
+			entry.Incomplete = false
+			entry.MatchStatus = "confirmed"
+			for _, record := range records {
+				if !record.log.SourceVerified {
+					entry.SourceVerified = false
+				}
+				if record.ip == ip && record.log.ID > 0 {
+					entry.AuditLogIDs = append(entry.AuditLogIDs, record.log.ID)
+				}
+			}
+			entry.AuditLogIDs = uniquePositiveIDs(entry.AuditLogIDs)
+			for _, ids := range burstUsers[ip] {
+				if len(ids) > entry.BurstCount {
+					entry.BurstCount = len(ids)
+				}
+			}
+		} else if entry.MatchStatus == "missing_email" {
+			if hasUnavailableDetail(logs) {
+				entry.MatchStatus = "detail_unavailable"
+			}
+			entry.Incomplete = true
+			complete = false
+		}
+		result[userID] = entry
+	}
+
+	for userID, entry := range result {
+		if !entry.ExactMatch || entry.Incomplete {
+			complete = false
+		}
+		result[userID] = entry
+	}
+	if !auditSnapshotComplete {
+		complete = false
+		for userID, entry := range result {
+			if entry.ExactMatch {
+				entry.IP = ""
+				entry.Count = 0
+				entry.BurstCount = 0
+				entry.ExactMatch = false
+				entry.AuditLogIDs = nil
+				entry.MatchStatus = "incomplete_scan"
+				entry.Incomplete = true
+				result[userID] = entry
 			}
 		}
-		result[userID] = registrationIPInfo{IP: ip, Count: counts[ip], BurstCount: peak}
 	}
-	return result, complete
+	return registrationIPScan{
+		Info: result, Audits: logs, Complete: complete,
+		AuditSnapshotComplete: auditSnapshotComplete,
+		ActionComplete:        actionPageComplete && auditSnapshotComplete,
+		StartedAt:             startedAt,
+	}
+}
+
+func hasUnavailableDetail(logs []remoteAuditLog) bool {
+	for _, log := range logs {
+		if log.DetailUnavailable {
+			return true
+		}
+	}
+	return false
+}
+
+// registrationIPsFromCache reuses only a fresh, complete snapshot whose keyed
+// email fingerprints still match every currently listed account.
+func registrationIPsFromCache(stationID uint, apiKey string, users []remoteUser, rows []storage.RelayRegistrationAuditEvidence, now time.Time) (map[int64]registrationIPInfo, bool) {
+	if stationID == 0 || len(rows) == 0 {
+		return nil, false
+	}
+	var watermark *storage.RelayRegistrationAuditEvidence
+	userIDs := make(map[int64]struct{}, len(users))
+	ownersByFingerprint := make(map[string][]int64, len(users))
+	result := make(map[int64]registrationIPInfo, len(users))
+	for _, user := range users {
+		if user.ID <= 0 {
+			return nil, false
+		}
+		if _, exists := userIDs[user.ID]; exists {
+			return nil, false
+		}
+		userIDs[user.ID] = struct{}{}
+		result[user.ID] = registrationIPInfo{MatchStatus: "missing_email", Incomplete: true}
+		email := normalizeRiskEmail(user.Email)
+		if email == "" {
+			return nil, false
+		}
+		fingerprint := registrationAuditEmailFingerprint(stationID, apiKey, email)
+		ownersByFingerprint[fingerprint] = append(ownersByFingerprint[fingerprint], user.ID)
+	}
+	for index := range rows {
+		row := &rows[index]
+		if row.RelayStationID != stationID {
+			return nil, false
+		}
+		if row.AuditLogID == 0 {
+			if watermark != nil {
+				return nil, false
+			}
+			watermark = row
+			continue
+		}
+		if row.AuditLogID < 0 {
+			return nil, false
+		}
+	}
+	if watermark == nil || !watermark.ScanComplete || now.Before(watermark.LastSeenAt) || now.Sub(watermark.LastSeenAt) > registrationAuditCacheReuseTTL {
+		return nil, false
+	}
+	type cachedMatch struct {
+		ip             string
+		createdAt      time.Time
+		auditID        int64
+		sourceVerified bool
+	}
+	matches := make(map[int64][]cachedMatch, len(users))
+	for _, row := range rows {
+		if row.AuditLogID <= 0 || !row.ScanComplete || row.EmailFingerprint == "" {
+			continue
+		}
+		owners := ownersByFingerprint[row.EmailFingerprint]
+		if len(owners) == 0 {
+			continue
+		}
+		if row.MatchStatus == "unsuccessful" {
+			continue
+		}
+		if len(owners) != 1 || row.MatchStatus != "confirmed" || row.MatchedUserID != owners[0] || (row.Action != "" && row.Action != "auth.register") || row.StatusCode < 200 || row.StatusCode >= 300 {
+			return nil, false
+		}
+		ip := userRiskAssociationIP(row.ClientIP)
+		if ip == "" {
+			return nil, false
+		}
+		verified := row.SourceVerified && row.Action == "auth.register" && !row.AuditCreatedAt.IsZero() && !row.AuditCreatedAt.After(now) && row.DetailFetchedAt != nil && !row.DetailFetchedAt.IsZero()
+		// Preserve the old score-only minute fallback without writing a made-up
+		// audit timestamp or treating it as verified association provenance.
+		createdAt := row.AuditCreatedAt
+		if createdAt.IsZero() {
+			createdAt = row.LastSeenAt
+		}
+		matches[owners[0]] = append(matches[owners[0]], cachedMatch{ip: ip, createdAt: createdAt, auditID: row.AuditLogID, sourceVerified: verified})
+	}
+	ipUsers := make(map[string]map[int64]struct{})
+	burstUsers := make(map[string]map[int64]map[int64]struct{})
+	ipsByUser := make(map[int64]map[string]struct{}, len(users))
+	for userID, records := range matches {
+		if len(records) == 0 {
+			return nil, false
+		}
+		ips := make(map[string]struct{})
+		for _, record := range records {
+			ips[record.ip] = struct{}{}
+		}
+		if len(ips) != 1 {
+			return nil, false
+		}
+		ipsByUser[userID] = ips
+		ip := records[0].ip
+		if ipUsers[ip] == nil {
+			ipUsers[ip] = make(map[int64]struct{})
+		}
+		ipUsers[ip][userID] = struct{}{}
+		verified := len(records) > 0
+		for _, record := range records {
+			verified = verified && record.sourceVerified
+			minute := record.createdAt.Truncate(time.Minute).Unix()
+			if burstUsers[ip] == nil {
+				burstUsers[ip] = make(map[int64]map[int64]struct{})
+			}
+			if burstUsers[ip][minute] == nil {
+				burstUsers[ip][minute] = make(map[int64]struct{})
+			}
+			burstUsers[ip][minute][userID] = struct{}{}
+			entry := result[userID]
+			entry.AuditLogIDs = append(entry.AuditLogIDs, record.auditID)
+			result[userID] = entry
+		}
+		entry := result[userID]
+		entry.SourceVerified = verified
+		result[userID] = entry
+	}
+	for userID := range userIDs {
+		ips := ipsByUser[userID]
+		if len(ips) != 1 {
+			return nil, false
+		}
+		var ip string
+		for candidate := range ips {
+			ip = candidate
+		}
+		entry := result[userID]
+		entry.IP = ip
+		entry.Count = len(ipUsers[ip])
+		entry.ExactMatch = true
+		entry.Incomplete = false
+		entry.MatchStatus = "confirmed"
+		entry.AuditLogIDs = uniquePositiveIDs(entry.AuditLogIDs)
+		for _, ids := range burstUsers[ip] {
+			if len(ids) > entry.BurstCount {
+				entry.BurstCount = len(ids)
+			}
+		}
+		result[userID] = entry
+	}
+	return result, true
+}
+
+// registrationAuditEvidenceRows converts the transient remote response into a
+// minimal local projection. The request body is consumed only in memory; the
+// cache receives a keyed digest and a bounded status, never an email or body.
+func registrationAuditEvidenceRows(stationID uint, apiKey string, users []remoteUser, scan registrationIPScan) []storage.RelayRegistrationAuditEvidence {
+	if stationID == 0 {
+		return nil
+	}
+	owners := make(map[string][]remoteUser, len(users))
+	for _, user := range users {
+		if email := normalizeRiskEmail(user.Email); email != "" {
+			owners[email] = append(owners[email], user)
+		}
+	}
+	confirmedByAudit := make(map[int64]int64)
+	for userID, info := range scan.Info {
+		if info.MatchStatus != "confirmed" || !info.ExactMatch || info.Incomplete {
+			continue
+		}
+		for _, auditID := range info.AuditLogIDs {
+			if auditID > 0 {
+				confirmedByAudit[auditID] = userID
+			}
+		}
+	}
+	rows := make([]storage.RelayRegistrationAuditEvidence, 0, len(scan.Audits))
+	for _, log := range scan.Audits {
+		if log.ID <= 0 {
+			continue
+		}
+		row := storage.RelayRegistrationAuditEvidence{
+			RelayStationID: stationID,
+			AuditLogID:     log.ID,
+			Action:         log.Action,
+			AuditCreatedAt: log.CreatedAt,
+			StatusCode:     log.StatusCode,
+			SourceVerified: log.SourceVerified,
+			MatchStatus:    "unmatched",
+			LastSeenAt:     scan.StartedAt,
+		}
+		row.ClientIP = userRiskAssociationIP(log.ClientIP)
+		if log.DetailFetchedAt != nil {
+			value := log.DetailFetchedAt.UTC()
+			row.DetailFetchedAt = &value
+		}
+		email := auditRegistrationEmail(log.RequestBody)
+		if email != "" {
+			row.EmailFingerprint = registrationAuditEmailFingerprint(stationID, apiKey, email)
+		}
+		switch {
+		case log.DetailUnavailable:
+			row.MatchStatus = "detail_unavailable"
+			row.LastErrorCode = log.LastErrorCode
+			if row.LastErrorCode == "" {
+				row.LastErrorCode = "detail_fetch_failed"
+			}
+			retryAfter := scan.StartedAt.Add(5 * time.Minute)
+			row.RetryAfter = &retryAfter
+		case log.SourceIPConflict || log.SourceConflict:
+			row.MatchStatus = "source_conflict"
+		case log.StatusCode < 200 || log.StatusCode >= 300:
+			row.MatchStatus = "unsuccessful"
+			row.LastErrorCode = "registration_not_successful"
+		case email == "":
+			row.MatchStatus = "missing_email"
+		case len(owners[email]) == 0:
+			row.MatchStatus = "user_not_found"
+		case row.ClientIP == "":
+
+			row.MatchStatus = "invalid_ip"
+		case len(owners[email]) != 1:
+			row.MatchStatus = "ambiguous"
+		case confirmedByAudit[log.ID] > 0:
+			row.MatchStatus = "confirmed"
+			row.MatchedUserID = confirmedByAudit[log.ID]
+		default:
+			row.MatchStatus = "source_conflict"
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+func registrationAuditEmailFingerprint(stationID uint, apiKey, email string) string {
+	key := []byte(fmt.Sprintf("gateway-ops/registration-email/%d\x00%s", stationID, apiKey))
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(normalizeRiskEmail(email)))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func normalizeRiskEmail(value string) string {
@@ -2968,7 +3503,18 @@ func filterUsersBySearch(users []remoteUser, search string) []remoteUser {
 }
 
 func (s *Service) fetchUsers(ctx context.Context, baseURL, apiKey, search string) ([]remoteUser, error) {
+	users, _, err := s.fetchUsersWithCompleteness(ctx, baseURL, apiKey, search)
+	return users, err
+}
+
+// fetchUsersWithCompleteness preserves the ordinary listing behavior, but only
+// certifies a single consistent page for automatic action. Multiple upstream
+// pages lack an immutable snapshot token and cannot prove a complete current
+// contributor set, even when their totals happen to agree.
+func (s *Service) fetchUsersWithCompleteness(ctx context.Context, baseURL, apiKey, search string) ([]remoteUser, bool, error) {
 	users := make([]remoteUser, 0, 128)
+	complete := true
+	seenIDs := make(map[int64]struct{})
 	for pageNumber := 1; pageNumber <= 1000; pageNumber++ {
 		query := url.Values{}
 		query.Set("page", strconv.Itoa(pageNumber))
@@ -2987,25 +3533,40 @@ func (s *Service) fetchUsers(ctx context.Context, baseURL, apiKey, search string
 				break
 			}
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, false, ctx.Err()
 			}
 			if attempt == 0 {
 				select {
 				case <-time.After(250 * time.Millisecond):
 				case <-ctx.Done():
-					return nil, ctx.Err()
+					return nil, false, ctx.Err()
 				}
 			}
 		}
 		if fetchErr != nil {
-			return nil, fmt.Errorf("读取中转站用户列表失败: %w", fetchErr)
+			return nil, false, fmt.Errorf("读取中转站用户列表失败: %w", fetchErr)
+		}
+		// Certification is deliberately stricter than the display listing. A
+		// zero/missing count with non-empty items, duplicate IDs, or more than
+		// one page cannot prove all current contributors were observed.
+		if pageNumber != 1 || page.Page != 1 || page.Pages != 1 || page.Total != len(page.Items) || len(page.Items) > 500 {
+			complete = false
+		}
+		for _, user := range page.Items {
+			if user.ID <= 0 {
+				complete = false
+			}
+			if _, exists := seenIDs[user.ID]; exists {
+				complete = false
+			}
+			seenIDs[user.ID] = struct{}{}
 		}
 		users = append(users, page.Items...)
 		if len(page.Items) == 0 || (page.Pages > 0 && pageNumber >= page.Pages) || (page.Total > 0 && len(users) >= page.Total) {
-			break
+			return users, complete, nil
 		}
 	}
-	return users, nil
+	return users, false, nil
 }
 
 func (s *Service) userUsage(ctx context.Context, stationID uint, baseURL, apiKey string, users []remoteUser, rangeName string, since time.Time) (map[int64]UserUsageStats, int) {
