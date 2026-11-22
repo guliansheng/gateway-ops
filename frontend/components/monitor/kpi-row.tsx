@@ -1,7 +1,7 @@
 "use client"
 
 import { useState } from "react"
-import { ArrowUpRight, CircleDollarSign, DollarSign, Info, List, MessageSquare, RefreshCw, WalletCards } from "lucide-react"
+import { ArrowUpRight, CircleDollarSign, DollarSign, Info, List, MessageSquare, RefreshCw, TrendingUp, WalletCards } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -145,7 +145,7 @@ function UnlinkedAccountsDialog({ open, onOpenChange, range, rangeLabel }: { ope
   )
 }
 
-export function KpiRow({ range = "today" }: { range?: RelayUsageRange }) {
+export function KpiRow({ range = "today", variant = "overview" }: { range?: RelayUsageRange; variant?: "overview" | "channels" }) {
   const summary = useDashboardSummary(range)
   const [unlinkedOpen, setUnlinkedOpen] = useState(false)
 
@@ -156,6 +156,9 @@ export function KpiRow({ range = "today" }: { range?: RelayUsageRange }) {
   const totalBalance = data?.total_balance ?? 0
   const cumulativeRechargeAmount = data?.cumulative_recharge_amount ?? 0
   const consumptionAmount = data?.consumption_amount ?? 0
+  const userChargeAmount = data?.user_charge_amount ?? 0
+  // 区间收益 = 用户扣费 - 渠道消耗，与成本管理把用户扣费直接计入收入的口径一致。
+  const profitAmount = userChargeAmount - consumptionAmount
   const lowest = data?.lowest_balance ?? null
 
   const changeCount = data?.rate_change_count ?? 0
@@ -179,14 +182,16 @@ export function KpiRow({ range = "today" }: { range?: RelayUsageRange }) {
         <span className="text-muted-foreground">{"—"}</span>
       ),
     },
-    {
-      label: "累计充值",
-      value: cny(cumulativeRechargeAmount),
-      icon: WalletCards,
-      iconBg: "bg-success/10",
-      iconColor: "text-success",
-      footer: <span className="text-muted-foreground">全部渠道历史充值合计</span>,
-    },
+    ...(variant === "overview"
+      ? [{
+          label: "累计充值",
+          value: cny(cumulativeRechargeAmount),
+          icon: WalletCards,
+          iconBg: "bg-success/10",
+          iconColor: "text-success",
+          footer: <span className="text-muted-foreground">全部渠道历史充值合计</span>,
+        }]
+      : []),
     {
       label: "渠道状态",
       value: (
@@ -233,6 +238,25 @@ export function KpiRow({ range = "today" }: { range?: RelayUsageRange }) {
         </span>
       ),
     },
+    ...(variant === "channels"
+      ? [{
+          label: `${rangeLabel}收益`,
+          value: (
+            <span className={cn(profitAmount < 0 ? "text-danger" : "text-success")} title={`${rangeLabel}用户扣费 ${cny(userChargeAmount)} − 渠道消耗 ${cny(consumptionAmount)}`}>
+              {profitAmount < 0 ? "-" : ""}
+              {cny(Math.abs(profitAmount))}
+            </span>
+          ),
+          icon: TrendingUp,
+          iconBg: "bg-success/10",
+          iconColor: "text-success",
+          footer: (
+            <span className={cn(data && !data.user_charge_complete ? "text-warning" : "text-muted-foreground")}>
+              {data && !data.user_charge_complete ? "部分中转站统计失败，收益可能偏低" : "用户扣费减渠道消耗"}
+            </span>
+          ),
+        }]
+      : []),
     {
       label: `${rangeLabel}倍率变动`,
       value: (

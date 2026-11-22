@@ -95,7 +95,7 @@ export default function ChannelsPage() {
         </div>
       </header>
 
-      <KpiRow range={range} />
+      <KpiRow range={range} variant="channels" />
 
       <Card className="gap-0 border border-border py-0 shadow-none">
         <CardHeader className="flex flex-row items-center justify-between gap-3 px-4 py-3">
