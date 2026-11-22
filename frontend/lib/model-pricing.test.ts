@@ -57,6 +57,14 @@ test("group image prices have 1K/2K/4K columns, no original price and no rate mu
   assert.equal(formatModelPrice(pricingValue(image, "image_price_2k", group), true), "$0.02")
 })
 
+test("token columns keep canonical slots across items and include reference-only image prices", () => {
+  const basic = item({ input_price: 1e-6 })
+  const imageInput = item({ image_input_price: 0 })
+  const imageReference = item({ official_pricing: { image_output_price: 8e-6 } })
+  assert.deepEqual(pricingColumns([basic]).map((column) => column.key), ["input_price", "output_price", "cache_read_price", "cache_write_price"])
+  assert.deepEqual(pricingColumns([basic, imageInput, imageReference]).map((column) => column.key), ["input_price", "output_price", "cache_read_price", "cache_write_price", "image_input_price", "image_output_price"])
+})
+
 test("saved channel token units render 1.5/4.5 USD per million, not 1500000/4500000", () => {
   // Upstream admin types.ts mTokToPerToken saves the form's 1.5/4.5 as 1.5e-6/4.5e-6.
   const channel = item({ input_price: 1.5e-6, output_price: 4.5e-6, cache_read_price: 0, official_pricing: { input_price: 1.5e-6, output_price: 4.5e-6, cache_read_price: 0 }, official_pricing_source: "channel_pricing" })
@@ -64,7 +72,10 @@ test("saved channel token units render 1.5/4.5 USD per million, not 1500000/4500
   assert.equal(formatModelPrice(pricingValue(channel, "output_price")), "$4.5")
   assert.equal(formatModelPrice(pricingValue(channel, "cache_read_price")), "$0")
   assert.equal(pricingValue(channel, "cache_write_price"), null)
-  assert.equal(formatModelPrice(null), "—")
+  assert.equal(formatModelPrice(null), "")
+  assert.equal(formatModelPrice(undefined), "")
+  assert.equal(formatModelPrice(Number.NaN), "")
+  assert.equal(formatModelPrice(-1), "")
   assert.equal(formatModelPrice(pricingValue(channel, "input_price", { name: "Z-优先", rate_multiplier: 3 })), "$4.5")
   assert.equal(referenceLabel(channel), "渠道设置原价")
 })

@@ -33,8 +33,8 @@ export function pricingColumns(items: PublicModelPricingItem[]): PricingColumn[]
   if (items.some((item) => item.price_source === "group_image_pricing")) return imageColumns
   return [
     ...tokenColumns,
-    ...(items.some((item) => hasPrice(item.image_input_price)) ? [{ key: "image_input_price", label: "图片输入" } satisfies PricingColumn] : []),
-    ...(items.some((item) => hasPrice(item.image_output_price)) ? [{ key: "image_output_price", label: "图片输出" } satisfies PricingColumn] : []),
+    ...(items.some((item) => hasPrice(item.image_input_price) || hasPrice(item.official_pricing?.image_input_price)) ? [{ key: "image_input_price", label: "图片输入" } satisfies PricingColumn] : []),
+    ...(items.some((item) => hasPrice(item.image_output_price) || hasPrice(item.official_pricing?.image_output_price)) ? [{ key: "image_output_price", label: "图片输出" } satisfies PricingColumn] : []),
   ]
 }
 
@@ -76,7 +76,7 @@ export function pricingValue(item: PublicModelPricingItem, key: keyof PublicMode
 }
 
 export function formatModelPrice(value: number | null | undefined, perRequest = false, currency: "USD" | "CNY" = "USD"): string {
-  if (!hasPrice(value)) return "—"
+  if (!hasPrice(value)) return ""
   // Sub2API channel model_pricing and its default-pricing endpoint both return USD/token.
   // Its admin form converts USD/MTok to USD/token before saving; request prices are unscaled.
   const amount = perRequest ? value : value * 1_000_000
