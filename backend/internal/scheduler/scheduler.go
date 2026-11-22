@@ -125,6 +125,12 @@ func (s *Scheduler) Start() error {
 	} else {
 		s.accountDegradationID = entryID
 	}
+	if _, err := s.cron.AddFunc("@every 1m", s.runNewAccountDegradationTests); err != nil {
+		return err
+	}
+	if _, err := s.cron.AddFunc("@every 1m", s.runNewAccountCacheTests); err != nil {
+		return err
+	}
 	if err := s.configureSyncJobs(); err != nil {
 		return err
 	}

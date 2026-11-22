@@ -55,16 +55,23 @@ let failHistoryClear = true
 // A fixed delay can expire before the close/reopen interaction finishes.
 let groupRunGate = null
 let releaseGroupRun = null
+let accountRunGate = null
+let releaseAccountRun = null
 let failNextGroupRun = false
 let browser
 try {
   await server.listen()
   browser = await chromium.launch({ headless: true })
-  const context = await browser.newContext({ viewport: { width: 1840, height: 1080 } })
-  await context.route("**/api/**", async (route) => {
+  const context = await browser.newContext({ viewport: { width: 1840, height: 1080 }, serviceWorkers: "block" })
+  await context.route("**/*", async (route) => {
     const request = route.request()
     const url = new URL(request.url())
     const method = request.method()
+    if (url.origin !== `http://127.0.0.1:${port}`) {
+      errors.push(`unexpected external request: ${method} ${url.origin}${url.pathname}`)
+      return route.abort("blockedbyclient")
+    }
+    if (!url.pathname.startsWith("/api/")) return route.continue()
     const promptMatch = url.pathname.match(/^\/api\/relay-stations\/(\d+)\/degradation-prompts$/)
     const publicMatch = url.pathname.match(/^\/api\/public\/relay-stations\/(\d+)\/groups\/(\d+)\/degradation$/)
     if (publicMatch) {
@@ -81,6 +88,11 @@ try {
       assert.equal(method, "GET")
       return route.fulfill({ json: { data: { station: { id: Number(stationMatch[1]), name: "测试站" }, groups: [{ external_id: 101, name: "甲组", monitor_enabled: true }, { external_id: 102, name: "乙组", monitor_enabled: false }], accounts: [] } } })
     }
+    if (/^\/api\/relay-stations\/\d+\/new-account-tests\/status$/.test(url.pathname) && method === "GET") return route.fulfill({ json: { data: {} } })
+    const qualityLatestMatch = url.pathname.match(/^\/api\/relay-stations\/(\d+)\/accounts\/(\d+)\/degradation-test\/latest$/)
+    if (qualityLatestMatch && method === "GET") return route.fulfill({ json: { data: null } })
+    const cacheLatestMatch = url.pathname.match(/^\/api\/relay-stations\/(\d+)\/accounts\/(\d+)\/cache-test\/latest$/)
+    if (cacheLatestMatch && method === "GET") return route.fulfill({ json: { data: null } })
     const accountMatch = url.pathname.match(/^\/api\/relay-stations\/(\d+)\/accounts\/(\d+)\/(models|degradation)(?:\/(run|history)(?:\/(\d+))?)?$/)
     if (accountMatch) {
       if (accountMatch[3] === "models") return route.fulfill({ json: { data: ["candidate", "reviewer"] } })
@@ -99,8 +111,9 @@ try {
         const result = { ...record(8), method: body.method, status: "error", reason: "模拟上游 HTTP 403" }
         accountHistories.set(key, [result, ...(accountHistories.get(key) || [])])
         writes.push({ path: url.pathname, method, body })
-        // Delayed on purpose: the dialog must stay closable while the test runs.
-        await new Promise((done) => setTimeout(done, 400))
+        // A gate makes close/reopen assertions independent of rendering or GET latency.
+        if (accountRunGate) await accountRunGate
+        else await new Promise((done) => setTimeout(done, 400))
         return route.fulfill({ json: { data: result } })
       }
       return route.fulfill({ json: { data: { results: accountHistories.get(key) || [] } } })
@@ -406,7 +419,7 @@ try {
   console.log("PASS: per-row failure stage, method filter and review-only re-judge")
 
   await page.getByRole("button", { name: "测试测试账号降智能力", exact: true }).click()
-  dialog = page.getByRole("dialog", { name: "账号降智测试", exact: true })
+  dialog = page.getByRole("dialog", { name: "账号降智与缓存测试", exact: true })
   await dialog.getByLabel("测试题目", { exact: true }).selectOption("candy")
   await dialog.getByRole("combobox", { name: "调用模型", exact: true }).click()
   await page.getByRole("option", { name: "candidate", exact: true }).click()
@@ -417,13 +430,13 @@ try {
   if (process.env.GROUP_SETTINGS_ARTIFACTS) await page.screenshot({ path: `${process.env.GROUP_SETTINGS_ARTIFACTS}/account-degradation-desktop.png`, fullPage: true })
   await dialog.getByRole("button", { name: "Close", exact: true }).click()
   await page.getByRole("button", { name: "测试测试账号降智能力", exact: true }).click()
-  dialog = page.getByRole("dialog", { name: "账号降智测试", exact: true })
+  dialog = page.getByRole("dialog", { name: "账号降智与缓存测试", exact: true })
   await dialog.getByRole("button", { name: /糖果测试.*candidate/ }).waitFor()
   await dialog.getByRole("button", { name: "Close", exact: true }).click()
   console.log("PASS: manual account test, upstream error persisted and history reload")
   // 账号测试可加入分组历史：选分组导入后，分组弹窗出现“账号测试”徽标
   await page.getByRole("button", { name: "测试测试账号降智能力", exact: true }).click()
-  dialog = page.getByRole("dialog", { name: "账号降智测试", exact: true })
+  dialog = page.getByRole("dialog", { name: "账号降智与缓存测试", exact: true })
   await dialog.getByRole("button", { name: /加入分组历史/ }).first().click()
   const share = page.getByRole("dialog", { name: "加入分组降智历史", exact: true })
   await share.getByLabel("目标分组", { exact: true }).selectOption("101")
@@ -442,7 +455,7 @@ try {
 
   // 账号降智记录可清空
   await page.getByRole("button", { name: "测试测试账号降智能力", exact: true }).click()
-  dialog = page.getByRole("dialog", { name: "账号降智测试", exact: true })
+  dialog = page.getByRole("dialog", { name: "账号降智与缓存测试", exact: true })
   await dialog.getByRole("button", { name: /糖果测试.*candidate/ }).waitFor()
   await dialog.getByRole("button", { name: "清空记录", exact: true }).click()
   let confirmDialog = page.getByRole("alertdialog")
@@ -453,11 +466,15 @@ try {
   console.log("PASS: account degradation history can be cleared")
 
   // 关闭弹窗后账号测试在后台继续，重开显示运行中并自动补记录
+  accountRunGate = new Promise((resolve) => { releaseAccountRun = resolve })
   await dialog.getByRole("button", { name: "立即测试", exact: true }).click()
   await dialog.getByRole("button", { name: "Close", exact: true }).click()
   await page.getByRole("button", { name: "测试测试账号降智能力", exact: true }).click()
-  dialog = page.getByRole("dialog", { name: "账号降智测试", exact: true })
+  dialog = page.getByRole("dialog", { name: "账号降智与缓存测试", exact: true })
   await dialog.getByRole("button", { name: "测试中", exact: true }).waitFor({ timeout: 3000 })
+  releaseAccountRun()
+  accountRunGate = null
+  releaseAccountRun = null
   await dialog.getByRole("status").filter({ hasText: "测试完成，记录已保存" }).waitFor()
   assert.match(await dialog.locator("article").first().textContent(), /鹈鹕测试 · candidate/)
 

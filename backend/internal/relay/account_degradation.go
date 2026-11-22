@@ -60,6 +60,12 @@ func (s *Service) RunAccountDegradation(ctx context.Context, stationID uint, acc
 func (s *Service) runClaimedAccountDegradation(ctx context.Context, stationID uint, accountID int64, claimed storage.AccountDegradationRun, config storage.GroupDegradationConfig, fallback string, historyLimit int) (storage.AccountDegradationResult, error) {
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), groupDegradationRunTimeout)
 	defer cancel()
+	return s.runClaimedAccountDegradationInContext(runCtx, stationID, accountID, claimed, config, fallback, historyLimit)
+}
+
+// The once worker supplies one shared ten-minute context for both questions;
+// manual/scheduled callers retain their existing per-run cancellation behavior.
+func (s *Service) runClaimedAccountDegradationInContext(runCtx context.Context, stationID uint, accountID int64, claimed storage.AccountDegradationRun, config storage.GroupDegradationConfig, fallback string, historyLimit int) (storage.AccountDegradationResult, error) {
 	started := time.Now()
 	method := config.RunMethod
 	if method == "" {

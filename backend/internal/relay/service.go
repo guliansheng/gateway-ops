@@ -73,6 +73,8 @@ type Service struct {
 	latencyCache              map[string]latencyCacheEntry
 	dynamicMonitorMu          sync.Mutex
 	groupDegradationDueMu     sync.Mutex
+	newAccountCacheMu         sync.Mutex
+	newAccountDegradationMu   sync.Mutex
 	manualDegradationSlots    [3]sync.Mutex
 	scheduledDegradationSlots [2]sync.Mutex
 	publicMonitorMu           sync.Mutex
@@ -1449,7 +1451,7 @@ func (s *Service) AccountModels(ctx context.Context, stationID uint, accountID i
 	}
 	models := extractAccountModelIDs(raw)
 	if len(models) == 0 {
-		return nil, errors.New("该账号没有可用测试模型")
+		return nil, ErrAccountModelsUnavailable
 	}
 	return models, nil
 }

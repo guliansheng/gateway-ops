@@ -5,7 +5,7 @@ import { ListChecks, Loader2, Play, Square } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { ResultDialog, ResultFrame } from "@/components/monitor/group-degradation-settings"
-import { DegradationModelSelect, DegradationProtocolSelect } from "@/components/monitor/degradation-model-select"
+import { degradationControlClassName, DegradationModelSelect, DegradationProtocolSelect } from "@/components/monitor/degradation-model-select"
 import { apiFetch } from "@/lib/api"
 import { defaultDegradationConfig, degradationStatusMeta, type GroupDegradationResult } from "@/lib/group-degradation"
 import { cn } from "@/lib/utils"
@@ -75,8 +75,8 @@ function BatchForm({ stationID, accounts, onResult }: { stationID: number; accou
   return <div className="min-w-0 space-y-4">
     <p className="text-xs text-warning">将对 {accounts.length} 个账号逐个发起真实上游调用，产生费用。首选模型不存在时使用备选模型；失败或待确认不会判为降智。</p>
     <fieldset disabled={running} className="grid gap-3 sm:grid-cols-2">
-      <label className="space-y-1 text-xs font-medium"><span>测试题目</span><select aria-label="批量测试题目" className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm" value={config.method} onChange={(event) => setConfig({ ...config, method: event.target.value as typeof config.method })}><option value="pelican">鹈鹕测试</option><option value="candy">糖果测试</option></select></label>
-      <label className="space-y-1 text-xs font-medium"><span>思考强度</span><select aria-label="批量测试思考强度" className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm" value={config.effort} onChange={(event) => setConfig({ ...config, effort: event.target.value as typeof config.effort })}><option value="none">模型默认值</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label>
+      <label className="flex min-w-0 flex-col gap-2 text-xs font-medium"><span>测试题目</span><select aria-label="批量测试题目" className={degradationControlClassName} value={config.method} onChange={(event) => setConfig({ ...config, method: event.target.value as typeof config.method })}><option value="pelican">鹈鹕测试</option><option value="candy">糖果测试</option></select></label>
+      <label className="flex min-w-0 flex-col gap-2 text-xs font-medium"><span>思考强度</span><select aria-label="批量测试思考强度" className={degradationControlClassName} value={config.effort} onChange={(event) => setConfig({ ...config, effort: event.target.value as typeof config.effort })}><option value="none">模型默认值</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label>
       <DegradationModelSelect label="首选模型" models={models} value={config.model} loading={modelsLoading} disabled={running} onChange={(model) => setConfig({ ...config, model })} />
       <DegradationModelSelect label="备选模型" models={models} value={fallback} loading={modelsLoading} disabled={running} emptyLabel="不使用备选模型" onChange={setFallback} />
       <div className="sm:col-span-2"><DegradationModelSelect label="批量评审模型" models={models} value={config.judge_model} loading={modelsLoading} disabled={running} emptyLabel="沿用实际调用模型" onChange={(judge_model) => setConfig({ ...config, judge_model })} /></div>

@@ -17,6 +17,11 @@ import (
 
 func registerRelayStations(g *gin.RouterGroup, d *Deps) {
 	gp := g.Group("/relay-stations")
+	gp.GET("/:id/new-account-tests", func(c *gin.Context) { relayStationNewAccountTests(c, d) })
+	gp.GET("/:id/new-account-tests/status", func(c *gin.Context) { relayStationNewAccountTestsStatus(c, d) })
+	gp.PUT("/:id/new-account-tests", func(c *gin.Context) { updateRelayStationNewAccountTests(c, d) })
+	gp.GET("/:id/accounts/:external_id/cache-test/latest", func(c *gin.Context) { relayStationAccountCacheLatest(c, d) })
+	gp.GET("/:id/accounts/:external_id/degradation-test/latest", func(c *gin.Context) { relayStationAccountDegradationTestLatest(c, d) })
 	gp.GET("", func(c *gin.Context) { listRelayStations(c, d) })
 	gp.POST("", func(c *gin.Context) { createRelayStation(c, d) })
 	gp.POST("/sync-all", func(c *gin.Context) { syncAllRelayStations(c, d) })
@@ -34,6 +39,7 @@ func registerRelayStations(g *gin.RouterGroup, d *Deps) {
 	gp.GET("/:id/users/:user_id/balance-history", func(c *gin.Context) { relayStationUserBalanceHistory(c, d) })
 	gp.GET("/:id/accounts/:external_id/models", func(c *gin.Context) { relayStationAccountModels(c, d) })
 	gp.POST("/:id/accounts/:external_id/test", func(c *gin.Context) { relayStationTestAccount(c, d) })
+	gp.POST("/:id/accounts/:external_id/cache-test", func(c *gin.Context) { relayStationAccountCacheTest(c, d) })
 	gp.GET("/:id/accounts/:external_id/model-whitelist", func(c *gin.Context) { relayStationAccountModelWhitelist(c, d) })
 	gp.POST("/:id/accounts/:external_id/model-whitelist/sync", func(c *gin.Context) { syncRelayStationAccountModelWhitelist(c, d) })
 	gp.POST("/:id/accounts/:external_id/model-whitelist/test", func(c *gin.Context) { testRelayStationAccountModels(c, d) })

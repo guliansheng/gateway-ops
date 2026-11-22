@@ -9,6 +9,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Input } from "@/components/ui/input"
+import { degradationControlClassName } from "@/components/monitor/degradation-model-select"
 import { Switch } from "@/components/ui/switch"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
@@ -334,24 +335,24 @@ export function GroupDegradationSettings({ stationID, groupID, groupName, onSave
           <p className="text-[11px] leading-5 text-muted-foreground">至少保留一项；两项都启用时按各自间隔独立计时。</p>
         </div>
         <div className="grid gap-4 sm:grid-cols-2">
-          <label className="flex flex-col gap-3 text-xs font-medium" htmlFor={`${id}-pelican-interval`}><span>鹈鹕检测间隔（分钟）</span><Input id={`${id}-pelican-interval`} type="number" min={5} max={1440} step={1} value={config.pelican_interval_minutes} onChange={e=>update({pelican_interval_minutes:Number(e.target.value)})}/></label>
-          <label className="flex flex-col gap-3 text-xs font-medium" htmlFor={`${id}-candy-interval`}><span>糖果检测间隔（分钟）</span><Input id={`${id}-candy-interval`} type="number" min={5} max={1440} step={1} value={config.candy_interval_minutes} onChange={e=>update({candy_interval_minutes:Number(e.target.value)})}/></label>
+          <label className="flex flex-col gap-2 text-xs font-medium" htmlFor={`${id}-pelican-interval`}><span>鹈鹕检测间隔（分钟）</span><Input id={`${id}-pelican-interval`} type="number" min={5} max={1440} step={1} className={degradationControlClassName} value={config.pelican_interval_minutes} onChange={e=>update({pelican_interval_minutes:Number(e.target.value)})}/></label>
+          <label className="flex flex-col gap-2 text-xs font-medium" htmlFor={`${id}-candy-interval`}><span>糖果检测间隔（分钟）</span><Input id={`${id}-candy-interval`} type="number" min={5} max={1440} step={1} className={degradationControlClassName} value={config.candy_interval_minutes} onChange={e=>update({candy_interval_minutes:Number(e.target.value)})}/></label>
         </div>
       </section>
       <section className="space-y-3">
         <h4 className="border-b border-border pb-2 text-xs font-semibold text-foreground">模型与评审</h4>
         <div className="grid gap-4 sm:grid-cols-2">
-          <label className="flex flex-col gap-3 text-xs font-medium" htmlFor={`${id}-model`}><span>调用模型</span><Input id={`${id}-model`} list={`${id}-models`} value={config.model} onChange={(e) => update({ model: e.target.value })} placeholder="选择或输入模型名称" maxLength={256} /></label>
-          <label className="flex flex-col gap-3 text-xs font-medium" htmlFor={`${id}-judge`}><span>评审模型</span><Input id={`${id}-judge`} list={`${id}-models`} value={config.judge_model ?? ""} onChange={(e) => update({ judge_model: e.target.value })} placeholder="留空沿用调用模型" maxLength={256} /></label>
-          <label className="flex flex-col gap-3 text-xs font-medium" htmlFor={`${id}-effort`}><span>思考强度</span><select id={`${id}-effort`} className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm" value={config.effort} onChange={(e) => update({ effort: e.target.value as GroupDegradationConfig["effort"] })}><option value="none">模型默认值</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label>
+          <label className="flex flex-col gap-2 text-xs font-medium" htmlFor={`${id}-model`}><span>调用模型</span><Input id={`${id}-model`} list={`${id}-models`} className={degradationControlClassName} value={config.model} onChange={(e) => update({ model: e.target.value })} placeholder="选择或输入模型名称" maxLength={256} /></label>
+          <label className="flex flex-col gap-2 text-xs font-medium" htmlFor={`${id}-judge`}><span>评审模型</span><Input id={`${id}-judge`} list={`${id}-models`} className={degradationControlClassName} value={config.judge_model ?? ""} onChange={(e) => update({ judge_model: e.target.value })} placeholder="留空沿用调用模型" maxLength={256} /></label>
+          <label className="flex flex-col gap-2 text-xs font-medium" htmlFor={`${id}-effort`}><span>思考强度</span><select id={`${id}-effort`} className={degradationControlClassName} value={config.effort} onChange={(e) => update({ effort: e.target.value as GroupDegradationConfig["effort"] })}><option value="none">模型默认值</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></label>
         </div>
         <datalist id={`${id}-models`}>{models.map((model) => <option key={model} value={model} />)}</datalist>
       </section>
       <section className="space-y-3">
         <h4 className="border-b border-border pb-2 text-xs font-semibold text-foreground">历史与公开</h4>
         <div className="grid gap-4 sm:grid-cols-2">
-          <label className="flex flex-col gap-3 text-xs font-medium" htmlFor={`${id}-history-limit`}><span>历史最多保留（条）</span><Input id={`${id}-history-limit`} aria-label="历史最多保留（条）" type="number" min={1} max={1000} step={1} value={config.history_limit} onChange={(e) => update({ history_limit: Number(e.target.value) })} /><span className="block text-[11px] font-normal leading-5 text-muted-foreground">1–1000 条，成功与失败分别保留。调小并保存后会移除各自超出上限的旧记录。</span></label>
-          <label className="flex flex-col gap-3 text-xs font-medium" htmlFor={`${id}-visibility`}><span>公开测试结果</span><select id={`${id}-visibility`} className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm" value={config.result_visibility} onChange={(e) => update({ result_visibility: e.target.value as GroupDegradationConfig["result_visibility"], preview_mode: "hover" })}><option value="hide">不展示 · 仅悬浮说明通过情况</option><option value="show">展示 · 悬浮预览，点击展开详情</option></select></label>
+          <label className="flex flex-col gap-2 text-xs font-medium" htmlFor={`${id}-history-limit`}><span>历史最多保留（条）</span><Input id={`${id}-history-limit`} aria-label="历史最多保留（条）" type="number" min={1} max={1000} step={1} className={degradationControlClassName} value={config.history_limit} onChange={(e) => update({ history_limit: Number(e.target.value) })} /><span className="block text-[11px] font-normal leading-5 text-muted-foreground">1–1000 条，成功与失败分别保留。调小并保存后会移除各自超出上限的旧记录。</span></label>
+          <label className="flex flex-col gap-2 text-xs font-medium" htmlFor={`${id}-visibility`}><span>公开测试结果</span><select id={`${id}-visibility`} className={degradationControlClassName} value={config.result_visibility} onChange={(e) => update({ result_visibility: e.target.value as GroupDegradationConfig["result_visibility"], preview_mode: "hover" })}><option value="hide">不展示 · 仅悬浮说明通过情况</option><option value="show">展示 · 悬浮预览，点击展开详情</option></select></label>
         </div>
       </section>
     </fieldset>
