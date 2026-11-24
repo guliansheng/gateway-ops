@@ -1936,6 +1936,17 @@ type ChannelUsageTotal struct {
 // operator excluded from user-charge statistics keep their cost but are left
 // out of the user-charge side, so every user-charge view agrees with the KPI.
 func (s *Service) ChannelUsageTotals(ctx context.Context, channels []storage.Channel, rangeName string, since time.Time) (map[uint]ChannelUsageTotal, error) {
+	return s.channelUsageTotals(ctx, channels, rangeName, since, false)
+}
+
+// MonitoredChannelUsageTotals retains paused channels in URL/binding resolution
+// while fetching usage only for enabled channels. This avoids both unnecessary
+// upstream requests and reattributing a paused channel's accounts to another one.
+func (s *Service) MonitoredChannelUsageTotals(ctx context.Context, channels []storage.Channel, rangeName string, since time.Time) (map[uint]ChannelUsageTotal, error) {
+	return s.channelUsageTotals(ctx, channels, rangeName, since, true)
+}
+
+func (s *Service) channelUsageTotals(ctx context.Context, channels []storage.Channel, rangeName string, since time.Time, monitoredOnly bool) (map[uint]ChannelUsageTotal, error) {
 	stations, err := s.stations.List()
 	if err != nil {
 		return nil, err
@@ -1969,6 +1980,9 @@ func (s *Service) ChannelUsageTotals(ctx context.Context, channels []storage.Cha
 			accountByExternalID[account.ExternalID] = account
 		}
 		bindings := resolveChannelUsageCostBindings(channels, accounts, overrides, rateByChannel)
+		if monitoredOnly {
+			bindings = monitoredChannelUsageBindings(channels, bindings)
+		}
 		if len(bindings) == 0 {
 			continue
 		}
@@ -1989,6 +2003,11 @@ func (s *Service) ChannelUsageTotals(ctx context.Context, channels []storage.Cha
 				total.Complete = false
 			} else {
 				cost, multiplierBits, usesAccountCost := channelBoundAccountCostCalculation(stats, binding)
+				if !validChannelUsageAmount(stats.UserCharge) || !validChannelUsageAmount(stats.BaseCost) || !validChannelUsageAmount(stats.AccountCost) || !validChannelUsageAmount(cost) {
+					total.Complete = false
+					totals[channelID] = total
+					continue
+				}
 				total.Cost += cost
 				// 运营标记为“不计入用户扣费统计”的账号只从收入侧剔除：成本、
 				// 账号归属和完整性判定保持原样，余额结算与利润判断不受影响。
@@ -2105,6 +2124,23 @@ type channelUsageCostBinding struct {
 	Mode       string
 	GroupName  string
 	Multiplier *float64
+}
+
+func validChannelUsageAmount(value float64) bool {
+	return value >= 0 && !math.IsNaN(value) && !math.IsInf(value, 0)
+}
+
+func monitoredChannelUsageBindings(channels []storage.Channel, bindings map[int64]channelUsageCostBinding) map[int64]channelUsageCostBinding {
+	enabled := make(map[uint]bool, len(channels))
+	for _, channel := range channels {
+		enabled[channel.ID] = channel.MonitorEnabled
+	}
+	for accountID, binding := range bindings {
+		if !enabled[binding.ChannelID] {
+			delete(bindings, accountID)
+		}
+	}
+	return bindings
 }
 
 // resolveChannelUsageCostBindings returns the channel and, when available, the

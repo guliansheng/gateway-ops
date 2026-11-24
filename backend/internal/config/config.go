@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spf13/viper"
 	"github.com/guliansheng/gateway-ops/internal/auth"
 	"github.com/guliansheng/gateway-ops/internal/storage"
+	"github.com/spf13/viper"
 )
 
 type Config struct {
@@ -141,10 +141,11 @@ type RetentionConfig struct {
 //   - SendMaxAttempts：单条通知发送失败时最多尝试次数（含首次）。
 //     1 = 不重试。重试采用指数退避：1s / 2s / 4s …，上限 30s。
 type NotificationsConfig struct {
-	BatchRateChanges          bool    `mapstructure:"batchRateChanges"`
-	MinChangePct              float64 `mapstructure:"minChangePct"`
-	BalanceLowCooldownMinutes int     `mapstructure:"balanceLowCooldownMinutes"`
-	SendMaxAttempts           int     `mapstructure:"sendMaxAttempts"`
+	BatchRateChanges                     bool    `mapstructure:"batchRateChanges"`
+	MinChangePct                         float64 `mapstructure:"minChangePct"`
+	BalanceLowCooldownMinutes            int     `mapstructure:"balanceLowCooldownMinutes"`
+	ChannelProfitNegativeCooldownMinutes int     `mapstructure:"channelProfitNegativeCooldownMinutes"`
+	SendMaxAttempts                      int     `mapstructure:"sendMaxAttempts"`
 }
 
 type LogConfig struct {
@@ -278,6 +279,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("notifications.batchRateChanges", true)
 	v.SetDefault("notifications.minChangePct", 0)
 	v.SetDefault("notifications.balanceLowCooldownMinutes", 60)
+	v.SetDefault("notifications.channelProfitNegativeCooldownMinutes", 60)
 	v.SetDefault("notifications.sendMaxAttempts", 3)
 
 	v.SetDefault("log.level", "info")

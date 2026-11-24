@@ -68,6 +68,9 @@ notifications:
   # 同一上游的 balance_low 在 N 分钟内只发一次。0 = 每次扫描发现 < 阈值都发。
   # 状态持久化在 notification_cooldowns 表，跨重启依然生效。
   balanceLowCooldownMinutes: 60
+  # 同一启用渠道的负收益提醒跨全部时间范围共享冷却，持久化且跨重启生效。
+  # 后台每 5 分钟检查本地时区今日收益；<=0 仍使用安全默认 60 分钟。
+  channelProfitNegativeCooldownMinutes: 60
   # 单条通知发送失败时最多重试次数（含首次）。1 = 不重试。
   # 退避：1s / 2s / 4s … 上限 30s。
   sendMaxAttempts: 3

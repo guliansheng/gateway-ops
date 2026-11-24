@@ -1,0 +1,236 @@
+// Package channelstats shares channel amount conversion and profit checks
+// between read-only metrics, the authenticated check endpoint, and the scheduler.
+package channelstats
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"time"
+
+	"github.com/guliansheng/gateway-ops/internal/notify"
+	"github.com/guliansheng/gateway-ops/internal/relay"
+	"github.com/guliansheng/gateway-ops/internal/storage"
+)
+
+var ErrInvalidRange = errors.New("range must be one of today, 24h, 7d, 30d, all")
+
+const ProfitEpsilon = 1e-9
+
+// SinceAt retains the dashboard's calendar-day and process-local timezone rules.
+// Unknown GET ranges continue to default to today; mutation callers must validate.
+func SinceAt(now time.Time, raw string) (time.Time, string) {
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	switch raw {
+	case "all":
+		return time.Time{}, "all"
+	case "24h":
+		return now.Add(-24 * time.Hour), "24h"
+	case "7d":
+		return start.AddDate(0, 0, -6), "7d"
+	case "30d":
+		return start.AddDate(0, 0, -29), "30d"
+	default:
+		return start, "today"
+	}
+}
+
+func ValidRange(raw string) bool {
+	switch raw {
+	case "today", "24h", "7d", "30d", "all":
+		return true
+	default:
+		return false
+	}
+}
+
+type Metric struct {
+	ChannelID                uint    `json:"channel_id"`
+	ConsumptionAmount        float64 `json:"consumption_amount"`
+	CumulativeRechargeAmount float64 `json:"cumulative_recharge_amount"`
+	UserChargeAmount         float64 `json:"user_charge_amount"`
+	MatchedAccountCount      int     `json:"matched_account_count"`
+	UserChargeComplete       bool    `json:"user_charge_complete"`
+	CurrentBalance           float64 `json:"current_balance"`
+}
+
+// Amounts converts only channel consumption; recharges and user charges already
+// use paid currency. Manual channels consume the attributed relay cost ledger.
+func Amounts(item storage.Channel, interval relay.ChannelUsageTotal, balanceConsumption, recharge float64) Metric {
+	currentBalance := float64(0)
+	if balance := item.CurrentBalanceAmount(); balance != nil {
+		currentBalance = *balance
+	}
+	if item.BalanceMode == storage.BalanceModeManual {
+		balanceConsumption = interval.Cost
+	}
+	return Metric{
+		ChannelID: item.ID, ConsumptionAmount: item.ActualAmount(balanceConsumption), CumulativeRechargeAmount: recharge,
+		UserChargeAmount: interval.UserCharge, MatchedAccountCount: interval.MatchedAccountCount,
+		UserChargeComplete: interval.Complete, CurrentBalance: currentBalance,
+	}
+}
+
+// Profit is known only for complete, associated, nonnegative finite amounts.
+func (m Metric) Profit() (float64, bool) {
+	if !m.UserChargeComplete || m.MatchedAccountCount <= 0 || !validAmount(m.UserChargeAmount) || !validAmount(m.ConsumptionAmount) {
+		return 0, false
+	}
+	return m.UserChargeAmount - m.ConsumptionAmount, true
+}
+
+func validAmount(value float64) bool {
+	return value >= 0 && !math.IsNaN(value) && !math.IsInf(value, 0)
+}
+
+type ChannelSource interface {
+	List() ([]storage.Channel, error)
+}
+
+type ConsumptionSource interface {
+	ChannelConsumptionTotals(since time.Time) (map[uint]float64, error)
+}
+
+type RechargeSource interface {
+	ChannelRechargeTotals() (map[uint]float64, error)
+}
+
+type UsageSource interface {
+	ChannelUsageTotals(context.Context, []storage.Channel, string, time.Time) (map[uint]relay.ChannelUsageTotal, error)
+	MonitoredChannelUsageTotals(context.Context, []storage.Channel, string, time.Time) (map[uint]relay.ChannelUsageTotal, error)
+}
+
+type Dispatcher interface {
+	Dispatch(context.Context, notify.Message) error
+}
+
+type Service struct {
+	channels    ChannelSource
+	consumption ConsumptionSource
+	recharges   RechargeSource
+	usage       UsageSource
+	dispatcher  Dispatcher
+	log         *slog.Logger
+	now         func() time.Time
+}
+
+func New(channels ChannelSource, consumption ConsumptionSource, recharges RechargeSource, usage UsageSource, dispatcher Dispatcher, log *slog.Logger) *Service {
+	return &Service{channels: channels, consumption: consumption, recharges: recharges, usage: usage, dispatcher: dispatcher, log: log, now: time.Now}
+}
+
+func (s *Service) Metrics(ctx context.Context, rawRange string) ([]Metric, error) {
+	since, rangeName := SinceAt(s.now(), rawRange)
+	channels, err := s.channels.List()
+	if err != nil {
+		return nil, err
+	}
+	recharges, err := s.recharges.ChannelRechargeTotals()
+	if err != nil {
+		return nil, err
+	}
+	consumption, err := s.consumption.ChannelConsumptionTotals(since)
+	if err != nil {
+		return nil, err
+	}
+	usage, err := s.usage.ChannelUsageTotals(ctx, channels, rangeName, since)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]Metric, 0, len(channels))
+	for _, item := range channels {
+		result = append(result, Amounts(item, usage[item.ID], consumption[item.ID], recharges[item.ID]))
+	}
+	return result, nil
+}
+
+// ProfitAlertCheck reports detection, not successful delivery. The dispatcher
+// can suppress a negative channel because of subscriptions or persistent cooldown.
+type ProfitAlertCheck struct {
+	Range              string `json:"range"`
+	CheckedCount       int    `json:"checked_count"`
+	NegativeCount      int    `json:"negative_count"`
+	SkippedCount       int    `json:"skipped_count"`
+	DispatchErrorCount int    `json:"dispatch_error_count"`
+}
+
+func (s *Service) CheckProfitAlerts(ctx context.Context, rawRange string) (ProfitAlertCheck, error) {
+	result := ProfitAlertCheck{Range: rawRange}
+	if !ValidRange(rawRange) {
+		return result, ErrInvalidRange
+	}
+	if s.dispatcher == nil {
+		return result, errors.New("channel profit notifications are unavailable")
+	}
+	now := s.now()
+	since, rangeName := SinceAt(now, rawRange)
+	channels, err := s.channels.List()
+	if err != nil {
+		return result, err
+	}
+	enabled := false
+	for _, item := range channels {
+		enabled = enabled || item.MonitorEnabled
+	}
+	if !enabled {
+		return result, nil
+	}
+	consumption, err := s.consumption.ChannelConsumptionTotals(since)
+	if err != nil {
+		return result, err
+	}
+	// Preserve the full channel set for account attribution, but do not fetch
+	// usage for paused channels. Removing paused channels before attribution
+	// could turn an ambiguous URL into an incorrect match on an enabled channel.
+	usage, err := s.usage.MonitoredChannelUsageTotals(ctx, channels, rangeName, since)
+	if err != nil {
+		return result, err
+	}
+	for _, item := range channels {
+		if !item.MonitorEnabled {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+		metric := Amounts(item, usage[item.ID], consumption[item.ID], 0)
+		profit, complete := metric.Profit()
+		// Zero retains the legacy default multiplier of 1; corrupted negative
+		// or non-finite multipliers must not silently produce a loss alert.
+		if !complete || !validAmount(item.RechargeMultiplier) {
+			result.SkippedCount++
+			continue
+		}
+		result.CheckedCount++
+		if profit >= -ProfitEpsilon {
+			continue
+		}
+		result.NegativeCount++
+		if err := s.dispatcher.Dispatch(ctx, profitMessage(item, metric, profit, rangeName, since, now)); err != nil {
+			result.DispatchErrorCount++
+			if s.log != nil {
+				s.log.Warn("channel negative profit notification failed", "channel_id", item.ID, "range", rangeName, "err", err)
+			}
+		}
+	}
+	return result, nil
+}
+
+func profitMessage(item storage.Channel, metric Metric, profit float64, rangeName string, since, until time.Time) notify.Message {
+	start := "全部历史"
+	if !since.IsZero() {
+		start = since.Format("2006-01-02 15:04:05 -07:00")
+	}
+	profitDigits := 6
+	if math.Abs(profit) < 0.0000005 {
+		profitDigits = 9
+	}
+	return notify.Message{
+		Event: storage.EventChannelProfitNegative, ChannelID: item.ID,
+		Subject: fmt.Sprintf("【渠道负收益提醒】%s", item.Name),
+		Body: fmt.Sprintf("渠道：%s\n统计范围：%s\n区间：%s 至 %s\n用户扣费：%.6f\n渠道消耗：%.6f\n渠道收益：%.*f\n关联账号：%d（统计完整）",
+			item.Name, rangeName, start, until.Format("2006-01-02 15:04:05 -07:00"), metric.UserChargeAmount, metric.ConsumptionAmount, profitDigits, profit, metric.MatchedAccountCount),
+		Extra: map[string]any{"range": rangeName, "user_charge_amount": metric.UserChargeAmount, "consumption_amount": metric.ConsumptionAmount, "profit_amount": profit},
+	}
+}

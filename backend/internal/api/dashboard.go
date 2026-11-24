@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/guliansheng/gateway-ops/internal/channelstats"
 	"github.com/guliansheng/gateway-ops/internal/relay"
 	"github.com/guliansheng/gateway-ops/internal/storage"
 )
@@ -362,19 +363,7 @@ func dashboardSince(raw string) (time.Time, string) {
 }
 
 func dashboardSinceAt(now time.Time, raw string) (time.Time, string) {
-	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	switch raw {
-	case "all":
-		return time.Time{}, "all"
-	case "24h":
-		return now.Add(-24 * time.Hour), "24h"
-	case "7d":
-		return start.AddDate(0, 0, -6), "7d"
-	case "30d":
-		return start.AddDate(0, 0, -29), "30d"
-	default:
-		return start, "today"
-	}
+	return channelstats.SinceAt(now, raw)
 }
 
 func relayDashboardStats(d *Deps, since time.Time) ([]relayDashboardStat, error) {

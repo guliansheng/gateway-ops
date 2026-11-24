@@ -9,12 +9,19 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/guliansheng/gateway-ops/internal/channelstats"
 	"github.com/guliansheng/gateway-ops/internal/config"
 	"github.com/guliansheng/gateway-ops/internal/monitor"
 	"github.com/guliansheng/gateway-ops/internal/relay"
 	"github.com/guliansheng/gateway-ops/internal/storage"
 	"github.com/robfig/cron/v3"
 )
+
+type channelProfitChecker interface {
+	CheckProfitAlerts(context.Context, string) (channelstats.ProfitAlertCheck, error)
+}
+
+const channelProfitCheckInterval = "@every 5m"
 
 type Scheduler struct {
 	cfg                       config.SchedulerConfig
@@ -26,6 +33,8 @@ type Scheduler struct {
 	notifies                  *storage.Notifications
 	settings                  *storage.Settings
 	relay                     *relay.Service
+	channelProfit             channelProfitChecker
+	channelProfitRunning      atomic.Bool
 	legacyBalanceID           cron.EntryID
 	legacyRateID              cron.EntryID
 	channelSyncID             cron.EntryID
@@ -56,18 +65,20 @@ func New(
 	notifies *storage.Notifications,
 	settings *storage.Settings,
 	relaySvc *relay.Service,
+	channelProfit channelProfitChecker,
 	log *slog.Logger,
 ) *Scheduler {
 	return &Scheduler{
-		cfg:      cfg,
-		log:      log,
-		cron:     cron.New(cron.WithSeconds()),
-		monitor:  m,
-		monLogs:  monLogs,
-		rates:    rates,
-		notifies: notifies,
-		settings: settings,
-		relay:    relaySvc,
+		cfg:           cfg,
+		log:           log,
+		cron:          cron.New(cron.WithSeconds()),
+		monitor:       m,
+		monLogs:       monLogs,
+		rates:         rates,
+		notifies:      notifies,
+		settings:      settings,
+		relay:         relaySvc,
+		channelProfit: channelProfit,
 	}
 }
 
@@ -130,6 +141,11 @@ func (s *Scheduler) Start() error {
 	}
 	if _, err := s.cron.AddFunc("@every 1m", s.runNewAccountCacheTests); err != nil {
 		return err
+	}
+	if s.channelProfit != nil {
+		if _, err := s.cron.AddFunc(channelProfitCheckInterval, s.runChannelProfitAlerts); err != nil {
+			return err
+		}
 	}
 	if err := s.configureSyncJobs(); err != nil {
 		return err

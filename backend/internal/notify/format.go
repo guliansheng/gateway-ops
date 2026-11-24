@@ -24,6 +24,8 @@ func notificationIcon(msg Message) string {
 	switch msg.Event {
 	case storage.EventBalanceLow:
 		return "💸"
+	case storage.EventChannelProfitNegative:
+		return "📉"
 	case storage.EventRateChanged:
 		return "📊"
 	case storage.EventLoginFailed:

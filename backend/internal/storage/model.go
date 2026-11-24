@@ -289,11 +289,12 @@ func (NotificationChannel) TableName() string { return "notification_channels" }
 type NotificationEvent string
 
 const (
-	EventBalanceLow    NotificationEvent = "balance_low"
-	EventRateChanged   NotificationEvent = "rate_changed"
-	EventLoginFailed   NotificationEvent = "login_failed"
-	EventCaptchaFailed NotificationEvent = "captcha_failed"
-	EventMonitorFailed NotificationEvent = "monitor_failed"
+	EventBalanceLow            NotificationEvent = "balance_low"
+	EventChannelProfitNegative NotificationEvent = "channel_profit_negative"
+	EventRateChanged           NotificationEvent = "rate_changed"
+	EventLoginFailed           NotificationEvent = "login_failed"
+	EventCaptchaFailed         NotificationEvent = "captcha_failed"
+	EventMonitorFailed         NotificationEvent = "monitor_failed"
 	// EventAdminLoginBlocked 后台管理员登录连续失败触发限流锁定。
 	// 与 EventLoginFailed（渠道登录失败）区分开：这条是有人在爆破后台。
 	EventAdminLoginBlocked NotificationEvent = "admin_login_blocked"

@@ -40,6 +40,7 @@ type Deps struct {
 	Help          *storage.HelpDocuments
 	Scheduler     *scheduler.Scheduler
 	Dispatcher    *notify.Dispatcher
+	ChannelStats  channelStatistics
 	Log           *slog.Logger
 
 	// Frontend 可选：传入嵌入的前端 dist 文件系统。nil 表示不挂载（本地开发用 vite dev server）。

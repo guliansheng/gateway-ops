@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/guliansheng/gateway-ops/internal/channel"
+	"github.com/guliansheng/gateway-ops/internal/channelstats"
 	"github.com/guliansheng/gateway-ops/internal/progress"
 	"github.com/guliansheng/gateway-ops/internal/relay"
 	"github.com/guliansheng/gateway-ops/internal/storage"
@@ -23,6 +25,7 @@ func registerChannels(g *gin.RouterGroup, d *Deps) {
 	gp := g.Group("/channels")
 	gp.GET("", func(c *gin.Context) { listChannels(c, d) })
 	gp.GET("/metrics", func(c *gin.Context) { channelMetrics(c, d) })
+	gp.POST("/profit-alerts/check", func(c *gin.Context) { checkChannelProfitAlerts(c, d) })
 	gp.GET("/latency-trends", func(c *gin.Context) { channelLatencyTrends(c, d) })
 	gp.POST("/sync-all", func(c *gin.Context) { syncAllChannels(c, d) })
 	gp.POST("", func(c *gin.Context) { createChannel(c, d) })
@@ -225,29 +228,22 @@ func additionalAccountInputs(items []channelAccountInput) []channel.AdditionalAc
 	return accounts
 }
 
-type channelMetricView struct {
-	ChannelID                uint    `json:"channel_id"`
-	ConsumptionAmount        float64 `json:"consumption_amount"`
-	CumulativeRechargeAmount float64 `json:"cumulative_recharge_amount"`
-	UserChargeAmount         float64 `json:"user_charge_amount"`
-	MatchedAccountCount      int     `json:"matched_account_count"`
-	UserChargeComplete       bool    `json:"user_charge_complete"`
-	CurrentBalance           float64 `json:"current_balance"`
+type channelMetricView = channelstats.Metric
+
+type channelStatistics interface {
+	Metrics(context.Context, string) ([]channelstats.Metric, error)
+	CheckProfitAlerts(context.Context, string) (channelstats.ProfitAlertCheck, error)
 }
 
 func channelAmounts(item storage.Channel, interval relay.ChannelUsageTotal, balanceConsumption, recharge float64) channelMetricView {
-	currentBalance := float64(0)
-	if balance := item.CurrentBalanceAmount(); balance != nil {
-		currentBalance = *balance
+	return channelstats.Amounts(item, interval, balanceConsumption, recharge)
+}
+
+func channelStatisticsService(d *Deps) channelStatistics {
+	if d.ChannelStats != nil {
+		return d.ChannelStats
 	}
-	if item.BalanceMode == storage.BalanceModeManual {
-		balanceConsumption = interval.Cost
-	}
-	return channelMetricView{
-		ChannelID: item.ID, ConsumptionAmount: item.ActualAmount(balanceConsumption), CumulativeRechargeAmount: recharge,
-		UserChargeAmount: interval.UserCharge, MatchedAccountCount: interval.MatchedAccountCount,
-		UserChargeComplete: interval.Complete, CurrentBalance: currentBalance,
-	}
+	return channelstats.New(d.Channels, d.Rates, d.Operations, d.Relay, d.Dispatcher, d.Log)
 }
 
 type channelLatencyTrendView struct {
@@ -256,30 +252,38 @@ type channelLatencyTrendView struct {
 }
 
 func channelMetrics(c *gin.Context, d *Deps) {
-	since, rangeName := operationSince(c.DefaultQuery("range", "today"))
-	channels, err := d.Channels.List()
+	result, err := channelStatisticsService(d).Metrics(c.Request.Context(), c.DefaultQuery("range", "today"))
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
-	recharges, err := d.Operations.ChannelRechargeTotals()
+	c.JSON(http.StatusOK, gin.H{"data": result})
+}
+
+func checkChannelProfitAlerts(c *gin.Context, d *Deps) {
+	var in struct {
+		Range string `json:"range"`
+	}
+	// Do not accept any client-calculated amount. Reject trailing JSON and
+	// unknown fields rather than silently accepting a misleading payload.
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&in); err != nil {
+		fail(c, http.StatusBadRequest, errors.New("invalid profit check JSON body"))
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		fail(c, http.StatusBadRequest, errors.New("profit check body must contain one JSON object"))
+		return
+	}
+	if !channelstats.ValidRange(in.Range) {
+		fail(c, http.StatusBadRequest, channelstats.ErrInvalidRange)
+		return
+	}
+	result, err := channelStatisticsService(d).CheckProfitAlerts(c.Request.Context(), in.Range)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
-	}
-	consumption, err := d.Rates.ChannelConsumptionTotals(since)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, err)
-		return
-	}
-	usage, err := d.Relay.ChannelUsageTotals(c.Request.Context(), channels, rangeName, since)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, err)
-		return
-	}
-	result := make([]channelMetricView, 0, len(channels))
-	for _, item := range channels {
-		result = append(result, channelAmounts(item, usage[item.ID], consumption[item.ID], recharges[item.ID]))
 	}
 	c.JSON(http.StatusOK, gin.H{"data": result})
 }

@@ -31,6 +31,7 @@ export type CaptchaProviderType =
 export type MonitorJob = "login" | "balance" | "rates"
 
 export type NotificationEvent =
+  | "channel_profit_negative"
   | "balance_low"
   | "rate_changed"
   | "login_failed"
@@ -93,6 +94,14 @@ export interface ChannelMetric {
   matched_account_count: number
   user_charge_complete: boolean
   current_balance: number
+}
+
+export interface ChannelProfitCheckResult {
+  range: RelayUsageRange
+  checked_count: number
+  negative_count: number
+  skipped_count: number
+  dispatch_error_count: number
 }
 
 export interface CaptchaConfig {

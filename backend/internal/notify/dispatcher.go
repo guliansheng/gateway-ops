@@ -11,9 +11,16 @@ import (
 	"github.com/guliansheng/gateway-ops/internal/storage"
 )
 
+// NotificationStore is the dispatcher's durable subscription/audit boundary.
+// Keeping it narrow also lets tests verify the complete chain without network IO.
+type NotificationStore interface {
+	ListEnabledChannels() ([]storage.NotificationChannel, error)
+	AppendLog(*storage.NotificationLog) error
+}
+
 // Dispatcher 把单条事件 fan-out 到所有启用的通知渠道，并按 Policy 做去抖。
 type Dispatcher struct {
-	repo     *storage.Notifications
+	repo     NotificationStore
 	cipher   *crypto.Cipher
 	log      *slog.Logger
 	policy   Policy
@@ -28,9 +35,12 @@ func NewDispatcher(repo *storage.Notifications, cipher *crypto.Cipher, log *slog
 	return NewDispatcherWithCooldown(repo, cipher, log, policy, repo)
 }
 
-func NewDispatcherWithCooldown(repo *storage.Notifications, cipher *crypto.Cipher, log *slog.Logger, policy Policy, cooldown CooldownStore) *Dispatcher {
+func NewDispatcherWithCooldown(repo NotificationStore, cipher *crypto.Cipher, log *slog.Logger, policy Policy, cooldown CooldownStore) *Dispatcher {
 	if policy.SendMaxAttempts <= 0 {
 		policy.SendMaxAttempts = 1
+	}
+	if policy.ChannelProfitNegativeCooldown <= 0 {
+		policy.ChannelProfitNegativeCooldown = time.Hour
 	}
 	return &Dispatcher{
 		repo:     repo,
@@ -59,8 +69,7 @@ func (d *Dispatcher) Send(ctx context.Context, ch *storage.NotificationChannel, 
 		return err
 	}
 	err = n.Send(ctx, msg)
-	d.logResult(ch.ID, msg, err)
-	return err
+	return errors.Join(err, d.logResult(ch.ID, msg, err))
 }
 
 // Dispatch 按事件类型广播到所有启用的通知渠道，返回累计错误（部分失败也会写日志）。
@@ -198,6 +207,7 @@ func (d *Dispatcher) fanout(ctx context.Context, msg Message, extraFilter func(*
 		return nil
 	}
 	var errs []error
+	profitCooldownClaimed := false
 	for i := range channels {
 		ch := channels[i]
 		// ChannelID == 0 的系统消息（如后台登录被限流告警）不受订阅过滤影响，
@@ -211,6 +221,21 @@ func (d *Dispatcher) fanout(ctx context.Context, msg Message, extraFilter func(*
 		if extraFilter != nil && !extraFilter(&ch) {
 			continue
 		}
+		if msg.Event == storage.EventChannelProfitNegative && !profitCooldownClaimed {
+			if msg.ChannelID == 0 || d.cooldown == nil {
+				return errors.New("channel profit notification requires a channel and persistent cooldown")
+			}
+			ok, err := d.cooldown.TryClaimCooldown(msg.ChannelID, msg.Event, d.policy.ChannelProfitNegativeCooldown)
+			if err != nil {
+				// Fail closed for profit alerts: repeated page refreshes must not
+				// bypass persistence and fan out unlimited notifications.
+				return fmt.Errorf("claim channel profit notification cooldown: %w", err)
+			}
+			if !ok {
+				return nil
+			}
+			profitCooldownClaimed = true
+		}
 		if err := d.sendOne(ctx, &ch, msg); err != nil {
 			errs = append(errs, err)
 		}
@@ -223,20 +248,18 @@ func (d *Dispatcher) sendOne(ctx context.Context, ch *storage.NotificationChanne
 	msg = sanitizeMessage(msg)
 	cfgJSON, err := d.cipher.Decrypt(ch.ConfigCipher)
 	if err != nil {
-		d.logResult(ch.ID, msg, err)
-		return fmt.Errorf("decrypt %s: %w", ch.Name, err)
+		return errors.Join(fmt.Errorf("decrypt %s: %w", ch.Name, err), d.logResult(ch.ID, msg, err))
 	}
 	n, err := Build(ch, cfgJSON)
 	if err != nil {
-		d.logResult(ch.ID, msg, err)
-		return fmt.Errorf("build %s: %w", ch.Name, err)
+		return errors.Join(fmt.Errorf("build %s: %w", ch.Name, err), d.logResult(ch.ID, msg, err))
 	}
 	sendErr := d.sendWithRetry(ctx, ch.Name, n, msg)
-	d.logResult(ch.ID, msg, sendErr)
+	logErr := d.logResult(ch.ID, msg, sendErr)
 	if sendErr != nil {
-		return fmt.Errorf("send via %s: %w", ch.Name, sendErr)
+		return errors.Join(fmt.Errorf("send via %s: %w", ch.Name, sendErr), logErr)
 	}
-	return nil
+	return logErr
 }
 
 // sendWithRetry 指数退避重试发送。
@@ -296,7 +319,7 @@ func backoffDelay(attempt int) time.Duration {
 	return delay
 }
 
-func (d *Dispatcher) logResult(channelID uint, msg Message, sendErr error) {
+func (d *Dispatcher) logResult(channelID uint, msg Message, sendErr error) error {
 	log := &storage.NotificationLog{
 		ChannelID: channelID,
 		Event:     msg.Event,
@@ -307,7 +330,11 @@ func (d *Dispatcher) logResult(channelID uint, msg Message, sendErr error) {
 	if sendErr != nil {
 		log.ErrorMessage = sendErr.Error()
 	}
-	if err := d.repo.AppendLog(log); err != nil && d.log != nil {
-		d.log.Warn("append notification log", "err", err)
+	if err := d.repo.AppendLog(log); err != nil {
+		if d.log != nil {
+			d.log.Warn("append notification log", "err", err)
+		}
+		return fmt.Errorf("append notification log: %w", err)
 	}
+	return nil
 }

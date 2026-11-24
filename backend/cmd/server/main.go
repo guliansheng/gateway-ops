@@ -16,6 +16,7 @@ import (
 	"github.com/guliansheng/gateway-ops/internal/api"
 	"github.com/guliansheng/gateway-ops/internal/auth"
 	"github.com/guliansheng/gateway-ops/internal/channel"
+	"github.com/guliansheng/gateway-ops/internal/channelstats"
 	"github.com/guliansheng/gateway-ops/internal/config"
 	"github.com/guliansheng/gateway-ops/internal/crypto"
 	"github.com/guliansheng/gateway-ops/internal/logger"
@@ -131,15 +132,17 @@ func main() {
 
 	channelSvc := channel.NewService(channels, authSessions, captchas, monLogs, cipher)
 	dispatcher = notify.NewDispatcher(notifies, cipher, log, notify.Policy{
-		BatchRateChanges:   cfg.Notifications.BatchRateChanges,
-		MinChangePct:       cfg.Notifications.MinChangePct,
-		BalanceLowCooldown: time.Duration(cfg.Notifications.BalanceLowCooldownMinutes) * time.Minute,
-		SendMaxAttempts:    cfg.Notifications.SendMaxAttempts,
+		BatchRateChanges:              cfg.Notifications.BatchRateChanges,
+		MinChangePct:                  cfg.Notifications.MinChangePct,
+		BalanceLowCooldown:            time.Duration(cfg.Notifications.BalanceLowCooldownMinutes) * time.Minute,
+		ChannelProfitNegativeCooldown: time.Duration(cfg.Notifications.ChannelProfitNegativeCooldownMinutes) * time.Minute,
+		SendMaxAttempts:               cfg.Notifications.SendMaxAttempts,
 	})
 	relaySvc := relay.NewService(relayStations, cipher, channels, rates)
 	monitorSvc := monitor.NewService(channels, rates, monLogs, channelSvc, dispatcher, relaySvc, log)
 
-	sch := scheduler.New(cfg.Scheduler, monitorSvc, monLogs, rates, notifies, settings, relaySvc, log)
+	channelStats := channelstats.New(channels, rates, operations, relaySvc, dispatcher, log)
+	sch := scheduler.New(cfg.Scheduler, monitorSvc, monLogs, rates, notifies, settings, relaySvc, channelStats, log)
 	if err := sch.Start(); err != nil {
 		log.Error("start scheduler failed", "err", err)
 		os.Exit(1)
@@ -191,6 +194,7 @@ func main() {
 		Help:          helpDocuments,
 		Scheduler:     sch,
 		Dispatcher:    dispatcher,
+		ChannelStats:  channelStats,
 		Log:           log,
 		Frontend:      frontendFS,
 	})

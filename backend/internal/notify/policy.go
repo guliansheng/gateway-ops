@@ -18,7 +18,10 @@ type Policy struct {
 	BatchRateChanges   bool
 	MinChangePct       float64
 	BalanceLowCooldown time.Duration
-	SendMaxAttempts    int
+	// ChannelProfitNegativeCooldown is shared across all ranges and recipients
+	// for the same upstream channel. Nonpositive values use the safe 1h default.
+	ChannelProfitNegativeCooldown time.Duration
+	SendMaxAttempts               int
 }
 
 // CooldownStore Dispatcher 用来判断某个 (channelID, event) 是否还在冷却窗口。
