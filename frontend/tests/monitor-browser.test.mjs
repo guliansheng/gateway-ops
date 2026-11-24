@@ -182,7 +182,7 @@ try {
   }
   const candyCard = page.locator("article").filter({has:page.getByRole("heading",{name:"可用率90%",exact:true})})
   const candyLabel = /2026\/1\/1 12:34.*candy-model/
-  const candyBar = candyCard.getByLabel("降智检测").getByLabel(candyLabel)
+  const candyBar = candyCard.getByLabel("降智检测", { exact: true }).getByLabel(candyLabel)
   await candyBar.hover()
   const candyPreview = page.locator("[data-radix-popper-content-wrapper]").last()
   await candyPreview.getByTitle("candy-model").waitFor()
@@ -195,7 +195,7 @@ try {
   await page.getByRole("button",{name:"Close",exact:true}).click()
   const pelicanCard = page.locator("article").filter({has:page.getByRole("heading",{name:"可用率70%",exact:true})})
   const pelicanLabel = /2026\/1\/1 12:35.*pelican-model/
-  const pelicanBar = pelicanCard.getByLabel("降智检测").getByLabel(pelicanLabel)
+  const pelicanBar = pelicanCard.getByLabel("降智检测", { exact: true }).getByLabel(pelicanLabel)
   await pelicanBar.hover()
   const pelicanPreview = page.locator("[data-radix-popper-content-wrapper]").last()
   await pelicanPreview.getByTitle("pelican-model").waitFor()
@@ -208,7 +208,7 @@ try {
   assert.ok(pelicanCentering.dx < 2 && pelicanCentering.dy < 2, `preview content is centered on both axes: ${JSON.stringify(pelicanCentering)}`)
   console.log("PASS: pelican preview content is centered on both axes")
   const hiddenCard = page.locator("article").filter({has:page.getByRole("heading",{name:"可用率50%",exact:true})})
-  assert.doesNotMatch(await hiddenCard.getByLabel("降智检测").innerText(),/糖果答案 42|candy-model/)
+  assert.doesNotMatch(await hiddenCard.getByLabel("降智检测", { exact: true }).innerText(),/糖果答案 42|candy-model/)
   assert.equal(await hiddenCard.getByText(hint, { exact: true }).count(), 0)
   console.log("PASS: degradation hint only appears when public results are shown")
   const cardLayout = await page.locator("article").evaluateAll((cards) => cards.slice(0, 4).map((card) => {
@@ -245,6 +245,9 @@ try {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "monitor mobile overflow")
   assert.deepEqual(errors, [])
   console.log("PASS: four colors, larger card radius, shadows, time-range switch, mobile overflow, no browser runtime errors")
+} catch (error) {
+  if (errors.length) console.error("Browser runtime errors:", errors)
+  throw error
 } finally {
   if (browser) await browser.close()
   await server.close()

@@ -12,7 +12,11 @@ import (
 
 const monitorBucketDuration = 5 * time.Minute
 const monitorBucketCount = 18
-const monitorWindowPageSize = 200
+
+// Sub2API allows 1000 usage rows per page, but caps request errors at 500.
+// Use each endpoint's limit so busy groups do not exhaust the page budget early.
+const monitorWindowPageSize = 1000
+const monitorWindowErrorPageSize = 500
 const monitorWindowMaxPages = 50
 const minCacheSampleRequests = 50
 const minCachePromptTokens = 10_000_000
@@ -75,21 +79,27 @@ func (s *Service) fetchMonitorWindowForConfig(ctx context.Context, baseURL, key 
 	since := monitorWindowStart(now, config)
 	events := []monitorEvent{}
 	path := "/api/v1/admin/usage"
+	pageSize := monitorWindowPageSize
+	query := url.Values{
+		"group_id":   {strconv.FormatInt(groupID, 10)},
+		"sort_by":    {"created_at"},
+		"sort_order": {"desc"},
+	}
 	if kind == monitorFetchErrors {
 		path = "/api/v1/admin/ops/request-errors"
+		pageSize = monitorWindowErrorPageSize
+		// The ops API ignores date-only filters and otherwise defaults to one hour.
+		query.Set("start_time", since.Format(time.RFC3339Nano))
+		query.Set("end_time", now.Format(time.RFC3339Nano))
+	} else {
+		query.Set("start_date", since.In(time.Local).Format("2006-01-02"))
+		query.Set("end_date", now.In(time.Local).Format("2006-01-02"))
 	}
+	query.Set("page_size", strconv.Itoa(pageSize))
 	seen := map[string]struct{}{}
 	fetched := 0
 	for pageNumber := 1; pageNumber <= monitorWindowMaxPages; pageNumber++ {
-		query := url.Values{
-			"group_id":   {strconv.FormatInt(groupID, 10)},
-			"page":       {strconv.Itoa(pageNumber)},
-			"page_size":  {strconv.Itoa(monitorWindowPageSize)},
-			"start_date": {since.In(time.Local).Format("2006-01-02")},
-			"end_date":   {now.In(time.Local).Format("2006-01-02")},
-			"sort_by":    {"created_at"},
-			"sort_order": {"desc"},
-		}
+		query.Set("page", strconv.Itoa(pageNumber))
 		endpoint := strings.TrimRight(baseURL, "/") + path + "?" + query.Encode()
 		var batch []monitorEvent
 		var timestamps []string
@@ -137,7 +147,16 @@ func (s *Service) fetchMonitorWindowForConfig(ctx context.Context, baseURL, key 
 			}
 			events = append(events, event)
 		}
-		if count == 0 || reachedStart || (pages > 0 && pageNumber >= pages) || (pages == 0 && total > 0 && fetched >= total) || (pages == 0 && total == 0 && count < monitorWindowPageSize) {
+		if reachedStart {
+			return events, nil
+		}
+		if count == 0 || (pages > 0 && pageNumber >= pages) {
+			if fetched < total || (pages > 0 && pageNumber < pages) {
+				return events, fmt.Errorf("monitor window pagination ended before all declared rows were collected")
+			}
+			return events, nil
+		}
+		if (pages == 0 && total > 0 && fetched >= total) || (pages == 0 && total == 0 && count < pageSize) {
 			return events, nil
 		}
 	}
