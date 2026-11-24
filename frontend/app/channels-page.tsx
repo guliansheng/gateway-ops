@@ -12,6 +12,7 @@ import { ChannelCards } from "@/components/monitor/channel-cards"
 import { KpiRow } from "@/components/monitor/kpi-row"
 import { MultiplierChanges } from "@/components/monitor/multiplier-changes"
 import { RecentGroups } from "@/components/monitor/recent-groups"
+import { ChannelBusinessPanel } from "@/components/monitor/channel-business-panel"
 import type { RelayUsageRange } from "@/lib/api-types"
 import { cn } from "@/lib/utils"
 
@@ -88,7 +89,7 @@ export default function ChannelsPage() {
         </div>
         <div className="inline-flex rounded-md border border-border bg-muted/30 p-0.5" role="group" aria-label="渠道统计时间范围">
           {ranges.map((item) => (
-            <button key={item.value} type="button" onClick={() => setRange(item.value)} className={cn("h-11 rounded px-3 text-xs transition-colors sm:h-8", range === item.value ? "bg-background font-medium text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground")}>
+            <button key={item.value} type="button" aria-pressed={range === item.value} onClick={() => setRange(item.value)} className={cn("h-11 rounded px-3 text-xs transition-colors sm:h-8", range === item.value ? "bg-background font-medium text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground")}>
               {item.label}
             </button>
           ))}
@@ -125,9 +126,10 @@ export default function ChannelsPage() {
         </CardContent>
       </Card>
 
-      <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+      <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
         <MultiplierChanges range={range} />
         <RecentGroups range={range} />
+        <ChannelBusinessPanel range={range} />
       </div>
 
       <ChannelCards usageRange={range} />
