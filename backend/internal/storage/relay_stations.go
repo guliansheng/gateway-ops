@@ -30,6 +30,27 @@ func (r *RelayStations) List() ([]RelayStation, error) {
 	return list, err
 }
 
+// RelayStationListItem is a read-only projection: runtime JSON and key
+// ciphertext are intentionally absent. Do not save this partial station.
+type RelayStationListItem struct {
+	RelayStation
+	APIKeyConfigured bool
+}
+
+// ListForManagement avoids transferring large per-account runtime state and
+// credential ciphertext that the station list never displays.
+func (r *RelayStations) ListForManagement(ctx context.Context) ([]RelayStationListItem, error) {
+	var list []RelayStationListItem
+	err := r.db.WithContext(ctx).Model(&RelayStation{}).
+		Select(`id, name, base_url, (api_key_cipher <> '') AS api_key_configured,
+			auto_adjust_enabled, auto_adjust_no_profit_enabled, auto_priority_enabled,
+			auto_priority_recall_enabled, auto_priority_recall_minutes,
+			new_account_model_type_match_mode, new_account_model_type_match_pattern,
+			last_synced_at, last_error`).
+		Order("id ASC").Find(&list).Error
+	return list, err
+}
+
 func (r *RelayStations) FindByID(id uint) (*RelayStation, error) {
 	var station RelayStation
 	if err := r.db.First(&station, id).Error; err != nil {

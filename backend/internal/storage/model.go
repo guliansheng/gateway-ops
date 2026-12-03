@@ -195,14 +195,14 @@ func (RateSnapshot) TableName() string { return "rate_snapshots" }
 
 // RateChangeLog 倍率变化历史。每次扫描发现差异时写入一行。
 type RateChangeLog struct {
-	ID                 uint      `gorm:"primaryKey" json:"id"`
-	ChannelID          uint      `gorm:"not null;index" json:"channel_id"`
-	ModelName          string    `gorm:"size:256;not null;index" json:"model_name"`
+	ID                 uint      `gorm:"primaryKey;index:idx_rate_change_latest_ratio,priority:4,sort:desc" json:"id"`
+	ChannelID          uint      `gorm:"not null;index;index:idx_rate_change_latest_ratio,priority:1,where:old_ratio IS NOT NULL AND old_ratio <> new_ratio" json:"channel_id"`
+	ModelName          string    `gorm:"size:256;not null;index;index:idx_rate_change_latest_ratio,priority:2" json:"model_name"`
 	OldRatio           *float64  `json:"old_ratio,omitempty"`
 	NewRatio           float64   `gorm:"not null" json:"new_ratio"`
 	OldCompletionRatio *float64  `json:"old_completion_ratio,omitempty"`
 	NewCompletionRatio float64   `json:"new_completion_ratio"`
-	ChangedAt          time.Time `gorm:"not null;index" json:"changed_at"`
+	ChangedAt          time.Time `gorm:"not null;index;index:idx_rate_change_latest_ratio,priority:3,sort:desc" json:"changed_at"`
 }
 
 func (RateChangeLog) TableName() string { return "rate_change_logs" }

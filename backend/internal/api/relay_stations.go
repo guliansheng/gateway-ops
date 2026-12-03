@@ -374,14 +374,16 @@ type relayChannelView struct {
 }
 
 func listRelayStations(c *gin.Context, d *Deps) {
-	list, err := d.RelayStations.List()
+	list, err := d.RelayStations.ListForManagement(c.Request.Context())
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
 	out := make([]relayStationSummary, 0, len(list))
 	for _, station := range list {
-		out = append(out, stationSummary(&station))
+		item := stationSummary(&station.RelayStation)
+		item.APIKeyConfigured = station.APIKeyConfigured
+		out = append(out, item)
 	}
 	c.JSON(http.StatusOK, gin.H{"data": out})
 }
@@ -1431,18 +1433,17 @@ func relayStationOverview(c *gin.Context, d *Deps) {
 	for _, mapping := range mappings {
 		mappingByExternalID[mapping.RelayChannelExternalID] = mapping
 	}
-	rateCache := make(map[uint][]storage.RateSnapshot)
-	monitorOptions := make([]monitorChannelOption, 0, len(monitorChannels))
-	for _, channel := range monitorChannels {
-		if _, ok := rateCache[channel.ID]; !ok {
-			rateCache[channel.ID], _ = d.Rates.ListByChannel(channel.ID)
-		}
-		groupNames := make([]string, 0, len(rateCache[channel.ID]))
-		for _, rate := range rateCache[channel.ID] {
-			groupNames = append(groupNames, rate.ModelName)
-		}
-		monitorOptions = append(monitorOptions, monitorChannelOption{ID: channel.ID, Name: channel.Name, Type: string(channel.Type), Groups: groupNames})
+	// Options and explicit mappings share one read, including mappings to a
+	// channel absent from the current list. Never turn a read failure into an
+	// apparently successful empty cost mapping.
+	rateChannelIDs := relayOverviewRateChannelIDs(monitorChannels, mappings)
+	rateCache, err := d.Rates.ListByChannelsContext(c.Request.Context(), rateChannelIDs)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err)
+		return
 	}
+	monitorOptions, ratesByGroup := relayOverviewRateViews(monitorChannels, rateCache)
+	linksByGroup := relayOverviewLinksByGroup(links)
 
 	groupViews := make([]relayGroupView, 0, len(groups))
 	accountTypesByGroup := make(map[int64]map[string]struct{}, len(groups))
@@ -1476,10 +1477,7 @@ func relayStationOverview(c *gin.Context, d *Deps) {
 			_ = json.Unmarshal([]byte(group.ModelTypesJSON), &modelTypes)
 		}
 		view := relayGroupView{ID: group.ID, ExternalID: group.ExternalID, Name: group.Name, Description: group.Description, Platform: group.Platform, Status: group.Status, IsExclusive: group.IsExclusive, RequireOAuthOnly: group.RequireOAuthOnly, SortOrder: group.SortOrder, AccountTypes: accountTypes, ModelTypes: modelTypes, RateMultiplier: group.RateMultiplier, MonitorEnabled: group.MonitorEnabled, ModelPricingEnabled: group.ModelPricingEnabled, Channels: []relayChannelView{}}
-		for _, link := range links {
-			if link.RelayGroupID != group.ID {
-				continue
-			}
+		for _, link := range linksByGroup[group.ID] {
 			channel, ok := channelByLocalID[link.RelayChannelID]
 			if !ok {
 				continue
@@ -1498,18 +1496,12 @@ func relayStationOverview(c *gin.Context, d *Deps) {
 				view.PricedAccountCount++
 			}
 			if mapping.MonitorChannelID != nil && mapping.UpstreamGroup != "" {
-				if _, ok := rateCache[*mapping.MonitorChannelID]; !ok {
-					rateCache[*mapping.MonitorChannelID], _ = d.Rates.ListByChannel(*mapping.MonitorChannelID)
-				}
-				for _, rate := range rateCache[*mapping.MonitorChannelID] {
-					if rate.ModelName == mapping.UpstreamGroup {
-						ratio, delta := rate.Ratio, group.RateMultiplier-rate.Ratio
-						item.UpstreamRatio = &ratio
-						item.RatioDelta = &delta
-						last := rate.LastSeenAt
-						item.UpstreamLastSeenAt = &last
-						break
-					}
+				if rate, ok := ratesByGroup[*mapping.MonitorChannelID][mapping.UpstreamGroup]; ok {
+					ratio, delta := rate.Ratio, group.RateMultiplier-rate.Ratio
+					item.UpstreamRatio = &ratio
+					item.RatioDelta = &delta
+					last := rate.LastSeenAt
+					item.UpstreamLastSeenAt = &last
 				}
 			}
 			if item.UpstreamRatio != nil {

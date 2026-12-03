@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"math"
 	"time"
@@ -28,6 +29,29 @@ func (r *Rates) ListByChannel(channelID uint) ([]RateSnapshot, error) {
 		return nil, err
 	}
 	return list, nil
+}
+
+// ListByChannels reads current rates in one query for management views and
+// channel attribution. Each channel retains ListByChannel's model-name order.
+func (r *Rates) ListByChannels(channelIDs []uint) (map[uint][]RateSnapshot, error) {
+	return r.ListByChannelsContext(context.Background(), channelIDs)
+}
+
+// ListByChannelsContext also cancels the query when its management request ends.
+func (r *Rates) ListByChannelsContext(ctx context.Context, channelIDs []uint) (map[uint][]RateSnapshot, error) {
+	result := make(map[uint][]RateSnapshot, len(channelIDs))
+	if len(channelIDs) == 0 {
+		return result, nil
+	}
+	var list []RateSnapshot
+	if err := r.db.WithContext(ctx).Where("channel_id IN ?", channelIDs).
+		Order("channel_id ASC, model_name ASC").Find(&list).Error; err != nil {
+		return nil, err
+	}
+	for _, item := range list {
+		result[item.ChannelID] = append(result[item.ChannelID], item)
+	}
+	return result, nil
 }
 
 // GroupNamesByChannel loads the current group names for channel-list filtering
@@ -264,21 +288,26 @@ func (r *Rates) CountChangesSince(since time.Time) (int64, error) {
 // current snapshot must not be presented as the group's latest state.
 func (r *Rates) ListLatestRatioChanges(channelID uint) ([]RateChangeLog, error) {
 	query := `
-		SELECT DISTINCT ON (snapshots.channel_id, snapshots.model_name) changes.*
+		SELECT latest.*
 		FROM rate_snapshots AS snapshots
-		JOIN rate_change_logs AS changes
-			ON changes.channel_id = snapshots.channel_id
-			AND changes.model_name = snapshots.model_name
-		WHERE changes.old_ratio IS NOT NULL
-			AND changes.old_ratio <> changes.new_ratio
-			AND ABS(changes.new_ratio - snapshots.ratio) <= 0.000000001
+		JOIN LATERAL (
+			SELECT changes.*
+			FROM rate_change_logs AS changes
+			WHERE changes.channel_id = snapshots.channel_id
+				AND changes.model_name = snapshots.model_name
+				AND changes.old_ratio IS NOT NULL
+				AND changes.old_ratio <> changes.new_ratio
+				AND ABS(changes.new_ratio - snapshots.ratio) <= 0.000000001
+			ORDER BY changes.changed_at DESC, changes.id DESC
+			LIMIT 1
+		) AS latest ON true
 	`
 	args := make([]any, 0, 1)
 	if channelID != 0 {
-		query += " AND snapshots.channel_id = ?"
+		query += " WHERE snapshots.channel_id = ?"
 		args = append(args, channelID)
 	}
-	query += " ORDER BY snapshots.channel_id ASC, snapshots.model_name ASC, changes.changed_at DESC, changes.id DESC"
+	query += " ORDER BY snapshots.channel_id ASC, snapshots.model_name ASC"
 
 	var list []RateChangeLog
 	if err := r.db.Raw(query, args...).Scan(&list).Error; err != nil {

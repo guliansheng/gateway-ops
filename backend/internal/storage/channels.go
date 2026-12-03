@@ -252,21 +252,28 @@ func (r *Channels) List() ([]Channel, error) {
 }
 
 // ListForManagement 按最近一次实际分组倍率变动倒序返回渠道；从未发生过变动的渠道排在后面。
+// Probe only the newest matching transition per current group, using the
+// partial channel/model/time index instead of joining all historical changes.
 func (r *Channels) ListForManagement() ([]Channel, error) {
 	var list []Channel
 	err := r.db.Model(&Channel{}).
 		Select("channels.*, rate_changes.latest_ratio_changed_at").
-		Joins(`LEFT JOIN (
-			SELECT changes.channel_id, MAX(changes.changed_at) AS latest_ratio_changed_at
-			FROM rate_change_logs AS changes
-			JOIN rate_snapshots AS snapshots
-				ON snapshots.channel_id = changes.channel_id
-				AND snapshots.model_name = changes.model_name
-			WHERE changes.old_ratio IS NOT NULL
-				AND changes.old_ratio <> changes.new_ratio
-				AND ABS(changes.new_ratio - snapshots.ratio) <= 0.000000001
-			GROUP BY changes.channel_id
-		) AS rate_changes ON rate_changes.channel_id = channels.id`).
+		Joins(`LEFT JOIN LATERAL (
+			SELECT MAX(latest.changed_at) AS latest_ratio_changed_at
+			FROM rate_snapshots AS snapshots
+			JOIN LATERAL (
+				SELECT changes.changed_at
+				FROM rate_change_logs AS changes
+				WHERE changes.channel_id = snapshots.channel_id
+					AND changes.model_name = snapshots.model_name
+					AND changes.old_ratio IS NOT NULL
+					AND changes.old_ratio <> changes.new_ratio
+					AND ABS(changes.new_ratio - snapshots.ratio) <= 0.000000001
+				ORDER BY changes.changed_at DESC, changes.id DESC
+				LIMIT 1
+			) AS latest ON true
+			WHERE snapshots.channel_id = channels.id
+		) AS rate_changes ON true`).
 		Order("rate_changes.latest_ratio_changed_at DESC NULLS LAST").
 		Order("channels.id ASC").
 		Find(&list).Error

@@ -111,8 +111,11 @@ const (
 )
 
 func (s *Service) sync(ctx context.Context, includeDisabled bool, scope syncScope) SyncAllResult {
-	list, err := s.channels.List()
-	if !includeDisabled {
+	var list []storage.Channel
+	var err error
+	if includeDisabled {
+		list, err = s.channels.List()
+	} else {
 		list, err = s.channels.ListMonitorEnabled()
 	}
 	result := SyncAllResult{Total: len(list)}
