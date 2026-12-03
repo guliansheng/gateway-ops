@@ -94,6 +94,7 @@ type CreateInput struct {
 	Name               string
 	Type               storage.ChannelType
 	SiteURL            string
+	SiteAliases        []string
 	Username           string
 	Password           string
 	CredentialMode     storage.CredentialMode
@@ -178,7 +179,12 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode login params: %w", err)
 	}
+	aliases, err := storage.NormalizeChannelSiteAliases(in.SiteURL, in.SiteAliases)
+	if err != nil {
+		return nil, err
+	}
 	c := &storage.Channel{
+		SiteAliases:        aliases,
 		Name:               name,
 		Type:               in.Type,
 		SiteURL:            in.SiteURL,
@@ -206,7 +212,7 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 		// token 模式不依赖打码 provider
 		c.CaptchaConfigID = nil
 	}
-	if err := s.Channels.Create(c); err != nil {
+	if err := s.Channels.SaveWithSiteAliases(c, true, false); err != nil {
 		return nil, err
 	}
 	if balanceMode == storage.BalanceModeAuto {
@@ -226,6 +232,7 @@ func (s *Service) Create(in CreateInput) (*storage.Channel, error) {
 type UpdateInput struct {
 	Name               *string
 	SiteURL            *string
+	SiteAliases        *[]string
 	Username           *string
 	Password           *string
 	CredentialMode     *storage.CredentialMode
@@ -267,6 +274,20 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 	if in.SiteURL != nil {
 		c.SiteURL = *in.SiteURL
 	}
+	if in.SiteAliases != nil || in.SiteURL != nil && len(c.SiteAliases) > 0 {
+		aliases := c.SiteAliases
+		if in.SiteAliases != nil {
+			aliases = *in.SiteAliases
+		}
+		aliases, err = storage.NormalizeChannelSiteAliases(c.SiteURL, aliases)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.Channels.ValidateSiteAliases(c.ID, c.SiteURL, aliases); err != nil {
+			return nil, err
+		}
+		c.SiteAliases = aliases
+	}
 	if in.Username != nil {
 		c.Username = *in.Username
 	}
@@ -298,6 +319,8 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 		}
 		c.ManualBalance = *in.ManualBalance
 	}
+	resetBalanceFields := false
+	invalidateAuth := false
 	currentBalanceMode := c.BalanceMode
 	if currentBalanceMode == "" {
 		currentBalanceMode = storage.BalanceModeAuto
@@ -317,15 +340,17 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 		c.CredentialMode = storage.CredentialModePassword
 		c.TurnstileEnabled = false
 		c.CaptchaConfigID = nil
-		_ = s.AuthSessions.Delete(c.ID)
+		invalidateAuth = true
 		// Entering manual mode or explicitly editing its balance starts a new
 		// accounting period. Other edits (such as a remark) must not recharge it.
 		if balanceModeChanged || manualBalanceChanged || c.LastBalance == nil {
 			resetManualBalance(c, time.Now())
+			resetBalanceFields = true
 		}
 	} else {
 		c.BalanceMode = finalBalanceMode
 		if balanceModeChanged {
+			resetBalanceFields = true
 			c.LastBalance = nil
 			c.LastBalanceAt = nil
 			c.ManualUsageBaseline = nil
@@ -382,7 +407,7 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 			}
 			c.PasswordCipher = enc
 			c.CredentialMode = finalMode
-			_ = s.AuthSessions.Delete(c.ID)
+			invalidateAuth = true
 		} else if modeChanged {
 			return nil, errors.New("凭据模式变更必须同时提供新凭据")
 		}
@@ -405,8 +430,11 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.Channel, error) {
 	if in.MonitorEnabled != nil {
 		c.MonitorEnabled = *in.MonitorEnabled
 	}
-	if err := s.Channels.Update(c); err != nil {
+	if err := s.Channels.SaveWithSiteAliases(c, false, resetBalanceFields); err != nil {
 		return nil, err
+	}
+	if invalidateAuth {
+		_ = s.AuthSessions.Delete(c.ID)
 	}
 	if finalBalanceMode == storage.BalanceModeAuto {
 		if err := s.Channels.EnsurePrimaryAccount(c); err != nil {

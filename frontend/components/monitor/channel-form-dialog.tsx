@@ -33,6 +33,7 @@ import { apiFetch } from "@/lib/api"
 import { useTriggerRefresh } from "@/lib/refresh-context"
 import { useCaptchaConfigs } from "@/lib/queries"
 import { cn } from "@/lib/utils"
+import { MAX_CHANNEL_SITE_ALIASES, normalizeChannelSiteAlias, parseChannelSiteAliasList } from "@/lib/channel-site-aliases"
 
 interface ChannelFormDialogProps {
   open: boolean
@@ -52,6 +53,7 @@ interface FormState {
   name: string
   type: ChannelType
   site_url: string
+  site_aliases: string
   username: string
   password: string
 
@@ -147,6 +149,7 @@ function initialState(c?: Channel | null): FormState {
     name: c?.name ?? "",
     type,
     site_url: c?.site_url ?? "",
+    site_aliases: (c?.site_aliases ?? []).join("\n"),
     username: c?.username ?? "",
     password: "",
     credential_mode: c?.credential_mode ?? "password",
@@ -302,6 +305,10 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
     setError(null)
     setSubmitting(true)
     try {
+      const siteAliases = parseChannelSiteAliasList(form.site_aliases)
+      const primaryURL = new URL(form.site_url.includes("://") ? form.site_url : `https://${form.site_url}`)
+      const primaryHost = normalizeChannelSiteAlias(primaryURL.origin)
+      const aliases = siteAliases.filter((alias) => alias !== primaryHost)
       const rechargeMultiplier = Number(form.recharge_multiplier)
       if (!Number.isFinite(rechargeMultiplier) || rechargeMultiplier <= 0) {
         throw new Error("充值倍率必须是大于 0 的有效数字")
@@ -320,6 +327,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
         const body: Record<string, unknown> = {
           name: form.name,
           site_url: form.site_url,
+          site_aliases: aliases,
           balance_mode: "manual",
           recharge_multiplier: rechargeMultiplier,
           remark: form.remark.trim(),
@@ -395,6 +403,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
         const body: Record<string, unknown> = {
           name: form.name,
           site_url: form.site_url,
+          site_aliases: aliases,
           username: form.username,
           credential_mode: form.credential_mode,
           login_headers: form.login_headers,
@@ -421,6 +430,7 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
             name: form.name,
             type: form.type,
             site_url: form.site_url,
+            site_aliases: aliases,
             username: form.username,
             credential_mode: form.credential_mode,
             login_headers: form.login_headers,
@@ -506,6 +516,22 @@ export function ChannelFormDialog({ open, onOpenChange, channel }: ChannelFormDi
               required
               disabled={submitting}
             />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label htmlFor="site_aliases">副域名（可选）</Label>
+            <Textarea
+              id="site_aliases"
+              value={form.site_aliases}
+              onChange={(e) => setForm({ ...form, site_aliases: e.target.value })}
+              placeholder={"direct.example.com\napi.example.com"}
+              rows={3}
+              maxLength={MAX_CHANNEL_SITE_ALIASES * 514}
+              disabled={submitting}
+              aria-describedby="site-aliases-help"
+              className="resize-y break-all text-xs"
+            />
+            <p id="site-aliases-help" className="text-[11px] text-muted-foreground">每行一个，也可用逗号分隔，最多 {MAX_CHANNEL_SITE_ALIASES} 个。副域名按完整主机名精确匹配账号扣费，不包含路径；删除内容即可解除对应关系。</p>
           </div>
 
           <div className="space-y-1.5">

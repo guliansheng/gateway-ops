@@ -139,6 +139,13 @@ func main() {
 		SendMaxAttempts:               cfg.Notifications.SendMaxAttempts,
 	})
 	relaySvc := relay.NewService(relayStations, cipher, channels, rates)
+	aliasInitCtx, aliasInitCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if count, err := channels.InitializeSiteAliasesOnce(aliasInitCtx); err != nil {
+		log.Warn("initialize channel site alias suggestions failed", "err", err)
+	} else if count > 0 {
+		log.Info("initialized channel site alias suggestions from linked relay accounts", "count", count)
+	}
+	aliasInitCancel()
 	// Rebuild only derived local links/rates before any balance or financial
 	// refresh can consume links created by an older attribution rule.
 	if err := relaySvc.ReconcileManualChannelLinks(); err != nil {

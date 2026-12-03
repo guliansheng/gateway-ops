@@ -23,7 +23,8 @@ import (
 // marshaled into an HTTP JSON response. ScopeHash is the only persisted/public
 // part of the input contract.
 type ChannelStatisticsInputs struct {
-	ScopeHash string `json:"scope_hash"`
+	ScopeHash       string `json:"scope_hash"`
+	LegacyScopeHash string `json:"-"`
 
 	channels []storage.Channel
 	stations []channelStatisticsStation
@@ -58,7 +59,7 @@ var (
 func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []storage.Channel) (ChannelStatisticsInputs, error) {
 	result := ChannelStatisticsInputs{channels: make([]storage.Channel, 0, len(channels)), rates: make(map[uint][]storage.RateSnapshot)}
 	for _, channel := range channels {
-		result.channels = append(result.channels, storage.Channel{ID: channel.ID, SiteURL: channel.SiteURL, BalanceMode: channel.BalanceMode, MonitorEnabled: channel.MonitorEnabled})
+		result.channels = append(result.channels, storage.Channel{ID: channel.ID, SiteURL: channel.SiteURL, SiteAliases: append([]string(nil), channel.SiteAliases...), BalanceMode: channel.BalanceMode, MonitorEnabled: channel.MonitorEnabled})
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -116,6 +117,22 @@ func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []stora
 	result.ScopeHash, err = channelStatisticsScopeHash(result.channels, result.stations, result.rates)
 	if err != nil {
 		return ChannelStatisticsInputs{}, errChannelStatisticsPrepare
+	}
+	// Version-3 snapshots predate explicit site aliases. Keep a narrowly
+	// validated compatibility identity only when aliases are empty; alias
+	// changes must never reuse projections captured under another attribution.
+	aliasFree := true
+	for _, channel := range result.channels {
+		if len(channel.SiteAliases) != 0 {
+			aliasFree = false
+			break
+		}
+	}
+	if aliasFree {
+		result.LegacyScopeHash, err = channelStatisticsScopeHashVersion(result.channels, result.stations, result.rates, 3, true)
+		if err != nil {
+			return ChannelStatisticsInputs{}, errChannelStatisticsPrepare
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return ChannelStatisticsInputs{}, err
@@ -550,9 +567,14 @@ func (r *channelStatisticsRemote) monitorPageValid() bool { return r != nil && r
 // values are reduced to SHA-256 digests before JSON encoding and never leave
 // this process as JSON or logs.
 func channelStatisticsScopeHash(channels []storage.Channel, stations []channelStatisticsStation, rates map[uint][]storage.RateSnapshot) (string, error) {
+	return channelStatisticsScopeHashVersion(channels, stations, rates, 4, false)
+}
+
+func channelStatisticsScopeHashVersion(channels []storage.Channel, stations []channelStatisticsStation, rates map[uint][]storage.RateSnapshot, version int, omitAliases bool) (string, error) {
 	type channelPart struct {
 		ID             uint
 		SiteURL        string
+		SiteAliases    []string
 		BalanceMode    storage.BalanceMode
 		MonitorEnabled bool
 	}
@@ -571,7 +593,11 @@ func channelStatisticsScopeHash(channels []storage.Channel, stations []channelSt
 	}
 	cp := make([]channelPart, 0, len(channels))
 	for _, c := range channels {
-		cp = append(cp, channelPart{c.ID, c.SiteURL, c.BalanceMode, c.MonitorEnabled})
+		aliases, err := storage.NormalizeChannelSiteAliases(c.SiteURL, c.SiteAliases)
+		if err != nil {
+			return "", err
+		}
+		cp = append(cp, channelPart{c.ID, c.SiteURL, aliases, c.BalanceMode, c.MonitorEnabled})
 	}
 	sort.Slice(cp, func(i, j int) bool { return cp[i].ID < cp[j].ID })
 	sp := make([]stationPart, 0, len(stations))
@@ -618,12 +644,26 @@ func channelStatisticsScopeHash(channels []storage.Channel, stations []channelSt
 		}
 		return rp[i].ModelName < rp[j].ModelName
 	})
+	var channelParts any = cp
+	if omitAliases {
+		type legacyChannelPart struct {
+			ID             uint
+			SiteURL        string
+			BalanceMode    storage.BalanceMode
+			MonitorEnabled bool
+		}
+		legacy := make([]legacyChannelPart, 0, len(cp))
+		for _, channel := range cp {
+			legacy = append(legacy, legacyChannelPart{channel.ID, channel.SiteURL, channel.BalanceMode, channel.MonitorEnabled})
+		}
+		channelParts = legacy
+	}
 	payload, err := json.Marshal(struct {
 		Version  int
-		Channels []channelPart
+		Channels any
 		Stations []stationPart
 		Rates    []ratePart
-	}{3, cp, sp, rp})
+	}{version, channelParts, sp, rp})
 	if err != nil {
 		return "", err
 	}

@@ -2352,7 +2352,7 @@ func uniqueAutomaticChannelForAccountBaseURL(channels []storage.Channel, account
 func uniqueChannelForAccountBaseURL(channels []storage.Channel, accountBaseURL string) (uint, bool) {
 	var matchedID uint
 	for _, channel := range channels {
-		if !channelSiteMatchesAccountBaseURL(channel.SiteURL, accountBaseURL) {
+		if !channelMatchesAccountBaseURL(channel, accountBaseURL) {
 			continue
 		}
 		if matchedID != 0 {

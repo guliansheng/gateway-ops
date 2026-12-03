@@ -44,6 +44,7 @@ export interface Channel {
   name: string
   type: ChannelType
   site_url: string
+  site_aliases?: string[]
   username: string
   credential_mode: CredentialMode
   login_headers: RequestKV[]
