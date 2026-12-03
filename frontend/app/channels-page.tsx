@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import { Clock3, LayoutList, Save } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
@@ -33,6 +33,13 @@ const ranges: { value: RelayUsageRange; label: string }[] = [
   { value: "30d", label: "30 天" },
   { value: "all", label: "全部" },
 ]
+
+// Settings edits must not rebuild every channel card and activity list.
+// Each child still receives refresh ticks through its own query hooks.
+const ChannelKpis = memo(KpiRow)
+const ChannelDetails = memo(function ChannelDetails({ range }: { range: RelayUsageRange }) {
+  return <><div className="grid grid-cols-1 gap-3 xl:grid-cols-3"><MultiplierChanges range={range} /><RecentGroups range={range} /><ChannelBusinessPanel range={range} /></div><ChannelCards usageRange={range} /></>
+})
 
 export default function ChannelsPage() {
   const settings = useSyncSettings()
@@ -96,7 +103,7 @@ export default function ChannelsPage() {
         </div>
       </header>
 
-      <KpiRow range={range} variant="channels" />
+      <ChannelKpis range={range} variant="channels" />
 
       <Card className="gap-0 border border-border py-0 shadow-none">
         <CardHeader className="flex flex-row items-center justify-between gap-3 px-4 py-3">
@@ -126,13 +133,7 @@ export default function ChannelsPage() {
         </CardContent>
       </Card>
 
-      <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
-        <MultiplierChanges range={range} />
-        <RecentGroups range={range} />
-        <ChannelBusinessPanel range={range} />
-      </div>
-
-      <ChannelCards usageRange={range} />
+      <ChannelDetails range={range} />
     </section>
   )
 }

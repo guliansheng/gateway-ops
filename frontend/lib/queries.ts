@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { apiFetch } from "@/lib/api"
 import { useRefreshTick } from "@/lib/refresh-context"
+import { QueryResponseCache } from "@/lib/query-response-cache"
 import type {
   BalanceTrendPoint,
   CaptchaConfig,
@@ -49,13 +50,9 @@ export interface QueryState<T> {
  */
 const inflight = new Map<string, Promise<unknown>>()
 
-/** Cache 已完成的响应一小段时间，便于同一帧内挂载的多个组件共享结果（即使第一次的 Promise 已经 resolve）。 */
-interface CacheEntry {
-  data: unknown
-  expiresAt: number
-}
-const cache = new Map<string, CacheEntry>()
+/** 同帧共享已完成响应；轮询 key 持续变化，必须清掉过期的大快照并限制容量。 */
 const CACHE_TTL_MS = 800
+const cache = new QueryResponseCache<unknown>(CACHE_TTL_MS, 128)
 
 interface ApiState<T> {
   path: string | null
@@ -70,11 +67,9 @@ function cacheKey(path: string, tick: number, bump: number) {
 }
 
 function fetchShared<T>(path: string, key: string): Promise<T> {
-  const now = Date.now()
-
   const cached = cache.get(key)
-  if (cached && cached.expiresAt > now) {
-    return Promise.resolve(cached.data as T)
+  if (cached !== undefined) {
+    return Promise.resolve(cached as T)
   }
 
   const existing = inflight.get(key) as Promise<T> | undefined
@@ -82,7 +77,7 @@ function fetchShared<T>(path: string, key: string): Promise<T> {
 
   const p = apiFetch<T>(path)
     .then((d) => {
-      cache.set(key, { data: d, expiresAt: Date.now() + CACHE_TTL_MS })
+      cache.set(key, d)
       return d
     })
     .finally(() => {
