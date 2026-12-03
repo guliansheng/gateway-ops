@@ -418,6 +418,24 @@ export interface RelayAccountBatchCloneResult {
   sync_error?: string
 }
 
+export interface RelayAccountCopyResultItem {
+  source_account_external_id: number
+  source_account_name: string
+  target_station_id: number
+  target_station_name: string
+  external_id?: number
+  success: boolean
+  error?: string
+}
+
+export interface RelayAccountCopyResult {
+  requested: number
+  succeeded: number
+  failed: number
+  results: RelayAccountCopyResultItem[]
+  sync_errors?: string[]
+}
+
 export interface RelayUsageAccountView {
   external_id: number
   usage_total_tokens: number
