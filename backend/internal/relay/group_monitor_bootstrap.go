@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,6 +19,15 @@ const (
 )
 
 var errMonitorCollecting = errors.New("monitor history collection in progress")
+
+// A scoped pass can complete some groups while others fail. Keep those
+// independent outcomes instead of discarding every successful group's coverage.
+type monitorBootstrapGroupErrors map[int64]error
+
+func (e monitorBootstrapGroupErrors) Error() string {
+	return "monitor group history collection incomplete"
+}
+func (e monitorBootstrapGroupErrors) Unwrap() error { return errMonitorCollecting }
 
 type monitorBootstrap struct {
 	done     chan struct{}
@@ -87,8 +97,18 @@ func (s *Service) monitorBootstrapFor(baseURL, key string, groupIDs []int64, kin
 		ctx, cancel := context.WithTimeout(background, monitorBootstrapTimeout)
 		defer cancel()
 		since := monitorWindowStart(now, config)
-		events, err := s.fetchMonitorInterval(ctx, baseURL, key, monitorAllGroups, kind, since, now)
-		if err == nil {
+		// A station may exceed the page budget even when each monitored group
+		// fits. Leave most of this detached task's deadline for scoped reads;
+		// the foreground caller's few remaining seconds are not a usable
+		// fallback budget for a busy group.
+		sharedCtx, sharedCancel := context.WithTimeout(ctx, monitorStationFullTimeout)
+		events, err := s.fetchMonitorInterval(sharedCtx, baseURL, key, monitorAllGroups, kind, since, now)
+		sharedTimedOut := sharedCtx.Err() == context.DeadlineExceeded
+		sharedCancel()
+		if ctx.Err() == nil && (errors.Is(err, errMonitorPaginationLimit) || sharedTimedOut) {
+			events = nil
+			err = s.fetchMonitorBootstrapGroups(ctx, baseURL, key, ids, kind, now, config)
+		} else if err == nil {
 			byGroup := make(map[int64][]monitorEvent, len(ids))
 			for _, id := range ids {
 				byGroup[id] = nil
@@ -110,23 +130,99 @@ func (s *Service) monitorBootstrapFor(baseURL, key string, groupIDs []int64, kin
 	return job
 }
 
+// Complete oversized station histories inside the detached task. Each group
+// keeps the existing page, cache and HTTP limits; only independently successful
+// reads advance coverage. Prioritize missing coverage and the largest known
+// histories so small warm groups cannot consume the busy group's deadline.
+func (s *Service) fetchMonitorBootstrapGroups(ctx context.Context, baseURL, key string, groupIDs []int64, kind monitorFetchKind, now time.Time, config monitorWindowConfig) error {
+	type groupRead struct {
+		id       int64
+		reusable bool
+		rows     int
+	}
+	reads := make([]groupRead, 0, len(groupIDs))
+	seen := make(map[int64]bool, len(groupIDs))
+	for _, id := range groupIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		previous, reusable := s.cachedMonitorWindow(monitorWindowCacheKey(baseURL, key, id, kind, config.key), monitorWindowStart(now, config), now)
+		reads = append(reads, groupRead{id: id, reusable: reusable, rows: len(previous.Events)})
+	}
+	sort.SliceStable(reads, func(i, j int) bool {
+		if reads[i].reusable != reads[j].reusable {
+			return !reads[i].reusable
+		}
+		return reads[i].rows > reads[j].rows
+	})
+	jobs := make(chan int64, len(reads))
+	for _, read := range reads {
+		jobs <- read.id
+	}
+	close(jobs)
+	var workers sync.WaitGroup
+	var resultMu sync.Mutex
+	failures := make(monitorBootstrapGroupErrors)
+	for worker := 0; worker < min(2, len(reads)); worker++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for id := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if _, err := s.fetchMonitorWindowForConfig(ctx, baseURL, key, id, kind, now, config); err != nil {
+					resultMu.Lock()
+					failures[id] = err
+					resultMu.Unlock()
+				}
+			}
+		}()
+	}
+	workers.Wait()
+	if err := ctx.Err(); err != nil {
+		for _, read := range reads {
+			cached, reusable := s.cachedMonitorWindow(monitorWindowCacheKey(baseURL, key, read.id, kind, config.key), monitorWindowStart(now, config), now)
+			if !reusable || !cached.End.Equal(now) {
+				failures[read.id] = err
+			}
+		}
+	}
+	if len(failures) != 0 {
+		return failures
+	}
+	return nil
+}
+
 // Capture the same snapshots that will be published. Another request may have
 // replaced or evicted coverage after awaitMonitorBootstrap validated it. A kind
 // is complete only when every captured snapshot covers this exact cutoff.
 func (s *Service) monitorBootstrapResults(baseURL, key string, groupIDs []int64, kind monitorFetchKind, now time.Time, config monitorWindowConfig, err error) []monitorFetchResult {
 	since := monitorWindowStart(now, config)
+	var groupErrors monitorBootstrapGroupErrors
+	independent := errors.As(err, &groupErrors)
 	snapshots := make([]monitorWindowSnapshot, len(groupIDs))
+	valid := make([]bool, len(groupIDs))
 	for index, id := range groupIDs {
 		cached, reusable := s.cachedMonitorWindow(monitorWindowCacheKey(baseURL, key, id, kind, config.key), since, now)
 		snapshots[index] = cached
-		if err == nil && (!reusable || !cached.End.Equal(now)) {
+		valid[index] = reusable && cached.End.Equal(now)
+		if err == nil && !valid[index] {
 			err = errMonitorCollecting
 		}
 	}
 	results := make([]monitorFetchResult, 0, len(groupIDs))
 	for index, cached := range snapshots {
 		rows := mergeMonitorWindowEvents(cached.Events, nil, since, now, now, false)
-		result := monitorFetchResult{index: index, kind: kind, err: err}
+		groupErr := err
+		if independent {
+			groupErr = groupErrors[groupIDs[index]]
+			if groupErr == nil && !valid[index] {
+				groupErr = errMonitorCollecting
+			}
+		}
+		result := monitorFetchResult{index: index, kind: kind, err: groupErr}
 		if kind == monitorFetchUsage {
 			result.usage = rows
 		} else {
