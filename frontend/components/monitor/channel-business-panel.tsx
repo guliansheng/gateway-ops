@@ -11,11 +11,10 @@ import { channelBusinessReport, formatChannelProfit, type ChannelBusinessSort } 
 import type { ChannelProfitCheckResult, RelayUsageRange } from "@/lib/api-types"
 import { cn } from "@/lib/utils"
 import { channelStatisticsIsFresh } from "@/lib/channel-statistics"
+import { statisticsRangeLabels } from "@/lib/time-ranges"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 
-const rangeLabels: Record<RelayUsageRange, string> = {
-  today: "今日", "24h": "最近整点 24 小时", "7d": "7 天", "30d": "30 天", all: "全部时间",
-}
+const rangeLabels = statisticsRangeLabels
 const sortOptions: { value: ChannelBusinessSort; label: string }[] = [
   { value: "revenue_desc", label: "营收从高到低" },
   { value: "revenue_asc", label: "营收从低到高" },
@@ -105,16 +104,13 @@ function ChannelBusinessContent({ range, sort, onSortChange }: { range: RelayUsa
             </Select>
           </div>
         </div>
-        <span className={cn("shrink-0 text-xs", report.negativeCount > 0 && !loading && !error ? "text-danger" : "text-muted-foreground")}>
-          {loading || error ? "—" : report.negativeCount > 0 ? `${report.negativeCount} 个亏损` : `${report.rows.length} 个渠道`}
+        <span className={cn("shrink-0 text-xs", hasSnapshot && report.negativeCount > 0 ? "text-danger" : "text-muted-foreground")}>
+          {!hasSnapshot ? "—" : report.negativeCount > 0 ? `${report.negativeCount} 个亏损` : `${report.rows.length} 个渠道`}
         </span>
       </CardHeader>
       <CardContent className="flex min-h-0 flex-1 flex-col overflow-hidden px-0">
-        {error ? <p role="alert" className="shrink-0 px-6 py-2 text-xs text-danger">区间统计读取失败：{error}{hasSnapshot ? "（下方保留上次数据，未触发通知）" : ""}</p> : null}
-        {snapshot?.complete && snapshot.stale ? <p className="shrink-0 px-6 py-1 text-xs text-warning" role="status">当前显示历史完整统计，不会触发通知。</p> : null}
-        {refreshing && !loading && !statistics.refreshing ? <p className="shrink-0 px-6 py-1 text-xs text-muted-foreground" role="status">正在刷新渠道配置…</p> : null}
         <div className="min-h-0 flex-1 overflow-hidden">
-          {loading && !hasSnapshot ? <p className="px-6 py-6 text-xs text-muted-foreground">加载中…</p> : !hasSnapshot ? (!error ? <p className="px-6 py-6 text-xs text-muted-foreground">统计暂不可用</p> : null) : channels.data?.length === 0 ? <p className="px-6 py-6 text-xs text-muted-foreground">暂无启用监控的渠道</p> : report.rows.length === 0 ? <p className="px-6 py-6 text-xs text-muted-foreground">暂无启用监控的渠道</p> : (
+          {!hasSnapshot ? null : channels.data?.length === 0 ? <p className="px-6 py-6 text-xs text-muted-foreground">暂无启用监控的渠道</p> : report.rows.length === 0 ? <p className="px-6 py-6 text-xs text-muted-foreground">暂无启用监控的渠道</p> : (
             <ScrollArea type="hover" className="h-full min-h-0">
               <ul className="divide-y divide-border">
                 {report.rows.map((row) => (

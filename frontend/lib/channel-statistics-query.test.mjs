@@ -68,9 +68,10 @@ function environment(t) {
   }
 }
 
-test("the five range keys share one store per range, never another range", () => {
-  for (const range of ["today", "24h", "7d", "30d", "all"]) assert.equal(channelStatisticsQuery(range), channelStatisticsQuery(range))
-  assert.notEqual(channelStatisticsQuery("today"), channelStatisticsQuery("7d"))
+test("all six range keys share one store per range, never another range", () => {
+  const ranges = ["today", "yesterday", "24h", "7d", "30d", "all"]
+  for (const range of ranges) assert.equal(channelStatisticsQuery(range), channelStatisticsQuery(range))
+  assert.equal(new Set(ranges.map(channelStatisticsQuery)).size, ranges.length)
 })
 
 test("StrictMode, four consumers, manual refresh and invalidations share one serial request", async (t) => {
@@ -249,6 +250,32 @@ test("new configuration and range identities cannot inherit previous complete mo
   next = snapshot({ configuration_key: "mock-config-c", metrics: null })
   await assert.rejects(query.read(), /统计响应不完整/)
   assert.equal(query.getSnapshot().data, null, "malformed data carrying a new identity must still clear the old configuration")
+})
+
+test("stable display configuration preserves completed bounds and exact tokens across window changes, failures and partial reads", async (t) => {
+  const env = environment(t)
+  let next = snapshot({ display_configuration_key: "stable-source-config", configuration_key: "old-day" }), failure
+  const query = new ChannelStatisticsQuery("today", async () => { if (failure) throw failure; return next })
+  env.subscribe(query)
+  await query.read()
+  const original = query.getSnapshot().data
+  next = snapshot({ display_configuration_key: "stable-source-config", configuration_key: "new-day", complete: false, metrics: [], updated_at: undefined, range_start: "2026-12-04T00:00:00Z", range_end: "2026-12-04T12:00:00Z", refreshing: true })
+  await query.read()
+  let retained = query.getSnapshot().data
+  for (const key of ["configuration_key", "range_start", "range_end", "updated_at"]) assert.equal(retained[key], original[key], key)
+  assert.deepEqual(retained.metrics, original.metrics)
+  assert.equal(retained.stale, true)
+  failure = new Error("MOCK-ONLY: new-window read failed")
+  await assert.rejects(query.read(), /new-window read failed/)
+  assert.equal(query.getSnapshot().data, retained)
+  failure = null
+  next = snapshot({ display_configuration_key: "stable-source-config", configuration_key: "new-day", range_start: "2026-12-04T00:00:00Z", range_end: "2026-12-04T12:00:00Z", updated_at: "2026-12-04T12:00:04Z" })
+  await query.read()
+  assert.equal(query.getSnapshot().data, next, "only a completed current snapshot replaces historical provenance")
+  next = snapshot({ display_configuration_key: "other-source-config", configuration_key: "other-day", complete: false, metrics: [], updated_at: undefined })
+  await query.read()
+  assert.equal(query.getSnapshot().data.complete, false)
+  assert.deepEqual(query.getSnapshot().data.metrics, [], "true configuration changes cannot borrow another scope's money")
 })
 
 test("late responses settle only their own range; the selected range's timer stays independent", async (t) => {

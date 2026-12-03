@@ -172,7 +172,7 @@ func TestChannelStatisticsGETPassesRangeAndRequestContext(t *testing.T) {
 	type contextKey struct{}
 	stats := &statisticsAPIStats{enabled: true, view: statisticsAPIFixture()}
 	engine, token := newStatisticsAPI(t, stats)
-	for _, tc := range []struct{ query, want string }{{"", "today"}, {"?range=24h", "24h"}, {"?range=7d", "7d"}, {"?range=30d", "30d"}, {"?range=all", "all"}} {
+	for _, tc := range []struct{ query, want string }{{"", "today"}, {"?range=yesterday", "yesterday"}, {"?range=24h", "24h"}, {"?range=7d", "7d"}, {"?range=30d", "30d"}, {"?range=all", "all"}} {
 		rec := profitAPIRequest(engine, http.MethodGet, "/api/channels/statistics"+tc.query, "", token)
 		if rec.Code != http.StatusOK || stats.rangeName != tc.want {
 			t.Fatalf("query=%q status=%d range=%q", tc.query, rec.Code, stats.rangeName)

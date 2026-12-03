@@ -14,19 +14,21 @@ import (
 // creates an isolated schema and never reads application database settings.
 func TestChannelStatisticsSnapshotsPostgres(t *testing.T) {
 	db := groupSettingsAcceptanceDB(t)
-	migration, err := os.ReadFile("../../migrations/0024_channel_statistics_snapshots.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := db.Exec(string(migration)).Error; err != nil {
-			t.Fatalf("migration attempt %d: %v", attempt, err)
+		for _, name := range []string{"0024_channel_statistics_snapshots.sql", "0026_channel_statistics_snapshot_history.sql"} {
+			migration, err := os.ReadFile("../../migrations/" + name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Exec(string(migration)).Error; err != nil {
+				t.Fatalf("migration %s attempt %d: %v", name, attempt, err)
+			}
 		}
 		if err := db.AutoMigrate(&ChannelStatisticsSnapshot{}); err != nil {
 			t.Fatalf("model after SQL migration: %v", err)
 		}
 	}
-	if err := db.Exec("CREATE TABLE IF NOT EXISTS channels (id BIGINT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, site_url TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', password_cipher TEXT NOT NULL DEFAULT '', credential_mode TEXT NOT NULL DEFAULT 'password', login_headers_json TEXT, login_params_json TEXT, balance_mode TEXT NOT NULL DEFAULT 'auto', manual_balance DOUBLE PRECISION NOT NULL DEFAULT 0, recharge_multiplier DOUBLE PRECISION NOT NULL DEFAULT 1, monitor_enabled BOOLEAN NOT NULL DEFAULT true, last_balance DOUBLE PRECISION, last_balance_at TIMESTAMPTZ, last_error TEXT NOT NULL DEFAULT '', deleted_at TIMESTAMPTZ)").Error; err != nil {
+	if err := db.Exec("CREATE TABLE IF NOT EXISTS channels (id BIGINT PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, site_url TEXT NOT NULL, site_aliases JSONB NOT NULL DEFAULT '[]', username TEXT NOT NULL DEFAULT '', password_cipher TEXT NOT NULL DEFAULT '', credential_mode TEXT NOT NULL DEFAULT 'password', login_headers_json TEXT, login_params_json TEXT, balance_mode TEXT NOT NULL DEFAULT 'auto', manual_balance DOUBLE PRECISION NOT NULL DEFAULT 0, recharge_multiplier DOUBLE PRECISION NOT NULL DEFAULT 1, monitor_enabled BOOLEAN NOT NULL DEFAULT true, last_balance DOUBLE PRECISION, last_balance_at TIMESTAMPTZ, last_error TEXT NOT NULL DEFAULT '', deleted_at TIMESTAMPTZ)").Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := db.AutoMigrate(&BalanceChangeLog{}, &BalanceSnapshot{}, &ChannelDailyBalance{}, &OperationLedgerEntry{}); err != nil {
@@ -139,10 +141,27 @@ func TestChannelStatisticsSnapshotsPostgres(t *testing.T) {
 		}
 	}
 
-	// Bypass validation to ensure SQL itself bounds version, age, future dates,
+	// Display age never discards a complete persistent capture.
+	old := row("24h", "old", now.Add(-7*24*time.Hour), `{"marker":"week-old"}`)
+	old.ConfigurationHash = scope("stable-config")
+	save(old)
+	if got := load("24h", "old"); got == nil || got.SnapshotJSON != old.SnapshotJSON || !got.SnapshotAt.Equal(old.SnapshotAt) {
+		t.Fatalf("old persistent complete capture was discarded: %+v", got)
+	}
+	history, err := store.LoadHistory(ctx, "24h", old.ConfigurationHash, now, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOld := false
+	for _, candidate := range history {
+		foundOld = foundOld || candidate.ScopeHash == old.ScopeHash
+	}
+	if !foundOld {
+		t.Fatal("stable configuration did not load week-old capture")
+	}
+	// Bypass validation to ensure SQL itself bounds version, future dates,
 	// and encoded JSON bytes before any oversized payload reaches Go.
 	for _, invalid := range []ChannelStatisticsSnapshot{
-		row("24h", "old", now.Add(-ChannelStatisticsSnapshotMaxAge), `{}`),
 		row("24h", "future", now.Add(time.Minute), `{}`),
 		row("24h", "oversized", now.Add(-time.Minute), channelStatisticsPaddingJSON(MaxChannelStatisticsSnapshotBytes+1)),
 	} {
@@ -151,7 +170,7 @@ func TestChannelStatisticsSnapshotsPostgres(t *testing.T) {
 		}
 		got, err := store.Load(ctx, invalid.RangeKey, invalid.ScopeHash, now)
 		if err != nil || got != nil {
-			t.Fatalf("SQL accepted expired/future/oversized snapshot: %+v %v", got, err)
+			t.Fatalf("SQL accepted future/oversized snapshot: %+v %v", got, err)
 		}
 	}
 	badVersion := row("24h", "old-version", now.Add(-time.Minute), `{}`)
@@ -163,6 +182,30 @@ func TestChannelStatisticsSnapshotsPostgres(t *testing.T) {
 		t.Fatal("unsupported version loaded")
 	}
 
+	// With fewer than 64 rows, pruning must not remove history for age alone.
+	if err := store.Prune(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if got := load("24h", "old"); got == nil || !got.SnapshotAt.Equal(old.SnapshotAt) {
+		t.Fatal("capacity prune removed a week-old capture despite available capacity")
+	}
+	// Different stable source configurations and ranges cannot enter this
+	// history query. Empty identities are legacy candidates validated upstream.
+	other := row("24h", "other-identity", now.Add(-time.Minute), `{}`)
+	other.ConfigurationHash = scope("other-stable-config")
+	save(other)
+	otherRange := row("today", "same-identity", now.Add(-time.Minute), `{}`)
+	otherRange.ConfigurationHash = old.ConfigurationHash
+	save(otherRange)
+	history, err = store.LoadHistory(ctx, "24h", old.ConfigurationHash, now, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range history {
+		if candidate.RangeKey != "24h" || (candidate.ConfigurationHash != "" && candidate.ConfigurationHash != old.ConfigurationHash) || candidate.ScopeHash == other.ScopeHash || candidate.ScopeHash == otherRange.ScopeHash {
+			t.Fatalf("history leaked another configuration/range: %+v", candidate)
+		}
+	}
 	// Concurrent competing writers must leave the strictly latest capture.
 	var workers sync.WaitGroup
 	writeErrors := make(chan error, 16)
@@ -184,10 +227,35 @@ func TestChannelStatisticsSnapshotsPostgres(t *testing.T) {
 		t.Fatalf("concurrent stale writer won: %+v", got)
 	}
 
+	// Many hourly captures from one stable configuration must not evict a
+	// different range that has remained unable to produce a newer complete one.
+	failingRange := row("30d", "failing-range", now.Add(-30*24*time.Hour), `{"marker":"last-complete"}`)
+	failingRange.ConfigurationHash = old.ConfigurationHash
+	save(failingRange)
+	var latestHour ChannelStatisticsSnapshot
+	for index := 0; index < 75; index++ {
+		latestHour = row("24h", fmt.Sprintf("hour-%d", index), now.Add(time.Duration(index-100)*time.Hour), fmt.Sprintf(`{"hour":%d}`, index))
+		latestHour.ConfigurationHash = old.ConfigurationHash
+		save(latestHour)
+	}
+	if err := store.Prune(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	var stableCount int64
+	if err := db.Model(&ChannelStatisticsSnapshot{}).Where("range_key = ? AND configuration_hash = ?", "24h", old.ConfigurationHash).Count(&stableCount).Error; err != nil || stableCount != 1 {
+		t.Fatalf("hourly stable history was not reduced to one capture: count=%d err=%v", stableCount, err)
+	}
+	if got := load("24h", "hour-74"); got == nil || got.SnapshotJSON != latestHour.SnapshotJSON || !got.SnapshotAt.Equal(latestHour.SnapshotAt) {
+		t.Fatalf("dedup changed newest capture or kept an older one: %+v", got)
+	}
+	if got := load("30d", "failing-range"); got == nil || got.SnapshotJSON != failingRange.SnapshotJSON || !got.SnapshotAt.Equal(failingRange.SnapshotAt) {
+		t.Fatalf("hourly captures evicted another range's last complete history: %+v", got)
+	}
+	// Unattributed legacy generations remain separate and use the final cap.
 	for index := 0; index < 70; index++ {
 		save(row("all", fmt.Sprintf("generation-%d", index), now.Add(time.Duration(index-100)*time.Minute), `{}`))
 	}
-	tooOld := row("30d", "expired", now.Add(-ChannelStatisticsSnapshotMaxAge), `{}`)
+	tooOld := row("30d", "expired", now.Add(-7*24*time.Hour), `{}`)
 	if err := db.Create(&tooOld).Error; err != nil {
 		t.Fatal(err)
 	}

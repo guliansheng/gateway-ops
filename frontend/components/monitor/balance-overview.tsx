@@ -8,6 +8,7 @@ import { useBalanceTrend, useDashboardSummary } from "@/lib/queries"
 import type { DashboardRange } from "@/lib/api-types"
 import { cny } from "@/lib/format"
 import { cn } from "@/lib/utils"
+import { dashboardRangeOptions } from "@/lib/time-ranges"
 
 function formatY(n: number) {
   if (n === 0) return "¥0"
@@ -90,7 +91,7 @@ export function BalanceOverview({ range = "today" }: { range?: DashboardRange })
   }, [tooltipPinned])
 
   const data = (trend.data ?? []).map((p) => ({
-    day: range === "today" || range === "24h" ? formatHour(p.day) : formatDay(p.day),
+    day: range === "today" || range === "yesterday" || range === "24h" ? formatHour(p.day) : formatDay(p.day),
     balance: p.balance,
   }))
 
@@ -101,7 +102,7 @@ export function BalanceOverview({ range = "today" }: { range?: DashboardRange })
     <Card className="border border-border shadow-none lg:h-100">
       <CardHeader className="flex shrink-0 flex-row items-center justify-between pb-2">
         <CardTitle className="text-base font-semibold">{"渠道实际余额趋势"}</CardTitle>
-        <span className="shrink-0 rounded-md border border-border bg-muted/30 px-2 py-1 text-xs text-foreground">{range === "today" ? "今天" : range === "24h" ? "24 小时" : range === "7d" ? "7 天" : "30 天"}</span>
+        <span className="shrink-0 rounded-md border border-border bg-muted/30 px-2 py-1 text-xs text-foreground">{dashboardRangeOptions.find((option) => option.value === range)?.label}</span>
       </CardHeader>
       <CardContent className="flex min-h-0 flex-1 flex-col">
         <div ref={chartRef} className="min-h-0 w-full flex-1">
@@ -109,7 +110,7 @@ export function BalanceOverview({ range = "today" }: { range?: DashboardRange })
             <div className="flex h-full items-center justify-center text-xs text-muted-foreground">{"加载中…"}</div>
           ) : data.length === 0 ? (
             <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-              {range === "today" ? "今天暂无余额采样，等待下次扫描或手动刷新" : range === "24h" ? "暂无 24 小时余额采样，等待下次扫描或手动刷新" : "暂无余额采样，等待下次扫描或手动刷新"}
+              {range === "today" ? "今天暂无余额采样，等待下次扫描或手动刷新" : range === "yesterday" ? "昨天暂无余额采样" : range === "24h" ? "暂无24小时余额采样，等待下次扫描或手动刷新" : "暂无余额采样，等待下次扫描或手动刷新"}
             </div>
           ) : (
             <ResponsiveContainer width="100%" height="100%">

@@ -704,12 +704,19 @@ func firstGroupModelType(raw string) string {
 }
 
 func (r *RelayStations) ListPricingChanges(stationID uint, since time.Time, limit int) ([]RelayChannelPricingChange, error) {
+	return r.ListPricingChangesRange(stationID, since, time.Time{}, limit)
+}
+
+func (r *RelayStations) ListPricingChangesRange(stationID uint, since, until time.Time, limit int) ([]RelayChannelPricingChange, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	var list []RelayChannelPricingChange
-	err := r.db.Where("relay_station_id = ? AND changed_at >= ?", stationID, since).
-		Order("changed_at DESC").Limit(limit).Find(&list).Error
+	query := r.db.Where("relay_station_id = ? AND changed_at >= ?", stationID, since)
+	if !until.IsZero() {
+		query = query.Where("changed_at < ?", until)
+	}
+	err := query.Order("changed_at DESC").Limit(limit).Find(&list).Error
 	return list, err
 }
 

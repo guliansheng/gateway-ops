@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/guliansheng/gateway-ops/internal/channelstats"
 	"github.com/guliansheng/gateway-ops/internal/storage"
 	"gorm.io/gorm"
 )
@@ -47,8 +48,8 @@ type operationSummaryView struct {
 }
 
 func operationsSummary(c *gin.Context, d *Deps) {
-	since, rangeName := operationSince(c.DefaultQuery("range", "today"))
-	ledger, breakdown, err := d.Operations.LedgerSummary(since)
+	since, until, rangeName := channelstats.BoundsAt(time.Now(), c.DefaultQuery("range", "today"))
+	ledger, breakdown, err := d.Operations.LedgerSummaryRange(since, until)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
@@ -93,10 +94,10 @@ func operationsSummary(c *gin.Context, d *Deps) {
 }
 
 func listOperationLedger(c *gin.Context, d *Deps) {
-	since, _ := operationSince(c.DefaultQuery("range", "30d"))
+	since, until, _ := channelstats.BoundsAt(time.Now(), c.DefaultQuery("range", "30d"))
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "300"))
 	list, err := d.Operations.ListLedger(storage.LedgerFilter{
-		Since: since, Direction: c.Query("direction"), Category: c.Query("category"), Limit: limit,
+		Since: since, Until: until, Direction: c.Query("direction"), Category: c.Query("category"), Limit: limit,
 	})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)

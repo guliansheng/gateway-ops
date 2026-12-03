@@ -37,6 +37,7 @@ import { PlatformBadge } from "@/components/relay/platform-badge"
 import { AccountCopyDialog } from "@/components/relay/account-copy-dialog"
 import { RecentUsageCard, RecentUsageTooltip, recentUsageTooltipClassName } from "@/components/monitor/recent-usage-tooltip"
 import { cn } from "@/lib/utils"
+import { statisticsRangeOptions } from "@/lib/time-ranges"
 
 type StationForm = { name: string; base_url: string; api_key: string }
 type RiskFilter = "all" | "adjustable" | "downgradable" | "degradation_normal" | "degradation_degraded" | RelayAccountView["risk_state"]
@@ -63,13 +64,7 @@ const batchCloneableAccountTypes = new Set(["apikey", "upstream", "bedrock", "se
 const emptyForm: StationForm = { name: "", base_url: "", api_key: "" }
 const rateIntervals = [5, 10, 20, 30, 60, 300, 600, 1800, 3600, 18000, 43200, 86400]
 const snapshotIntervals = [5, 10, 30, 60, 120, 180, 300, 600, 900, 1800, 3600, 10800]
-const usageRanges: { value: RelayUsageRange; label: string }[] = [
-  { value: "all", label: "全部" },
-  { value: "today", label: "今天" },
-  { value: "24h", label: "24 小时" },
-  { value: "7d", label: "7 天" },
-  { value: "30d", label: "30 天" },
-]
+const usageRanges = statisticsRangeOptions
 const compactNumber = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 2 })
 const modelTypeHelp = "模型类型用于标记分组适用的模型范围。账号绑定模型类型后，在平台、账号类型等条件满足时，只会在设置了相同模型类型的分组之间自动调组；未绑定模型类型的账号不参与自动调组。未设置模型类型的分组不会作为调组目标，也不参与调组策略。不同分组可以设置相同模型类型，设置相同后会进入同一自动调组范围。"
 const chargeStatsHelp = "该账号的用户扣费是否计入汇总口径。计入：正常参与首页 KPI、渠道用户扣费和运营收支统计。不计入：账号实际走已关联渠道、扣费会重复统计，运营已将其从这些汇总中剔除；账号自身的扣费数据不受影响，仍在区间消费列和明细中按原值展示。勾选账号后在上方批量操作里选择“统计用户扣费”即可切换。"
@@ -1809,7 +1804,7 @@ export default function RelayStationsPage() {
   const [selectedID, setSelectedID] = useState<number | null>(null)
   const [detailModule, setDetailModule] = usePersistedDetailModule("uh_relay_detail_module")
   const [usageRange, setUsageRange] = useState<RelayUsageRange>("today")
-  const overview = useRelayOverview(selectedID)
+  const overview = useRelayOverview(selectedID, usageRange)
   const [degradationVersion, setDegradationVersion] = useState(0)
   const [degradationData, setDegradationData] = useState<{ stationID: number; results: Record<string, GroupDegradationResult> } | null>(null)
   const [degradationError, setDegradationError] = useState("")

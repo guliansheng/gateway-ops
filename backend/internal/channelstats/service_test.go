@@ -172,7 +172,7 @@ func TestRangeRulesUseCalendarDaysInExistingLocalTimezone(t *testing.T) {
 		raw  string
 		want time.Time
 	}{
-		{"today", start}, {"24h", now.Add(-24 * time.Hour)}, {"7d", start.AddDate(0, 0, -6)}, {"30d", start.AddDate(0, 0, -29)}, {"all", time.Time{}},
+		{"today", start}, {"yesterday", start.AddDate(0, 0, -1)}, {"24h", now.Add(-24 * time.Hour)}, {"7d", start.AddDate(0, 0, -6)}, {"30d", start.AddDate(0, 0, -29)}, {"all", time.Time{}},
 	} {
 		got, name := SinceAt(now, tc.raw)
 		if !got.Equal(tc.want) || name != tc.raw {

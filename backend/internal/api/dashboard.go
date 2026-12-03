@@ -77,7 +77,7 @@ type relayPricingChangeView struct {
 }
 
 func dashboardSummary(c *gin.Context, d *Deps) {
-	since, rangeName := dashboardSince(c.DefaultQuery("range", "today"))
+	since, until, rangeName := channelstats.BoundsAt(time.Now(), c.DefaultQuery("range", "today"))
 	channels, err := d.Channels.List()
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
@@ -115,22 +115,22 @@ func dashboardSummary(c *gin.Context, d *Deps) {
 		}
 	}
 
-	recentChanges, err := d.Rates.ListChangesSince(since, 50)
+	recentChanges, err := d.Rates.ListChangesRange(since, until, 50)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
-	recentGroups, err := d.Rates.ListRecentGroupsSince(since, 50)
+	recentGroups, err := d.Rates.ListRecentGroupsRange(since, until, 50)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
-	rateChangeCount, err := d.Rates.CountChangesSince(since)
+	rateChangeCount, err := d.Rates.CountChangesRange(since, until)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
-	relayStats, err := relayDashboardStats(d, since)
+	relayStats, err := relayDashboardStats(d, since, until)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, err)
 		return
@@ -186,12 +186,27 @@ func dashboardStatistics(ctx context.Context, d *Deps, channels []storage.Channe
 		return view.Summary, &view, err
 	}
 	var summary channelstats.StatisticsSummary
-	consumption, err := d.Rates.ChannelConsumptionTotals(since)
-	if err != nil { return summary, nil, err }
-	recharges, err := d.Operations.ChannelRechargeTotals()
-	if err != nil { return summary, nil, err }
+	var consumption, recharges map[uint]float64
+	var err error
+	if rangeName == "yesterday" {
+		cutoff := since.AddDate(0, 0, 1).Add(-time.Nanosecond)
+		consumption, err = d.Rates.ChannelConsumptionTotalsAt(ctx, since, cutoff)
+		if err == nil {
+			recharges, err = d.Operations.ChannelRechargeTotalsAt(ctx, cutoff)
+		}
+	} else {
+		consumption, err = d.Rates.ChannelConsumptionTotals(since)
+		if err == nil {
+			recharges, err = d.Operations.ChannelRechargeTotals()
+		}
+	}
+	if err != nil {
+		return summary, nil, err
+	}
 	usage, err := d.Relay.ChannelUsageTotals(ctx, channels, rangeName, since)
-	if err != nil { return summary, nil, err }
+	if err != nil {
+		return summary, nil, err
+	}
 	summary.CumulativeRechargeAmount = dashboardCumulativeRecharge(channels, recharges)
 	for _, ch := range channels {
 		interval := usage[ch.ID]
@@ -201,12 +216,14 @@ func dashboardStatistics(ctx context.Context, d *Deps, channels []storage.Channe
 	total, totalErr := dashboardUserChargeTotal(ctx, d.Relay, stations, rangeName, since)
 	excluded, excludedErr := d.Relay.ExcludedUserCharge(ctx, rangeName, since)
 	totalErr = errors.Join(totalErr, excludedErr)
-	if totalErr != nil && d.Log != nil { d.Log.Warn("dashboard user charge collection failed") }
+	if totalErr != nil && d.Log != nil {
+		d.Log.Warn("dashboard user charge collection failed")
+	}
 	summary.UserChargeAmount = math.Max(0, total-excluded.Total)
 	summary.ExcludedUserChargeAmount = excluded.Total
 	summary.UserChargeComplete = totalErr == nil
 	breakdown := dashboardUserChargeBreakdown(summary.UserChargeAmount, summary.UserChargeComplete, usage)
-	summary.UserChargeBreakdown = channelstats.UserChargeBreakdown{ChannelAmount:breakdown.ChannelAmount, ChannelComplete:breakdown.ChannelComplete, UnlinkedAmount:breakdown.UnlinkedAmount}
+	summary.UserChargeBreakdown = channelstats.UserChargeBreakdown{ChannelAmount: breakdown.ChannelAmount, ChannelComplete: breakdown.ChannelComplete, UnlinkedAmount: breakdown.UnlinkedAmount}
 	return summary, nil, nil
 }
 
@@ -368,7 +385,7 @@ func dashboardSinceAt(now time.Time, raw string) (time.Time, string) {
 	return channelstats.SinceAt(now, raw)
 }
 
-func relayDashboardStats(d *Deps, since time.Time) ([]relayDashboardStat, error) {
+func relayDashboardStats(d *Deps, since, until time.Time) ([]relayDashboardStat, error) {
 	stations, err := d.RelayStations.List()
 	if err != nil {
 		return nil, err
@@ -428,7 +445,7 @@ func relayDashboardStats(d *Deps, since time.Time) ([]relayDashboardStat, error)
 		if marginCount > 0 {
 			stat.ProfitRatioAverage = stat.ProfitRatioTotal / float64(marginCount)
 		}
-		changes, err := d.RelayStations.ListPricingChanges(station.ID, since, 20)
+		changes, err := d.RelayStations.ListPricingChangesRange(station.ID, since, until, 20)
 		if err != nil {
 			return nil, err
 		}
@@ -452,15 +469,15 @@ func relayDashboardStats(d *Deps, since time.Time) ([]relayDashboardStat, error)
 
 func dashboardBalanceTrend(c *gin.Context, d *Deps) {
 	if rawRange := c.Query("range"); rawRange != "" {
-		since, rangeName := dashboardSince(rawRange)
+		since, until, rangeName := channelstats.BoundsAt(time.Now(), rawRange)
 		var (
 			trend []storage.DailyAggregate
 			err   error
 		)
-		if rangeName == "today" || rangeName == "24h" {
-			trend, err = d.Rates.AggregateBalanceTrendHourlySince(since)
+		if rangeName == "today" || rangeName == "yesterday" || rangeName == "24h" {
+			trend, err = d.Rates.AggregateBalanceTrendHourlyRange(since, until)
 		} else {
-			trend, err = d.Rates.AggregateBalanceTrendSince(since)
+			trend, err = d.Rates.AggregateBalanceTrendRange(since, until)
 		}
 		if err != nil {
 			fail(c, http.StatusInternalServerError, err)

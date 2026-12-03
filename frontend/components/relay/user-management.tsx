@@ -19,14 +19,9 @@ import { useRelayUsers } from "@/lib/queries"
 import { UserRiskConfigDialog } from "@/components/relay/user-risk-config-dialog"
 import { UserAutoDisableLogDialog } from "@/components/relay/user-auto-disable-log-dialog"
 import { cn } from "@/lib/utils"
+import { statisticsRangeOptions } from "@/lib/time-ranges"
 
-const ranges: Array<{ value: RelayUsageRange; label: string }> = [
-  { value: "today", label: "今天" },
-  { value: "24h", label: "24 小时" },
-  { value: "7d", label: "7 天" },
-  { value: "30d", label: "30 天" },
-  { value: "all", label: "全部" },
-]
+const ranges = statisticsRangeOptions
 
 const compactNumber = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 2 })
 

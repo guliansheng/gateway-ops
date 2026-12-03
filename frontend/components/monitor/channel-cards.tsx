@@ -35,6 +35,7 @@ import { useTriggerRefresh } from "@/lib/refresh-context"
 import { channelTypeLabel, cny, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { actualChannelBalance, rechargeMultiplier } from "@/lib/channel-amounts"
+import { statisticsRangeOptions } from "@/lib/time-ranges"
 import { syncChannelStream, testLoginStream, type ProgressEvent } from "@/lib/sync-stream"
 import type { Channel, ChannelAccount, RateBoundAccount, RateSnapshot, RelayLatencySample, RelayUsageRange } from "@/lib/api-types"
 import { ChannelFormDialog } from "@/components/monitor/channel-form-dialog"
@@ -189,13 +190,7 @@ function AccountBalance({ accounts, total }: { accounts: ChannelAccount[]; total
   )
 }
 
-const usageRanges: { value: RelayUsageRange; label: string }[] = [
-  { value: "all", label: "全部" },
-  { value: "today", label: "今天" },
-  { value: "24h", label: "最近整点 24 小时" },
-  { value: "7d", label: "7 天" },
-  { value: "30d", label: "30 天" },
-]
+const usageRanges = statisticsRangeOptions
 
 /** ratioTone 按倍率给 chip 上色，与 ChannelRatesPanel 共用同一套规则。 */
 function ratioTone(r: number): string {
@@ -1081,9 +1076,9 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
                   <Row label="充值倍率"><span className="font-mono tabular-nums" title="实际金额（元）= 上游额度 × 充值倍率">{rechargeMultiplier(c)}×</span></Row>
                   {c.balance_mode !== "manual" ? <Row label="凭据">{c.credential_mode === "token" ? "Token" : "账号密码"}</Row> : null}
 				  <Row label="余额"><span className={cn("font-mono text-base font-bold tabular-nums", balanceTone({ ...c, last_balance: currentBalance }))}>{loading && c.balance_mode === "manual" ? "读取中…" : c.balance_mode === "auto" ? <AccountBalance accounts={accounts} total={currentBalance} /> : cny(currentBalance)}</span></Row>
-                  <Row label="区间消耗"><span className="font-mono font-bold tabular-nums text-warning" title={c.balance_mode === "manual" ? `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange}归属账号的上游成本消耗，已按充值倍率换算为实际金额` : `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange}余额下降累计，按成本管理中关联渠道的充值记录校正（充值本身不计入消耗），已按充值倍率换算为实际金额`}>{metrics.length === 0 ? (statistics.loading ? "读取中…" : "—") : metric ? cny(metric.consumption_amount) : "—"}</span></Row>
-                  <Row label="累计充值"><span className="font-mono tabular-nums">{metrics.length === 0 ? (statistics.loading ? "读取中…" : "—") : metric ? cny(metric.cumulative_recharge_amount) : "—"}</span></Row>
-                  <Row label="区间用户扣费"><span className={cn("font-mono tabular-nums", metric && !metric.user_charge_complete && "text-warning")} title={metric ? `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange} · 匹配 ${metric.matched_account_count} 个归属账号${metric.user_charge_complete ? "" : "，部分账号统计失败"}` : statistics.error ?? statistics.data?.collection_issue ?? ""}>{metrics.length === 0 ? (statistics.loading ? "读取中…" : "—") : metric ? charge(metric.user_charge_amount) : "—"}</span></Row>
+                  <Row label="区间消耗"><span className="font-mono font-bold tabular-nums text-warning" title={c.balance_mode === "manual" ? `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange}归属账号的上游成本消耗，已按充值倍率换算为实际金额` : `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange}余额下降累计，按成本管理中关联渠道的充值记录校正（充值本身不计入消耗），已按充值倍率换算为实际金额`}>{metrics.length === 0 ? "—" : metric ? cny(metric.consumption_amount) : "—"}</span></Row>
+                  <Row label="累计充值"><span className="font-mono tabular-nums">{metrics.length === 0 ? "—" : metric ? cny(metric.cumulative_recharge_amount) : "—"}</span></Row>
+                  <Row label="区间用户扣费"><span className={cn("font-mono tabular-nums", metric && !metric.user_charge_complete && "text-warning")} title={metric ? `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange} · 匹配 ${metric.matched_account_count} 个归属账号${metric.user_charge_complete ? "" : "，部分账号统计失败"}` : statistics.error ?? statistics.data?.collection_issue ?? ""}>{metrics.length === 0 ? "—" : metric ? charge(metric.user_charge_amount) : "—"}</span></Row>
                   <Row label="阈值">{c.balance_threshold > 0 ? cny(c.balance_threshold) : "未设置"}</Row>
                   <Row label="状态">
                     <span className={cn("inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium", meta.cls)}>

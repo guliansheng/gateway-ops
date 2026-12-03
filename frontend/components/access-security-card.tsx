@@ -11,6 +11,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { SecuritySettingsCard } from "@/components/security-settings-card"
+import { accessLogQuery, accessLogRangeOptions, type AccessLogFilterDraft, type AccessLogRange } from "@/lib/time-ranges"
 
 const kindLabels: Record<string, string> = { page: "管理页面", login_page: "登录页", api: "接口请求", login_attempt: "登录请求", asset: "静态资源" }
 const outcomeLabels: Record<string, string> = { allowed: "正常访问", blocked: "策略拦截", unauthorized: "未授权", login_failed: "登录失败", login_success: "登录成功", rate_limited: "频率限制", error: "请求异常" }
@@ -32,7 +33,7 @@ interface ControlDraft { blocking: boolean; scope: "admin" | "all"; ipAllow: str
 const controlsFrom = (value: AccessSettings): ControlDraft => ({ blocking: value.blocking_enabled, scope: value.whitelist_scope,
   ipAllow: value.ip_allowlist.join("\n"), ipBlock: value.ip_blocklist.join("\n"), domainAllow: value.domain_allowlist.join("\n"), domainBlock: value.domain_blocklist.join("\n") })
 const recordingFrom = (value: AccessSettings) => ({ enabled: value.logging_enabled, public: value.record_public, days: String(value.retention_days), max: String(value.max_records) })
-const initialFilters = { scope: "admin", kind: "all", outcome: "all", source: "all", ip: "", fingerprint: "", q: "", range: "24", page: 1 }
+const initialFilters: AccessLogFilterDraft = { scope: "admin", kind: "all", outcome: "all", source: "all", ip: "", fingerprint: "", q: "", range: "24", page: 1 }
 
 function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
   return <label className="flex min-w-0 flex-col gap-1.5 text-sm"><span className="font-medium">{label}</span>{children}{hint && <span className="text-xs font-normal text-muted-foreground">{hint}</span>}</label>
@@ -79,10 +80,7 @@ export function AccessSecurityCard() {
     const controller = new AbortController()
     setLoading(true)
     setLogsError("")
-    const params = new URLSearchParams({ scope: filters.scope, kind: filters.kind, outcome: filters.outcome,
-      source: filters.source, page: String(filters.page), page_size: "20" })
-    for (const key of ["ip", "fingerprint", "q"] as const) if (filters[key]) params.set(key, filters[key])
-    if (filters.range !== "all") params.set("from", new Date(Date.now() - Number(filters.range) * 3600000).toISOString())
+    const params = accessLogQuery(filters)
     void apiFetch<AccessLogsResponse>(`/access-logs?${params}`, { signal: controller.signal }).then((result) => {
       if (!controller.signal.aborted) setData(result)
     }).catch((error: unknown) => {
@@ -115,7 +113,7 @@ export function AccessSecurityCard() {
     setFilters(applied)
     setFilterDraft(applied)
   }
-  const changeDraft = (key: Exclude<keyof typeof initialFilters, "page">, value: string) => setFilterDraft((previous) => ({ ...previous, [key]: value }))
+  const changeDraft = <K extends Exclude<keyof AccessLogFilterDraft, "page">>(key: K, value: AccessLogFilterDraft[K]) => setFilterDraft((previous) => ({ ...previous, [key]: value }))
   const filtersDirty = JSON.stringify(filterDraft) !== JSON.stringify({ ...filters, page: 1 })
   const moreFilterCount = Number(filterDraft.kind !== "all") + Number(filterDraft.source !== "all") + Number(!!filterDraft.ip.trim()) + Number(!!filterDraft.fingerprint.trim())
   const controlDirty = settings && control && JSON.stringify(control) !== JSON.stringify(controlsFrom(settings))
@@ -224,7 +222,7 @@ export function AccessSecurityCard() {
             <div data-testid="access-log-filter-bar" className="flex flex-wrap items-center gap-2">
               <select aria-label="访问范围" className={`${filterSelectClass} w-36`} value={filterDraft.scope} onChange={(event) => changeDraft("scope", event.target.value)}><option value="admin">管理端（默认）</option><option value="public">公开页面及接口</option><option value="all">全部访问</option></select>
               <select aria-label="访问结果" className={`${filterSelectClass} w-28`} value={filterDraft.outcome} onChange={(event) => changeDraft("outcome", event.target.value)}><option value="all">全部结果</option>{Object.entries(outcomeLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select>
-              <select aria-label="时间范围" className={`${filterSelectClass} w-32`} value={filterDraft.range} onChange={(event) => changeDraft("range", event.target.value)}><option value="24">最近 24 小时</option><option value="168">最近 7 天</option><option value="720">最近 30 天</option><option value="all">全部时间</option></select>
+              <select aria-label="时间范围" className={`${filterSelectClass} w-32`} value={filterDraft.range} onChange={(event) => changeDraft("range", event.target.value as AccessLogRange)}>{accessLogRangeOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
               <Input aria-label="搜索访问记录" className="min-w-40 flex-1 basis-48 sm:max-w-xs" placeholder="路径、域名、账号或浏览器" value={filterDraft.q} maxLength={128} onChange={(event) => changeDraft("q", event.target.value)} />
               <Button type="submit" size="sm" disabled={loading}><Search className="size-4" />{loading ? "查询中…" : "查询"}</Button>
               <Button type="button" variant="ghost" size="sm" onClick={() => { applyFilters(initialFilters); setMoreFiltersOpen(false) }}>重置</Button>

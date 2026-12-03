@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 // @ts-expect-error -- Node's native TS runner needs a source extension.
-import { channelStatisticsDisplayMetrics, channelStatisticsIsFresh, channelStatisticsStatus, selectChannelStatisticsSnapshot } from "./channel-statistics.ts"
+import { channelStatisticsDisplayMetrics, channelStatisticsIsFresh, channelStatisticsScopeIdentity, channelStatisticsStatus, selectChannelStatisticsSnapshot } from "./channel-statistics.ts"
 import type { ChannelStatisticsSnapshot } from "./api-types"
 
 function snapshot(patch: Partial<ChannelStatisticsSnapshot> = {}): ChannelStatisticsSnapshot {
@@ -27,7 +27,7 @@ test("partial candidates retain completed values and original collection time fo
   assert.equal(selected.stale, true)
   assert.equal(selected.refreshing, true)
   assert.equal(channelStatisticsIsFresh(selected), false)
-  assert.match(channelStatisticsStatus(selected)!, /历史统计.*后台更新中/)
+  assert.equal(channelStatisticsStatus(selected), null, "partial refresh state stays silent while retained amounts remain visible")
 })
 
 test("site, range, configuration and backend calendar/hour tokens never reuse another scope", () => {
@@ -37,12 +37,36 @@ test("site, range, configuration and backend calendar/hour tokens never reuse an
     snapshot({ configuration_key: "next-configuration" }),
     snapshot({ configuration_key: "next-calendar-day" }),
     snapshot({ range: "24h", configuration_key: "next-closed-hour" }),
+    snapshot({ range: "yesterday" }),
     snapshot({ range: "7d" }),
   ]) {
     const cold = { ...next, complete: false, metrics: [], updated_at: undefined }
     assert.equal(selectChannelStatisticsSnapshot(previous, cold), cold)
     assert.deepEqual(channelStatisticsDisplayMetrics(cold), [])
     assert.equal(channelStatisticsIsFresh(cold), false)
+  }
+})
+
+test("stable display keys retain original money and provenance across calendar days and closed hours without notification freshness", () => {
+  for (const range of ["today", "yesterday", "24h"] as const) {
+    const previous = snapshot({ range, display_configuration_key: "same-source-and-configuration", configuration_key: `${range}-old-window` })
+    const next = snapshot({ range, display_configuration_key: previous.display_configuration_key, configuration_key: `${range}-new-window`, complete: false, metrics: [], updated_at: undefined, range_start: "2026-12-03T00:00:00Z", range_end: "2026-12-03T12:00:00Z", refreshing: true, collection_issue: "collecting" })
+    const selected = selectChannelStatisticsSnapshot(previous, next)
+    assert.equal(channelStatisticsScopeIdentity(selected), channelStatisticsScopeIdentity(next))
+    assert.equal(selected.configuration_key, previous.configuration_key, "display retention does not relabel an old snapshot with the fresh-window token")
+    for (const key of ["range", "range_start", "range_end", "updated_at", "collection_started_at"] as const) assert.equal(selected[key], previous[key], key)
+    assert.deepEqual(selected.metrics, previous.metrics)
+    assert.deepEqual(selected.summary, previous.summary)
+    assert.equal(channelStatisticsIsFresh(selected), false, "historical retained losses cannot notify")
+    assert.equal(channelStatisticsStatus(selected), null)
+    const fresh = { ...next, complete: true, updated_at: "2026-12-03T12:00:04Z", metrics: previous.metrics, stale: false, refreshing: false }
+    assert.equal(selectChannelStatisticsSnapshot(selected, fresh), fresh)
+    assert.equal(channelStatisticsIsFresh(fresh), true)
+    const changedSource = { ...next, display_configuration_key: "another-source-or-configuration" }
+    assert.equal(selectChannelStatisticsSnapshot(previous, changedSource), changedSource)
+    assert.deepEqual(channelStatisticsDisplayMetrics(changedSource), [])
+    const changedRange = { ...next, range: "7d" as const }
+    assert.equal(selectChannelStatisticsSnapshot(previous, changedRange), changedRange)
   }
 })
 
@@ -53,7 +77,7 @@ test("only fresh complete snapshots can be alert candidates; cold zero metrics a
     assert.equal(channelStatisticsIsFresh(candidate), false)
   }
   assert.deepEqual(channelStatisticsDisplayMetrics(snapshot({ complete: false })), [])
-  assert.match(channelStatisticsStatus(snapshot({ complete: false, refreshing: true }))!, /后台更新中，金额暂不可用/)
+  assert.equal(channelStatisticsStatus(snapshot({ complete: false, refreshing: true })), null, "cold incomplete state stays silent and exposes no synthetic amount")
 })
 
 test("an older complete response cannot roll back a newer completed snapshot", () => {
@@ -63,11 +87,11 @@ test("an older complete response cannot roll back a newer completed snapshot", (
   assert.equal(selected.updated_at, previous.updated_at)
 })
 
-test("concise KPI state omits interval boundaries and collection timestamps", () => {
+test("silent KPI state omits interval boundaries, collection timestamps and transient status rows", () => {
   const closed = snapshot({ range: "24h", interval_kind: "closed_24h", range_start: "2026-12-01T12:00:00Z", range_end: "2026-12-02T12:00:00Z" })
   assert.equal(channelStatisticsStatus(closed), null)
   assert.equal(channelStatisticsStatus(snapshot()), null)
-  assert.equal(channelStatisticsStatus(snapshot({ stale: true, refreshing: false })), "历史统计 · 等待完整快照")
-  assert.equal(channelStatisticsStatus(snapshot({ stale: true, refreshing: true })), "历史统计 · 后台更新中")
-  assert.equal(channelStatisticsStatus(snapshot({ complete: false, refreshing: true })), "后台更新中，金额暂不可用")
+  assert.equal(channelStatisticsStatus(snapshot({ stale: true, refreshing: false })), null)
+  assert.equal(channelStatisticsStatus(snapshot({ stale: true, refreshing: true })), null)
+  assert.equal(channelStatisticsStatus(snapshot({ complete: false, refreshing: true })), null)
 })

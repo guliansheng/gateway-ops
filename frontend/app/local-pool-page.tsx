@@ -11,12 +11,11 @@ import { apiFetch } from "@/lib/api"
 import type { DashboardRange, RelayAccountView } from "@/lib/api-types"
 import { useRelayOverview, useRelayStations, useRelayUsage } from "@/lib/queries"
 import { cn } from "@/lib/utils"
+import { dashboardRangeOptions } from "@/lib/time-ranges"
 
 type ViewMode = "aggregate" | "accounts"
 
-const ranges: { value: DashboardRange; label: string }[] = [
-  { value: "today", label: "今天" }, { value: "24h", label: "24 小时" }, { value: "7d", label: "7 天" }, { value: "30d", label: "30 天" },
-]
+const ranges = dashboardRangeOptions
 
 function money(value: number) { return `¥${value.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` }
 function integer(value: number) { return value.toLocaleString("zh-CN") }

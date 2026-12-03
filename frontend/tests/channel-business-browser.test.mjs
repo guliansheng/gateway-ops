@@ -49,7 +49,7 @@ const scenarios = []
 const clockedPages = new WeakSet()
 const cacheDir = await mkdtemp(resolve(tmpdir(), "gateway-ops-channel-business-vite-"))
 const server = await createServer({
-  root, configFile: `${root}/vite.config.ts`, cacheDir,
+  root, configFile: `${root}/vite.config.ts`, cacheDir: resolve(cacheDir, "node_modules/.vite"),
   // An isolated acceptance run must not reload midway when a teammate edits
   // an unrelated source/test file and consumes one-shot mocked POST plans.
   server: { host: "127.0.0.1", port, strictPort: true, watch: null },
@@ -143,7 +143,7 @@ const sortCases = [
   { value: "consumption_desc", label: "消耗从高到低", completeIDs: [11, 1, 2, 12, 9, 4] },
   { value: "consumption_asc", label: "消耗从低到高", completeIDs: [4, 9, 1, 2, 12, 11] },
 ]
-const validRanges = new Set(["today", "24h", "7d", "30d", "all"])
+const validRanges = new Set(["today", "yesterday", "24h", "7d", "30d", "all"])
 function makeScenario(channels = baseChannels, metrics = { today: todayMetrics }, extra = {}) {
   return {
     channels: structuredClone(channels), metrics: structuredClone(metrics),
@@ -300,7 +300,10 @@ async function openScenario(state, { clock = true } = {}) {
   // and runs real effects. Expensive layout checks cannot accidentally consume
   // a 15-second poll or the unrelated 30-second global refresh.
   if (clock) {
-    await page.clock.install({ time: new Date(now) })
+    // install() starts ticking immediately. Reserve blank-page headroom before
+    // pauseAt(), so IPC latency cannot put an identical timestamp in the past;
+    // no application timer exists yet and navigation still sees fixture `now`.
+    await page.clock.install({ time: new Date(now - 60_000) })
     await page.clock.pauseAt(new Date(now))
     clockedPages.add(page)
   }
@@ -311,7 +314,7 @@ async function openScenario(state, { clock = true } = {}) {
     await page.waitForFunction(() => !document.querySelector('button[aria-busy="true"]'))
     await settle(page)
   }
-  return { context, page, business: page.getByRole("region", { name: "区间营业统计", exact: true }) }
+  return { context, page, business: page.locator('[role="region"][aria-label="区间营业统计"]') }
 }
 async function settle(page) {
   // Clocked runs use bounded time rather than sleep/rAF (both freeze under the
@@ -393,69 +396,97 @@ async function styles(locator, properties) {
   }, properties)
 }
 async function alignedCardStyles(changes, groups, business, width) {
-  const peers = [changes, groups]
   const cardProps = ["paddingTop", "paddingBottom", "rowGap", "borderRadius", "borderWidth", "borderColor", "boxShadow", "backgroundColor"]
   const headerProps = ["paddingLeft", "paddingRight", "paddingBottom", "columnGap", "rowGap", "alignItems", "justifyContent", "flexDirection"]
   const titleProps = ["fontSize", "fontWeight", "lineHeight", "color"]
   const rowProps = ["paddingLeft", "paddingRight", "paddingTop", "paddingBottom", "columnGap", "alignItems", "backgroundColor"]
-  // A grid-item inline-flex badge is blockified to flex by CSS; compare the
-  // visible shape/spacing/type rather than its computed outer display mode.
-  const badgeProps = ["borderRadius", "paddingLeft", "paddingRight", "paddingTop", "paddingBottom", "fontSize", "fontWeight", "lineHeight", "alignItems"]
-  const businessHeader = business.locator('[data-slot="card-header"]')
-  const businessTitle = business.locator('[data-slot="card-title"]')
-  const firstRow = business.locator("li[data-channel-id]").first()
-  for (const peer of peers) {
-    assert.deepEqual(await styles(business, cardProps), await styles(peer, cardProps), `${width}px business Card uses the same padding/gap/border as ${await peer.getAttribute("aria-label")}`)
-    assert.deepEqual(await styles(businessHeader, headerProps), await styles(peer.locator('[data-slot="card-header"]'), headerProps), `${width}px header spacing matches its activity-card peer`)
-    assert.deepEqual(await styles(businessTitle, titleProps), await styles(peer.locator('[data-slot="card-title"]'), titleProps), `${width}px title typography matches its activity-card peer`)
-    assert.deepEqual(await styles(firstRow, rowProps), await styles(peer.locator("li").first(), rowProps), `${width}px row horizontal/vertical padding, gap and unfilled background match its peer`)
-    assert.deepEqual(await styles(firstRow, ["borderBottomWidth", "borderBottomStyle", "borderBottomColor"]), await styles(peer.locator("li").first(), ["borderBottomWidth", "borderBottomStyle", "borderBottomColor"]), `${width}px list dividers match its peer`)
-  }
-  assert.equal(await businessTitle.locator("svg").count(), 0, "the business title has no extra icon")
-  assert.equal(await businessTitle.innerText(), "区间营业统计")
-  assert.equal((await styles(business, ["paddingTop"])).paddingTop, "24px")
-  assert.equal((await styles(firstRow, ["paddingLeft"])).paddingLeft, width < 640 ? "16px" : "24px")
-  const heading = firstRow.locator("span[title]")
-  for (const peerHeading of peers.map((peer) => peer.locator("li").first().locator("span.break-all.text-sm").first())) {
-    assert.deepEqual(await styles(heading, ["fontSize", "fontWeight", "lineHeight"]), await styles(peerHeading, ["fontSize", "fontWeight", "lineHeight"]), "channel names use the same text-sm semibold typography as activity content")
-  }
-  assert.equal((await styles(heading, ["fontSize"])).fontSize, "14px")
-  const detail = firstRow.locator("p").filter({ hasText: "扣费" })
-  assert.deepEqual(await styles(detail, ["fontSize", "color"]), await styles(groups.locator("li").first().getByText("MOCK-ONLY 分组说明", { exact: true }), ["fontSize", "color"]), "accounting detail uses the same text-xs muted style as activity detail")
-  const count = businessHeader.getByText("2 个亏损", { exact: true })
-  const peerCount = groups.locator('[data-slot="card-header"]').getByText("2 条", { exact: true })
-  assert.deepEqual(await styles(count, ["fontSize", "fontWeight", "backgroundColor", "paddingLeft", "paddingRight"]), await styles(peerCount, ["fontSize", "fontWeight", "backgroundColor", "paddingLeft", "paddingRight"]), "the header count uses plain text rather than an extra badge, like the first two cards")
-  assert.equal((await styles(count, ["color"])).color, (await styles(profit(business, 11), ["color"])).color, "the plain loss count retains red emphasis")
-  const selector = business.getByRole("combobox", { name: "营业统计排序", exact: true })
-  assert.equal((await styles(selector, ["borderTopWidth"])).borderTopWidth, "0px", "sort is a compact borderless subtitle control")
-  assert.equal((await styles(selector, ["backgroundColor"])).backgroundColor, "rgba(0, 0, 0, 0)", "sort uses the same unfilled subtitle surface")
-  assert.ok(parseFloat((await styles(selector, ["height"])).height) <= 20, "sort is compact rather than the default 32px input height")
-  // Radix restores keyboard focus after selection. Its accessible focus ring
-  // may remain visible and is not a forbidden input-style drop shadow.
-  const sortBox = await selector.boundingBox()
-  const titleBox = await businessTitle.boundingBox()
-  assert.ok(sortBox.y >= titleBox.y + titleBox.height, "sorting sits below the title rather than beside it")
-  const rateBadge = changes.locator("li").first().getByText("+50.0%", { exact: true })
-  const groupBadge = groups.locator("li").first().locator("span[title]")
-  for (const badge of [profit(business, 11), profit(business, 1), profit(business, 5)]) {
-    assert.deepEqual(await styles(badge, badgeProps), await styles(rateBadge, badgeProps), "profit, loss and unknown badges match rate-change badge spacing/type")
-    assert.deepEqual(await styles(badge, badgeProps.filter((property) => !["display", "alignItems"].includes(property))), await styles(groupBadge, badgeProps.filter((property) => !["display", "alignItems"].includes(property))), "profit badges also match recent-group badge rounding/spacing/type")
-    assert.ok(await badge.evaluate((element) => {
+  const dividerProps = ["borderBottomWidth", "borderBottomStyle", "borderBottomColor"]
+  const headingProps = ["fontSize", "fontWeight", "lineHeight"]
+  const countProps = ["fontSize", "fontWeight", "backgroundColor", "paddingLeft", "paddingRight"]
+  // Capture one real layout, avoiding hundreds of independent locator walks
+  // while a paused clock is holding Radix's viewport/resize work in place.
+  const view = await business.evaluate((element, props) => {
+    const required = (root, selector) => {
+      const node = root.querySelector(selector)
+      if (!node) throw new Error(`Missing layout node ${selector} in ${root.getAttribute('aria-label') || root.outerHTML.slice(0, 180)}`)
+      return node
+    }
+    const style = (node, keys) => {
+      const computed = getComputedStyle(node)
+      return Object.fromEntries(keys.map((key) => [key, computed[key]]))
+    }
+    const text = (root, value) => {
+      const node = [...root.querySelectorAll('span,p')].find((node) => node.textContent.trim() === value)
+      if (!node) throw new Error(`Missing layout text ${value}`)
+      return node
+    }
+    const readCard = (node, business = false) => {
+      const header = required(node, '[data-slot="card-header"]')
+      const title = required(node, '[data-slot="card-title"]')
+      const row = required(node, business ? 'li[data-channel-id]' : 'li')
+      const heading = required(row, business ? 'span[title]' : 'span.break-all.text-sm')
+      return { label: node.getAttribute('aria-label'), card: style(node, props.cardProps), header: style(header, props.headerProps), title: style(title, props.titleProps), row: style(row, props.rowProps), divider: style(row, props.dividerProps), heading: style(heading, props.headingProps) }
+    }
+    const changes = required(document, '[role="region"][aria-label="最近倍率变动"]')
+    const groups = required(document, '[role="region"][aria-label="最近新增分组"]')
+    const first = required(element, 'li[data-channel-id]')
+    const title = required(element, '[data-slot="card-title"]')
+    const header = required(element, '[data-slot="card-header"]')
+    const selector = required(element, '[role="combobox"][aria-label="营业统计排序"]')
+    const rateBadge = text(required(changes, 'li'), '+50.0%')
+    const groupBadge = required(required(groups, 'li'), 'span[title]')
+    const count = text(header, '2 个亏损')
+    const peerCount = text(required(groups, '[data-slot="card-header"]'), '2 条')
+    const badgeProps = ['borderRadius', 'paddingLeft', 'paddingRight', 'paddingTop', 'paddingBottom', 'fontSize', 'fontWeight', 'lineHeight', 'alignItems']
+    const shapeProps = badgeProps.filter((key) => key !== 'alignItems')
+    const badges = [11, 1, 5].map((id) => {
+      const badge = required(element, `[data-testid="channel-profit-${id}"]`)
+      const dot = required(required(element, `li[data-channel-id="${id}"]`), 'span.rounded-full')
       const range = document.createRange()
-      range.selectNodeContents(element)
+      range.selectNodeContents(badge)
       const fragments = [...range.getClientRects()].filter((rect) => rect.width > 0)
-      const bounds = element.getBoundingClientRect()
-      return new Set(fragments.map((rect) => Math.round(rect.y))).size === 1
-        && element.scrollWidth <= element.clientWidth
-        && fragments.every((rect) => rect.left >= bounds.left && rect.right <= bounds.right)
-    }), "ordinary profit/unknown badge text stays on one line and within the badge, without prescribing nowrap for large amounts")
+      const bounds = badge.getBoundingClientRect()
+      return { badge: style(badge, badgeProps), shape: style(badge, shapeProps), palette: style(badge, ['color', 'backgroundColor']), dot: style(dot, ['width', 'height', 'borderRadius']), fits: new Set(fragments.map((rect) => Math.round(rect.y))).size === 1 && badge.scrollWidth <= badge.clientWidth && fragments.every((rect) => rect.left >= bounds.left && rect.right <= bounds.right) }
+    })
+    const sortBox = selector.getBoundingClientRect(), titleBox = title.getBoundingClientRect()
+    return {
+      business: readCard(element, true), peers: [readCard(changes), readCard(groups)], titleIcons: title.querySelectorAll('svg').length, titleText: title.innerText,
+      detail: style(required(first, 'p'), ['fontSize', 'color']),
+      peerDetail: style(text(required(groups, 'li'), 'MOCK-ONLY 分组说明'), ['fontSize', 'color']),
+      count: style(count, props.countProps), peerCount: style(peerCount, props.countProps), countColor: getComputedStyle(count).color,
+      selector: style(selector, ['borderTopWidth', 'backgroundColor', 'height']), sortBelowTitle: sortBox.y >= titleBox.y + titleBox.height,
+      rateBadge: style(rateBadge, badgeProps), groupBadge: style(groupBadge, shapeProps), ratePalette: style(rateBadge, ['color', 'backgroundColor']),
+      groupDot: style(required(required(groups, 'li'), 'span.rounded-full'), ['width', 'height', 'borderRadius']), badges, rowIcons: element.querySelectorAll('li svg').length,
+    }
+  }, { cardProps, headerProps, titleProps, rowProps, dividerProps, headingProps, countProps })
+  for (const peer of view.peers) {
+    assert.deepEqual(view.business.card, peer.card, `${width}px business Card uses the same padding/gap/border as ${peer.label}`)
+    assert.deepEqual(view.business.header, peer.header, `${width}px header spacing matches its activity-card peer`)
+    assert.deepEqual(view.business.title, peer.title, `${width}px title typography matches its activity-card peer`)
+    assert.deepEqual(view.business.row, peer.row, `${width}px row horizontal/vertical padding, gap and unfilled background match its peer`)
+    assert.deepEqual(view.business.divider, peer.divider, `${width}px list dividers match its peer`)
+    assert.deepEqual(view.business.heading, peer.heading, 'channel names use the same text-sm semibold typography as activity content')
   }
-  assert.deepEqual(await styles(profit(business, 11), ["color", "backgroundColor"]), await styles(rateBadge, ["color", "backgroundColor"]), "loss uses the same red badge palette as an upward multiplier")
-  for (const item of [row(business, 11), row(business, 1), row(business, 5)]) {
-    const dot = item.locator("span.rounded-full").first()
-    assert.deepEqual(await styles(dot, ["width", "height", "borderRadius"]), await styles(groups.locator("li").first().locator("span.rounded-full"), ["width", "height", "borderRadius"]), "rows share the activity-card left dot marker")
+  assert.equal(view.titleIcons, 0, 'the business title has no extra icon')
+  assert.equal(view.titleText, '区间营业统计')
+  assert.equal(view.business.card.paddingTop, '24px')
+  assert.equal(view.business.row.paddingLeft, width < 640 ? '16px' : '24px')
+  assert.equal(view.business.heading.fontSize, '14px')
+  assert.deepEqual(view.detail, view.peerDetail, 'accounting detail uses the same text-xs muted style as activity detail')
+  assert.deepEqual(view.count, view.peerCount, 'the header count uses plain text rather than an extra badge, like the first two cards')
+  assert.equal(view.countColor, view.badges[0].palette.color, 'the plain loss count retains red emphasis')
+  assert.equal(view.selector.borderTopWidth, '0px', 'sort is a compact borderless subtitle control')
+  assert.equal(view.selector.backgroundColor, 'rgba(0, 0, 0, 0)', 'sort uses the same unfilled subtitle surface')
+  assert.ok(parseFloat(view.selector.height) <= 20, 'sort is compact rather than the default 32px input height')
+  assert.ok(view.sortBelowTitle, 'sorting sits below the title rather than beside it')
+  for (const badge of view.badges) {
+    assert.deepEqual(badge.badge, view.rateBadge, 'profit, loss and unknown badges match rate-change badge spacing/type')
+    assert.deepEqual(badge.shape, view.groupBadge, 'profit badges also match recent-group badge rounding/spacing/type')
+    assert.ok(badge.fits, 'ordinary profit/unknown badge text stays on one line and within the badge, without prescribing nowrap for large amounts')
+    assert.deepEqual(badge.dot, view.groupDot, 'rows share the activity-card left dot marker')
   }
-  assert.equal(await business.locator("li svg").count(), 0, "a colored dot replaces the old warning-icon row design")
+  assert.deepEqual(view.badges[0].palette, view.ratePalette, 'loss uses the same red badge palette as an upward multiplier')
+  assert.equal(view.rowIcons, 0, 'a colored dot replaces the old warning-icon row design')
 }
 async function wrappedChannelName(business) {
   const name = row(business, 2).locator("span[title]")
@@ -513,6 +544,7 @@ async function closeScenario(context) {
 try {
   if (artifactDir) await mkdir(resolve(artifactDir), { recursive: true })
   await server.listen()
+  await server.watcher.close()
   browser = await chromium.launch({ headless: true })
   const state = makeScenario(baseChannels, {
     today: todayMetrics,
@@ -641,6 +673,9 @@ try {
 
   for (const width of [390, 360]) {
     await page.setViewportSize({ width, height: 844 })
+    // A paused clock also pauses rAF-driven ScrollArea/ResizeObserver work.
+    // Let the real components consume the viewport change before layout reads.
+    await settle(page)
     const mobileBoxes = await Promise.all([changes, groups, business].map((card) => card.boundingBox()))
     for (let index = 1; index < mobileBoxes.length; index++) {
       assert.ok(mobileBoxes[index].y >= mobileBoxes[index - 1].y + mobileBoxes[index - 1].height, `${width}px stacks all three cards in their original order`)
@@ -712,12 +747,13 @@ try {
 
   state.metricErrors.today = "模拟刷新统计读取失败"
   await page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
-  await business.getByRole("alert").filter({ hasText: "模拟刷新统计读取失败" }).waitFor()
-  assert.match(await business.innerText(), /下方保留上次数据，未触发通知/)
+  await page.waitForFunction(() => window.__channelStatisticsState("today").error === "模拟刷新统计读取失败" && !window.__channelStatisticsState("today").reading)
+  await settle(page)
+  assert.equal(await business.getByRole("alert").count(), 0, "financial GET errors stay silent")
+  assert.doesNotMatch(await business.innerText(), /模拟刷新统计读取失败|下方保留上次数据/)
   await compactUI(business)
   await assertSortLabel(business, "consumption_asc")
   await amount(profit(business, 2), -70)
-  await settle(page)
   assert.equal(countPosts(state), 4, "failed refresh GET does not check stale negative profits")
   assert.equal(await business.getByRole("button", { name: "重试", exact: true }).count(), 0, "a GET failure cannot be retried by POST")
   await screenshot(page, "channel-business-get-error.png")
@@ -728,7 +764,7 @@ try {
   await assertSortLabel(business, "consumption_asc")
   await assertOrder(business, [4, 9, 1, 12, 2, 11, ...unavailableIDs])
   assert.equal(countPosts(state), 4, "recovery of the same completed snapshot reuses its successful check")
-  console.log("PASS: failed metrics refresh retains explicitly stale rows and the sort, forbids POST/notification retry, and recovers without rechecking the same snapshot")
+  console.log("PASS: failed metrics refresh silently retains amounts and the sort, forbids POST/notification retry, and recovers without rechecking the same snapshot")
 
   const sevenMetricsGate = gate()
   const sevenPostGate = gate()
@@ -737,7 +773,8 @@ try {
   // It must never place its error or retry button in the new range.
   state.postPlans["7d"] = [{ gate: sevenPostGate, error: "模拟旧7天通知检查失败" }]
   await selectRange(page, "7 天")
-  await business.getByText("加载中…", { exact: true }).waitFor()
+  await page.waitForFunction(() => window.__channelStatisticsState("7d").reading)
+  assert.equal(await business.getByText("加载中…", { exact: true }).count(), 0, "cold loading does not add a status line")
   assert.equal(await business.locator("li[data-channel-id]").count(), 0, "a new range never renders old channel rows while loading")
   await compactUI(business)
   await assertSortLabel(business, "consumption_asc")
@@ -757,13 +794,13 @@ try {
   assert.equal(countRequest(state, "GET", "/api/dashboard/summary", "7d"), 1)
   await selectSort(page, business, state, "profit_desc")
   await assertOrder(business, [2, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12])
-  await selectRange(page, "最近整点 24 小时")
+  await selectRange(page, "24小时")
   await profit(business, 1).getByText("¥11.00", { exact: true }).waitFor()
   const latePostResponse = page.waitForResponse((response) => isResponse(response, "POST", "/api/channels/profit-alerts/check", "7d"))
   sevenPostGate.release()
   await latePostResponse
   await settle(page)
-  assert.equal(await business.getByText("最近整点 24 小时", { exact: true }).count(), 1, "subtitle is the current range only")
+  assert.equal(await business.getByText("24小时", { exact: true }).count(), 1, "subtitle is the current range only")
   assert.equal(await business.getByRole("status").count(), 0, "fresh business statistics do not repeat interval or capture details")
   assert.doesNotMatch(await business.innerText(), /模拟旧7天通知检查失败|通知检查失败/)
   await assertSortLabel(business, "profit_desc")
@@ -776,10 +813,12 @@ try {
   state.metricGates.all = allMetricsGate
   state.metricErrors["30d"] = "模拟30天统计读取失败"
   await selectRange(page, "全部")
-  await business.getByText("加载中…", { exact: true }).waitFor()
+  await page.waitForFunction(() => window.__channelStatisticsState("all").reading)
+  assert.equal(await business.getByText("加载中…", { exact: true }).count(), 0, "cold loading stays silent")
   assert.equal(await business.locator("li").count(), 0)
   await selectRange(page, "30 天")
-  await business.getByRole("alert").filter({ hasText: "模拟30天统计读取失败" }).waitFor()
+  await page.waitForFunction(() => window.__channelStatisticsState("30d").error === "模拟30天统计读取失败")
+  assert.equal(await business.getByRole("alert").count(), 0, "cold financial GET errors stay silent")
   await compactUI(business)
   await assertSortLabel(business, "profit_desc")
   assert.equal(await business.locator("li[data-channel-id]").count(), 0)
@@ -790,14 +829,15 @@ try {
   await lateMetricsResponse
   await settle(page)
   assert.equal(await business.getByText("30 天", { exact: true }).count(), 1, "late GET cannot replace the selected range subtitle")
-  assert.match(await business.innerText(), /模拟30天统计读取失败/)
+  assert.doesNotMatch(await business.innerText(), /模拟30天统计读取失败/, "late range response cannot introduce a GET error banner")
   assert.equal(await business.locator("li").count(), 0, "late old-range GET cannot restore its negative rows")
   assert.equal(countPosts(state, "all"), 0, "cancelled-range GET must not cause a POST")
   assert.equal(countPosts(state, "30d"), 0, "failed new-range GET must not cause a POST")
   assert.equal(countPosts(state), 5)
   await selectSort(page, business, state, "revenue_desc")
   assert.equal(await business.locator("li[data-channel-id]").count(), 0, "sort during failed GET cannot synthesize rows or trigger POST")
-  assert.match(await business.getByRole("alert").innerText(), /模拟30天统计读取失败/)
+  assert.equal(await business.getByRole("alert").count(), 0, "financial GET errors do not add an alert banner")
+  assert.equal(await page.evaluate(() => window.__channelStatisticsState("30d").error), "模拟30天统计读取失败")
   for (const post of state.posts) {
     assert.deepEqual(post.body, { range: post.body.range })
     assert.equal(post.rawBody, JSON.stringify({ range: post.body.range }))
@@ -822,7 +862,7 @@ try {
   assert.equal(countPosts(pausedState), 0, "paused/unspecified losses plus unavailable raw losses produce no automatic check candidates")
   await silentCheck(paused.business)
   await screenshot(paused.page, "channel-business-paused-only.png")
-  await selectRange(paused.page, "最近整点 24 小时")
+  await selectRange(paused.page, "24小时")
   await paused.business.getByText("统计缺失", { exact: false }).first().waitFor()
   assert.equal(await paused.business.getByText("暂不可核算", { exact: true }).count(), 6)
   assert.equal(await paused.business.locator("li[data-negative='true']").count(), 0)
@@ -860,7 +900,10 @@ try {
 
   const channelErrorState = makeScenario([channel(1, "渠道读取失败恢复")], { today: [metric(1, 0, 50)] }, { channelsError: "模拟渠道列表读取失败" })
   const channelError = await openScenario(channelErrorState)
-  await channelError.business.getByRole("alert").filter({ hasText: "模拟渠道列表读取失败" }).waitFor()
+  await channelError.page.waitForFunction(() => window.__channelStatisticsState("today").data?.complete === true && !window.__channelStatisticsState("today").reading)
+  await settle(channelError.page)
+  assert.equal(countRequest(channelErrorState, "GET", "/api/channels"), 1, "the failed channel list is read once")
+  assert.equal(await channelError.business.getByRole("alert").count(), 0, "a channel GET failure does not add a financial banner")
   await compactUI(channelError.business)
   await assertSortLabel(channelError.business, "profit_desc")
   assert.equal(await channelError.business.locator("li[data-channel-id]").count(), 0)
@@ -908,33 +951,63 @@ try {
   await silentCheck(disabled.business)
   await closeScenario(disabled.context)
   const snapshotState = makeScenario([channel(1, "快照验收渠道")], { today: [metric(1, 80, 100)] }, {
-    snapshotOverrides: { today: { stale: true, refreshing: true, collection_issue: "collecting", summary: { consumption_amount: 120, cumulative_recharge_amount: 500, user_charge_amount: 111, excluded_user_charge_amount: 0, matched_account_count: 1, user_charge_complete: true, user_charge_breakdown: { channel_amount: 80, channel_complete: true, unlinked_amount: 31 } } } },
+    snapshotOverrides: { today: { display_configuration_key: "stable-display-scope-one", stale: true, refreshing: true, collection_issue: "collecting", summary: { consumption_amount: 120, cumulative_recharge_amount: 500, user_charge_amount: 111, excluded_user_charge_amount: 0, matched_account_count: 1, user_charge_complete: true, user_charge_breakdown: { channel_amount: 80, channel_complete: true, unlinked_amount: 31 } } } },
   })
   const saved = await openScenario(snapshotState)
   await amount(profit(saved.business, 1), -20)
-  const snapshotStatus = saved.page.getByRole("status").filter({ hasText: "历史统计 · 后台更新中" })
-  await snapshotStatus.waitFor()
-  assert.doesNotMatch(await saved.business.innerText(), /统计区间|采集完成|逐站采集，非同秒切片/, "business panel omits duplicate range/capture details")
+  assert.equal(await saved.page.getByRole("status").count(), 0, "historical financial state does not insert status text")
+  assert.doesNotMatch(await saved.business.innerText(), /统计区间|采集完成|逐站采集，非同秒切片|后台更新中/, "business panel omits duplicate range/capture/status details")
   await settle(saved.page)
   assert.equal(countPosts(snapshotState), 0, "restored historical losses never start a notification POST")
+  const consumptionKpi = kpi(saved.page, "今日渠道消耗")
+  const footerLayout = () => consumptionKpi.evaluate((card) => {
+    const row = card.closest("[data-kpi-row]")
+    const rect = (node) => {
+      const box = node.getBoundingClientRect()
+      return { top: box.top, bottom: box.bottom, height: box.height }
+    }
+    return { card: rect(card), row: rect(row) }
+  })
+  const retainedLayout = await footerLayout()
+  assert.equal(await saved.page.locator("[data-kpi-row]").count(), 1, "refresh never adds a flow row above the KPIs")
+  assert.equal(await saved.page.locator("[data-kpi-row] > [role=status]").count(), 0, "refresh never adds a status row above KPIs")
+  assert.equal(await saved.page.locator("[data-kpi-statistics-status]").count(), 0, "financial state stays silent inside the existing footer")
+  assert.equal(await kpi(saved.page, "今日用户扣费").innerText().then((text) => /\$111/.test(text)), true, "KPI uses the shared snapshot summary")
   assert.equal(countRequest(snapshotState, "GET", "/api/channels/statistics", "today"), 1, "all three financial widgets share one snapshot request")
   assert.equal(countRequest(snapshotState, "GET", "/api/channels/metrics"), 0, "compatibility metrics endpoint is not independently collected")
   assert.match(await kpi(saved.page, "今日用户扣费").innerText(), /\$111/, "KPI uses the shared snapshot summary")
   assert.match(await channelCard(saved.page, "快照验收渠道").innerText(), /区间用户扣费\s*\$80/, "channel card uses the same snapshot metrics")
 
-  snapshotState.snapshotOverrides.today = { complete: false, stale: false, refreshing: false, collection_issue: "upstream_error", metrics: [], updated_at: undefined, range_end: new Date(now + 60000).toISOString() }
+  const displayedProvenance = () => saved.page.evaluate(() => {
+    const snapshot = window.__channelStatisticsState("today").data
+    return Object.fromEntries(["range", "configuration_key", "display_configuration_key", "range_start", "range_end", "collection_started_at", "updated_at", "metrics", "summary"].map((key) => [key, snapshot[key]]))
+  })
+  const originalProvenance = await displayedProvenance()
+  snapshotState.configurationKeys.today = "next-calendar-day-same-private-configuration"
+  snapshotState.snapshotOverrides.today = { display_configuration_key: "stable-display-scope-one", complete: false, stale: false, refreshing: true, collection_issue: "collecting", metrics: [], updated_at: undefined, range_start: new Date(now + 86400000).toISOString(), range_end: new Date(now + 86400000).toISOString() }
+  await refreshScenario(saved.page)
+  await saved.page.waitForFunction(() => window.__channelStatisticsState("today").data?.complete === true && window.__channelStatisticsState("today").data?.stale === true && !window.__channelStatisticsState("today").reading)
+  assert.deepEqual(await displayedProvenance(), originalProvenance, "same stable configuration across midnight retains original money, exact token, actual bounds and capture timestamps")
+  await amount(profit(saved.business, 1), -20)
+  assert.equal(countPosts(snapshotState), 0, "changed exact calendar token cannot qualify retained history for notifications")
+  assert.equal(await saved.page.getByRole("status").count(), 0, "calendar rollover does not add a financial status row")
+
+  snapshotState.snapshotOverrides.today = { display_configuration_key: "stable-display-scope-one", complete: false, stale: false, refreshing: false, collection_issue: "upstream_error", metrics: [], updated_at: undefined, range_end: new Date(now + 60000).toISOString() }
   await saved.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
   await amount(profit(saved.business, 1), -20)
-  await saved.page.getByRole("status").filter({ hasText: "历史统计 · 后台采集暂不可用" }).waitFor()
+  await saved.page.waitForFunction(() => window.__channelStatisticsState("today").data?.complete === true && window.__channelStatisticsState("today").data?.collection_issue === "upstream_error")
+  assert.equal(await saved.page.getByRole("status").count(), 0, "partial refresh remains silent")
   assert.doesNotMatch(await saved.business.innerText(), /统计区间|采集完成|逐站采集，非同秒切片/, "partial response still omits duplicate interval details")
   assert.equal(countPosts(snapshotState), 0, "incomplete response retaining a loss cannot POST")
+  assert.deepEqual(await displayedProvenance(), originalProvenance, "partial refresh preserves the original amount/time/range projection")
   assert.match(await kpi(saved.page, "今日用户扣费").innerText(), /\$111/)
   assert.match(await channelCard(saved.page, "快照验收渠道").innerText(), /区间用户扣费\s*\$80/)
 
   snapshotState.configurationKeys.today = "changed-site-or-configuration"
   snapshotState.snapshotOverrides.today = { complete: false, refreshing: true, collection_issue: "collecting", metrics: [metric(1, 0, 0)], updated_at: undefined, summary: { consumption_amount: 0, cumulative_recharge_amount: 0, user_charge_amount: 0, excluded_user_charge_amount: 0, matched_account_count: 0, user_charge_complete: false, user_charge_breakdown: { channel_amount: 0, channel_complete: false, unlinked_amount: null } } }
   await saved.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
-  await saved.business.getByText("统计暂不可用", { exact: true }).waitFor()
+  await saved.page.waitForFunction(() => window.__channelStatisticsState("today").data?.configuration_key === "changed-site-or-configuration" && window.__channelStatisticsState("today").data?.complete === false)
+  assert.equal(await saved.page.getByRole("status").count(), 0, "changed-configuration cold state does not insert a banner")
   assert.equal(await saved.business.locator("li[data-channel-id]").count(), 0, "a changed site/configuration cannot retain previous financial rows")
   const coldKpi = kpi(saved.page, "今日用户扣费")
   assert.match(await coldKpi.innerText(), /—/)
@@ -953,16 +1026,21 @@ try {
   assert.equal(await saved.page.getByRole("status").count(), 0, "fresh snapshot needs no historical-state message")
   snapshotState.metricErrors.today = "模拟快照网络失败"
   await saved.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
-  await saved.business.getByRole("alert").filter({ hasText: "模拟快照网络失败" }).waitFor()
+  await saved.page.waitForFunction(() => window.__channelStatisticsState("today").error === "模拟快照网络失败")
+  assert.equal(await saved.business.getByRole("alert").count(), 0, "financial GET error stays silent")
+  assert.equal(await saved.page.getByRole("status").count(), 0, "failed refresh does not add a KPI status line")
   await amount(profit(saved.business, 1), -20)
-  await saved.page.getByRole("status").filter({ hasText: "历史统计 · 后台读取失败，保留上次数据" }).waitFor()
+  const failedLayout = await footerLayout()
+  assert.deepEqual(failedLayout.card, retainedLayout.card, "switching from partial to failed state does not move/resize the KPI card")
+  assert.deepEqual(failedLayout.row, retainedLayout.row, "KPI row keeps the same height and position while status changes")
   assert.equal(countPosts(snapshotState), 1)
 
   delete snapshotState.metricErrors.today
   snapshotState.configurationKeys.today = "next-calendar-day-token"
   snapshotState.snapshotOverrides.today = { complete: false, metrics: [], updated_at: undefined, range_start: new Date(now + 86400000).toISOString(), range_end: new Date(now + 86400000).toISOString(), refreshing: false, collection_issue: "collecting" }
   await saved.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
-  await saved.page.getByRole("status").filter({ hasText: "统计暂不可用" }).waitFor()
+  await saved.page.waitForFunction(() => window.__channelStatisticsState("today").data?.configuration_key === "next-calendar-day-token" && window.__channelStatisticsState("today").data?.complete === false)
+  assert.equal(await saved.page.getByRole("status").count(), 0, "cold changed-scope state stays silent")
   assert.equal(await saved.business.locator("li[data-channel-id]").count(), 0, "new calendar-window token clears the previous day's snapshot")
   assert.equal(countPosts(snapshotState), 1)
   await closeScenario(saved.context)
@@ -1060,7 +1138,8 @@ try {
   for (const { page, state } of scenarios.filter(({ page }) => !page.isClosed())) {
     console.error(`FAILED REQUESTS: ${JSON.stringify(state.requests)}`)
     console.error(`FAILED POSTS: ${JSON.stringify(state.posts)}`)
-    const business = page.getByRole("region", { name: "区间营业统计", exact: true })
+    console.error(`FAILED DOM STATE: ${JSON.stringify(await page.evaluate(() => ({ regions: [...document.querySelectorAll('[role="region"]')].map((element) => ({ label: element.getAttribute('aria-label'), rows: element.querySelectorAll('li[data-channel-id]').length, hidden: element.closest('[aria-hidden="true"]')?.tagName })), popups: [...document.querySelectorAll('[role="listbox"],[role="dialog"]')].map((element) => element.textContent?.slice(0, 120)), active: document.activeElement?.outerHTML.slice(0, 200) })).catch((error) => ({ error: error.message })))}`)
+    const business = page.locator('[role="region"][aria-label="区间营业统计"]')
     console.error(`FAILED BUSINESS UI: ${await business.innerText().catch(() => "unavailable")}`)
     await screenshot(page, "channel-business-failure.png").catch(() => {})
   }

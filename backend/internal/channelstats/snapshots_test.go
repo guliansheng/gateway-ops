@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -156,6 +157,24 @@ func (m *memoryStatisticsStore) Load(ctx context.Context, rangeName, scope strin
 		return nil, nil
 	}
 	return &row, nil
+}
+func (m *memoryStatisticsStore) LoadHistory(ctx context.Context, rangeName, configurationHash string, now time.Time, limit int) ([]storage.ChannelStatisticsSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rows := make([]storage.ChannelStatisticsSnapshot, 0)
+	for _, row := range m.rows {
+		if row.RangeKey == rangeName && (row.ConfigurationHash == "" || row.ConfigurationHash == configurationHash) && !row.SnapshotAt.After(now) {
+			rows = append(rows, row)
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].SnapshotAt.After(rows[j].SnapshotAt) })
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	return rows, nil
 }
 func (m *memoryStatisticsStore) Save(_ context.Context, row storage.ChannelStatisticsSnapshot) error {
 	m.mu.Lock()
@@ -361,14 +380,15 @@ func TestStatisticsSnapshotConfigurationRangeAndCalendarIsolation(t *testing.T) 
 	}
 	close(gate)
 	awaitStatisticsIdle(t, svc)
+	previous := readStatistics(t, svc, "today")
 	f.mu.Lock()
 	f.now = f.now.AddDate(0, 0, 1)
 	newGate := make(chan struct{})
 	f.gate = newGate
 	f.mu.Unlock()
 	today := readStatistics(t, svc, "today")
-	if today.Complete || today.ConfigurationKey == changed.ConfigurationKey {
-		t.Fatalf("midnight leaked previous day=%+v", today)
+	if !today.Complete || !today.Stale || !today.Refreshing || today.ConfigurationKey != previous.ConfigurationKey || today.DisplayConfigurationKey != previous.DisplayConfigurationKey || !today.UpdatedAt.Equal(*previous.UpdatedAt) || !today.RangeStart.Equal(*previous.RangeStart) || !today.RangeEnd.Equal(*previous.RangeEnd) {
+		t.Fatalf("midnight did not retain the original complete display=%+v", today)
 	}
 	close(newGate)
 	awaitStatisticsIdle(t, svc)
@@ -447,7 +467,7 @@ func TestStatisticsWarmupRotatesRangesDuringSaturation(t *testing.T) {
 	svc := f.service(nil)
 	defer svc.StopStatisticsBackgroundWork()
 	svc.snapshots.mu.Lock()
-	for _, key := range []string{"24h", "7d", "30d", "all"} {
+	for _, key := range []string{"yesterday", "24h", "7d", "30d", "all"} {
 		svc.snapshots.active[key] = f.clock()
 	}
 	svc.snapshots.mu.Unlock()
@@ -483,6 +503,28 @@ func TestStatisticsWarmupRotatesRangesDuringSaturation(t *testing.T) {
 	}
 	close(nextGate)
 	awaitStatisticsIdle(t, svc)
+	if !seenAll {
+		// Yesterday adds one calendar selector to the rotation. Advance one
+		// more scheduler tick to prove the tail (including all time) still runs.
+		f.advance(61 * time.Second)
+		finalGate := make(chan struct{})
+		f.mu.Lock()
+		f.gate = finalGate
+		f.mu.Unlock()
+		if _, err := svc.WarmChannelStatistics(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		awaitStatistics(t, svc, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.calls == 6 })
+		f.mu.Lock()
+		intervals = append(intervals, f.intervals[4:]...)
+		f.mu.Unlock()
+		close(finalGate)
+		awaitStatisticsIdle(t, svc)
+		for _, interval := range intervals {
+			seenAll = seenAll || interval[0].IsZero()
+			seenMonth = seenMonth || (!interval[0].IsZero() && interval[1].Sub(interval[0]) > 29*24*time.Hour)
+		}
+	}
 	if !seenAll || !seenMonth {
 		t.Fatalf("later ranges starved after saturated ticks: %v", intervals)
 	}

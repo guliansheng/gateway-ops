@@ -23,7 +23,7 @@ interface Kpi {
   footer: ReactNode
 }
 
-function UserChargeDetails({ snapshot, rangeLabel, loading, onOpenUnlinked }: { snapshot: ChannelStatisticsSnapshot | null; rangeLabel: string; loading: boolean; onOpenUnlinked: () => void }) {
+function UserChargeDetails({ snapshot, rangeLabel, onOpenUnlinked }: { snapshot: ChannelStatisticsSnapshot | null; rangeLabel: string; onOpenUnlinked: () => void }) {
   const summary = snapshot?.complete ? snapshot.summary : null
   const breakdown = summary?.user_charge_breakdown
 
@@ -68,7 +68,7 @@ function UserChargeDetails({ snapshot, rangeLabel, loading, onOpenUnlinked }: { 
               {breakdown.unlinked_amount == null && <p className="text-warning">统计尚不完整或正在更新，暂无法准确拆分未关联扣费。</p>}
               <p className="text-muted-foreground">差额为全站合计减去已关联渠道扣费，含未关联账号；日历区间还包含账号与全站先后采集期间新增的用量，不能视为同一时刻的精确拆分。账号明细单独查询，金额可能与快照不同。</p>
             </>
-          ) : <p className="text-muted-foreground">{loading ? "正在读取扣费明细…" : "暂无法读取扣费明细"}</p>}
+          ) : <p className="text-muted-foreground">—</p>}
         </div>
       </TooltipContent>
     </Tooltip>
@@ -168,7 +168,10 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
   const lowest = data?.lowest_balance ?? null
 
   const changeCount = data?.rate_change_count ?? 0
-  const rangeLabel = range === "all" ? "全部时间" : range === "today" ? "今日" : range === "24h" ? "最近整点 24 小时" : range === "7d" ? "7 天" : "30 天"
+  const rangeLabel = range === "all" ? "全部时间" : range === "today" ? "今日" : range === "yesterday" ? "昨天" : range === "24h" ? "24小时" : range === "7d" ? "7 天" : "30 天"
+  // Keep collection/error history inside the card's existing footer slot. A
+  // background read must never insert a new row above the financial summary.
+  const statisticsStatus = channelStatisticsStatus(snapshot, statistics.refreshing, statistics.error)
 
   const kpis: Kpi[] = [
     {
@@ -195,7 +198,7 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
           icon: WalletCards,
           iconBg: "bg-success/10",
           iconColor: "text-success",
-          footer: <span className={financial ? "text-muted-foreground" : "text-warning"}>{financial ? "全部渠道历史充值合计" : "等待完整统计"}</span>,
+          footer: <span className="text-muted-foreground">全部渠道历史充值合计</span>,
         }]
       : []),
     {
@@ -228,29 +231,26 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
       icon: CircleDollarSign,
       iconBg: "bg-warning/10",
       iconColor: "text-warning",
-      footer: <span className="text-muted-foreground">按各渠道充值倍率换算的实际消耗</span>,
+      footer: <span className="relative block">
+        <span className={cn("text-muted-foreground", statisticsStatus && "invisible")} aria-hidden={Boolean(statisticsStatus)}>按各渠道充值倍率换算的实际消耗</span>
+        {statisticsStatus ? <span data-kpi-statistics-status role="status" className={cn("absolute inset-0 truncate", statistics.error ? "text-warning" : "text-muted-foreground")} title={statisticsStatus}>{statisticsStatus}</span> : null}
+      </span>,
     },
     {
       label: `${rangeLabel}用户扣费`,
-      value: <UserChargeDetails snapshot={snapshot} rangeLabel={rangeLabel} loading={statistics.loading} onOpenUnlinked={() => setUnlinkedOpen(true)} />,
+      value: <UserChargeDetails snapshot={snapshot} rangeLabel={rangeLabel} onOpenUnlinked={() => setUnlinkedOpen(true)} />,
       icon: CircleDollarSign,
       iconBg: "bg-brand/10",
       iconColor: "text-brand",
       footer: (
-        <span className={cn(!financial || !financial.user_charge_complete ? "text-warning" : "text-muted-foreground")}>
-          {!financial
-            ? "统计未完成，暂不展示金额"
-            : !financial.user_charge_complete
-              ? "部分中转站统计失败，扣费合计不完整"
-              : "全部中转站，含未关联渠道账号"}
-        </span>
+        <span className="text-muted-foreground">全部中转站，含未关联渠道账号</span>
       ),
     },
     ...(variant === "channels"
       ? [{
           label: `${rangeLabel}收益`,
           value: (
-            <span className={cn(profitAmount == null ? "text-muted-foreground" : profitAmount < 0 ? "text-danger" : "text-success")} title={profitAmount == null ? "统计未完成，暂不展示收益" : `${rangeLabel}用户扣费 ${cny(userChargeAmount!)} − 渠道消耗 ${cny(consumptionAmount!)}`}>
+            <span className={cn(profitAmount == null ? "text-muted-foreground" : profitAmount < 0 ? "text-danger" : "text-success")} title={profitAmount == null ? undefined : `${rangeLabel}用户扣费 ${cny(userChargeAmount!)} − 渠道消耗 ${cny(consumptionAmount!)}`}>
               {profitAmount == null ? "—" : <>{profitAmount < 0 ? "-" : ""}{cny(Math.abs(profitAmount))}</>}
             </span>
           ),
@@ -258,9 +258,7 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
           iconBg: "bg-success/10",
           iconColor: "text-success",
           footer: (
-            <span className={cn(!financial || !financial.user_charge_complete ? "text-warning" : "text-muted-foreground")}>
-              {!financial ? "统计未完成，暂不展示收益" : !financial.user_charge_complete ? "部分中转站统计失败，收益可能偏低" : "用户扣费减渠道消耗"}
-            </span>
+            <span className="text-muted-foreground">用户扣费减渠道消耗</span>
           ),
         }]
       : []),
@@ -284,8 +282,7 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
 
   return (
     <>
-      {channelStatisticsStatus(snapshot, statistics.refreshing, statistics.error) ? <p className="col-span-full text-xs text-muted-foreground" role="status">{channelStatisticsStatus(snapshot, statistics.refreshing, statistics.error)}</p> : null}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-6">
+      <div data-kpi-row className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-6">
         {kpis.map((k) => (
           <Card
             key={k.label}

@@ -39,7 +39,7 @@ func TestDashboardUserChargeTotalIncludesAllStationsAndUnboundAccounts(t *testin
 		2: {UserCharge: 3.25},
 		3: {UserCharge: 4.25},
 	}
-	for _, rangeName := range []string{"today", "24h", "7d", "30d", "all"} {
+	for _, rangeName := range []string{"today", "yesterday", "24h", "7d", "30d", "all"} {
 		t.Run(rangeName, func(t *testing.T) {
 			since, _ := dashboardSinceAt(now, rangeName)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -224,6 +224,7 @@ func TestDashboardSinceAt(t *testing.T) {
 		wantRange string
 	}{
 		{name: "today", raw: "today", wantSince: time.Date(2026, time.August, 9, 0, 0, 0, 0, location), wantRange: "today"},
+		{name: "yesterday", raw: "yesterday", wantSince: time.Date(2026, time.August, 8, 0, 0, 0, 0, location), wantRange: "yesterday"},
 		{name: "rolling 24 hours", raw: "24h", wantSince: time.Date(2026, time.August, 8, 15, 30, 0, 0, location), wantRange: "24h"},
 		{name: "seven calendar days", raw: "7d", wantSince: time.Date(2026, time.August, 3, 0, 0, 0, 0, location), wantRange: "7d"},
 		{name: "thirty calendar days", raw: "30d", wantSince: time.Date(2026, time.July, 11, 0, 0, 0, 0, location), wantRange: "30d"},

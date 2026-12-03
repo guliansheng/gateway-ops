@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"strings"
 	"testing"
+	"time"
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -45,6 +46,35 @@ func TestAccessLogQueryDefaultsToAdminAndEscapesSearch(t *testing.T) {
 	}
 	if !foundEscapedSearch {
 		t.Fatalf("escaped search parameter not found in vars: %#v", result.Statement.Vars)
+	}
+}
+
+func TestAccessLogQueryYesterdayUsesExclusiveEndAndCustomToRemainsInclusive(t *testing.T) {
+	since := time.Date(2026, time.March, 8, 0, 0, 0, 0, time.FixedZone("fixture", -5*60*60))
+	until := since.AddDate(0, 0, 1)
+	for _, test := range []struct {
+		name        string
+		toExclusive bool
+		operator    string
+	}{
+		{name: "yesterday calendar range", toExclusive: true, operator: "occurred_at <"},
+		{name: "explicit custom endpoint", toExclusive: false, operator: "occurred_at <="},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			filter := AccessLogFilter{Scope: "all", From: &since, To: &until, ToExclusive: test.toExclusive}
+			var rows []AccessLog
+			result := accessLogQuery(dryRunAccessLogsDB(t), filter).Find(&rows)
+			if result.Error != nil {
+				t.Fatal(result.Error)
+			}
+			sql := strings.ToLower(result.Statement.SQL.String())
+			if !strings.Contains(sql, test.operator) || !strings.Contains(sql, "occurred_at >=") {
+				t.Fatalf("range SQL = %s, want inclusive start and %s", sql, test.operator)
+			}
+			if len(result.Statement.Vars) != 2 || result.Statement.Vars[0] != since || result.Statement.Vars[1] != until {
+				t.Fatalf("range SQL args = %#v, want bounds %s..%s", result.Statement.Vars, since, until)
+			}
+		})
 	}
 }
 

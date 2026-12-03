@@ -36,6 +36,7 @@ import type {
 } from "@/lib/api-types"
 import { channelStatisticsDisplayMetrics } from "@/lib/channel-statistics"
 import { channelStatisticsQuery } from "@/lib/channel-statistics-query"
+import { withTimeRange } from "@/lib/time-ranges"
 
 export interface QueryState<T> {
   data: T | null
@@ -181,18 +182,18 @@ function useApi<T>(path: string | null): QueryState<T> {
 }
 
 export function useDashboardSummary(range: RelayUsageRange = "today") {
-  return useApi<DashboardSummary>(`/dashboard/summary?range=${range}`)
+  return useApi<DashboardSummary>(withTimeRange("/dashboard/summary", range))
 }
 
 /** 未关联渠道账号扣费明细；range 传 null 时不发请求（明细弹窗关闭时）。 */
 export function useUnlinkedAccounts(range: RelayUsageRange | null) {
-  return useApi<UnlinkedAccountsResult>(range == null ? null : `/dashboard/unlinked-accounts?range=${range}`)
+  return useApi<UnlinkedAccountsResult>(range == null ? null : withTimeRange("/dashboard/unlinked-accounts", range))
 }
 
 export type BalanceTrendRange = DashboardRange
 
 export function useBalanceTrend(range: BalanceTrendRange = "7d") {
-  return useApi<BalanceTrendPoint[]>(`/dashboard/balance-trend?range=${range}`)
+  return useApi<BalanceTrendPoint[]>(withTimeRange("/dashboard/balance-trend", range))
 }
 
 export function useChannels() {
@@ -282,12 +283,13 @@ export function useRelayStations() {
   return useApi<RelayStation[]>("/relay-stations")
 }
 
-export function useRelayOverview(stationID: number | null) {
-  return useApi<RelayOverview>(stationID == null ? null : `/relay-stations/${stationID}`)
+export function useRelayOverview(stationID: number | null, range?: RelayUsageRange) {
+  const path = stationID == null ? null : `/relay-stations/${stationID}`
+  return useApi<RelayOverview>(path && range ? withTimeRange(path, range) : path)
 }
 
 export function useRelayUsage(stationID: number | null, range: RelayUsageRange = "today") {
-  return useApi<RelayUsageView>(stationID == null ? null : `/relay-stations/${stationID}/usage?range=${range}`)
+  return useApi<RelayUsageView>(stationID == null ? null : withTimeRange(`/relay-stations/${stationID}/usage`, range))
 }
 
 export function useRelayRecentUsage(stationID: number | null) {
@@ -328,7 +330,7 @@ export function useSyncSettings() {
 }
 
 export function useOperationSummary(range: OperationRange = "today") {
-  return useApi<OperationSummary>(`/operations/summary?range=${range}`)
+  return useApi<OperationSummary>(withTimeRange("/operations/summary", range))
 }
 
 export function useOperationLedger(range: OperationRange = "30d", filters: { direction?: string; category?: string } = {}) {

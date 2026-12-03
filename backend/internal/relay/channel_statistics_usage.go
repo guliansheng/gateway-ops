@@ -383,6 +383,9 @@ func channelStatisticsDateQuery(since, until time.Time) (url.Values, error) {
 		return nil, errChannelStatisticsCollect
 	}
 	query := url.Values{"nocache": {"true"}}
+	if setClosedCalendarDates(query, since, until) {
+		return query, nil
+	}
 	if !since.IsZero() && until.Sub(since) == 24*time.Hour {
 		if !until.Equal(until.UTC().Truncate(time.Hour)) {
 			return nil, errChannelStatisticsCollect

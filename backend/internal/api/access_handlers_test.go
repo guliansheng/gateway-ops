@@ -103,8 +103,19 @@ func TestAccessHandlersRejectSelfLockAndValidateLogFilters(t *testing.T) {
 		t.Fatalf("valid filter status=%d body=%s", w.Code, w.Body.String())
 	}
 	filter := logs.lastFilter
-	if filter.Scope != "admin" || filter.Kind != "api" || filter.Outcome != "unauthorized" || filter.Source != "http" || filter.IP != "203.0.113.10" || filter.Fingerprint != strings.Repeat("a", 64) || filter.Search != "login" || filter.Page != 2 || filter.PageSize != 50 || filter.From == nil || filter.To == nil {
-		t.Fatalf("parsed filter = %#v", filter)
+	if filter.Scope != "admin" || filter.Kind != "api" || filter.Outcome != "unauthorized" || filter.Source != "http" || filter.IP != "203.0.113.10" || filter.Fingerprint != strings.Repeat("a", 64) || filter.Search != "login" || filter.Page != 2 || filter.PageSize != 50 || filter.From == nil || filter.To == nil || filter.ToExclusive {
+		t.Fatalf("parsed custom inclusive filter = %#v", filter)
+	}
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/access-logs?range=yesterday", nil)
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("yesterday filter status=%d body=%s", w.Code, w.Body.String())
+	}
+	filter = logs.lastFilter
+	if filter.From == nil || filter.To == nil || filter.From.Hour() != 0 || filter.From.Minute() != 0 || filter.From.Second() != 0 || filter.From.Nanosecond() != 0 || filter.To.Hour() != 0 || filter.To.Minute() != 0 || filter.To.Second() != 0 || filter.To.Nanosecond() != 0 || !filter.From.AddDate(0, 0, 1).Equal(*filter.To) || !filter.ToExclusive {
+		t.Fatalf("yesterday filter = %#v, want consecutive local midnights with an exclusive end", filter)
 	}
 
 	w = httptest.NewRecorder()

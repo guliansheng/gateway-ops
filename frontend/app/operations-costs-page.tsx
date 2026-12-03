@@ -15,14 +15,9 @@ import type { OperationLedgerEntry, OperationRange } from "@/lib/api-types"
 import { cn } from "@/lib/utils"
 import { cny, OperationSummaryCards } from "@/components/operations/summary-cards"
 import { useTriggerRefresh } from "@/lib/refresh-context"
+import { statisticsRangeOptions } from "@/lib/time-ranges"
 
-const ranges: { value: OperationRange; label: string }[] = [
-  { value: "all", label: "全部" },
-  { value: "today", label: "今天" },
-  { value: "24h", label: "24 小时" },
-  { value: "7d", label: "7 天" },
-  { value: "30d", label: "30 天" },
-]
+const ranges = statisticsRangeOptions
 
 const categories = [
   { value: "user_revenue", label: "用户收入", direction: "income" },

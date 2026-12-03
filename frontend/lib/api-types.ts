@@ -103,6 +103,8 @@ export type ChannelStatisticsCollectionIssue = "collecting" | "upstream_error" |
 export interface ChannelStatisticsSnapshot {
   range: RelayUsageRange
   configuration_key: string
+  /** Stable configuration identity for historical display across calendar/hour windows. */
+  display_configuration_key?: string
   range_start?: string
   range_end?: string
   updated_at?: string
@@ -269,7 +271,7 @@ export interface DashboardSummary {
   recent_relay_adjustments: RelayAdjustmentView[]
 }
 
-export type DashboardRange = "today" | "24h" | "7d" | "30d"
+export type DashboardRange = "today" | "yesterday" | "24h" | "7d" | "30d"
 export type RelayUsageRange = DashboardRange | "all"
 
 /** 首页“未关联渠道账号扣费”的单账号构成明细。 */

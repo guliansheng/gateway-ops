@@ -1,6 +1,7 @@
 import { apiFetch } from "@/lib/api"
 import type { ChannelStatisticsSnapshot, RelayUsageRange } from "@/lib/api-types"
-import { selectChannelStatisticsSnapshot } from "@/lib/channel-statistics"
+import { channelStatisticsScopeIdentity, selectChannelStatisticsSnapshot } from "@/lib/channel-statistics"
+import { withTimeRange } from "@/lib/time-ranges"
 
 // Financial snapshots advance independently of the app-wide refresh provider.
 // Wait after each read so a slow GET never overlaps the next polling request.
@@ -27,7 +28,7 @@ export class ChannelStatisticsQuery {
 
   constructor(range: RelayUsageRange, fetchSnapshot?: () => Promise<ChannelStatisticsSnapshot>) {
     this.range = range
-    this.fetchSnapshot = fetchSnapshot ?? (() => apiFetch<ChannelStatisticsSnapshot>(`/channels/statistics?range=${range}`))
+    this.fetchSnapshot = fetchSnapshot ?? (() => apiFetch<ChannelStatisticsSnapshot>(withTimeRange("/channels/statistics", range)))
   }
 
   getSnapshot = () => this.state
@@ -116,7 +117,7 @@ export class ChannelStatisticsQuery {
       .then((next) => {
         if (!next || next.range !== this.range) throw new Error("统计响应区间不匹配")
         if (typeof next.configuration_key !== "string" || !next.configuration_key.trim()) throw new Error("统计响应配置标识缺失")
-        responseConfigurationKey = next.configuration_key
+        responseConfigurationKey = channelStatisticsScopeIdentity(next)
         if (typeof next.complete !== "boolean" || !Array.isArray(next.metrics) || !next.summary) throw new Error("统计响应不完整")
         if (next.complete && (!next.updated_at || !Number.isFinite(Date.parse(next.updated_at)))) throw new Error("统计响应缺少完整采集时间")
         const data = selectChannelStatisticsSnapshot(this.state.data, next)
@@ -127,7 +128,7 @@ export class ChannelStatisticsQuery {
           ...this.state,
           // A malformed new configuration is still a known scope change. Never
           // keep another configuration's amounts just because decoding failed.
-          data: responseConfigurationKey && responseConfigurationKey !== this.state.data?.configuration_key ? null : this.state.data,
+          data: responseConfigurationKey && this.state.data && responseConfigurationKey !== channelStatisticsScopeIdentity(this.state.data) ? null : this.state.data,
           loading: false,
           reading: false,
           error: error instanceof Error ? error.message : "统计读取失败",
@@ -145,7 +146,7 @@ export class ChannelStatisticsQuery {
   }
 }
 
-// The range union has five values; subscriptions and pending reads are shared by
+// Subscriptions and pending reads are shared for each time range by
 // KPI, business rows, channel cards and the page control, including StrictMode.
 const queries = new Map<RelayUsageRange, ChannelStatisticsQuery>()
 

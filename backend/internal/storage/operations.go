@@ -33,6 +33,7 @@ func NewOperations(db *gorm.DB) *Operations { return &Operations{db: db} }
 
 type LedgerFilter struct {
 	Since     time.Time
+	Until     time.Time // exclusive, when nonzero
 	Direction string
 	Category  string
 	Limit     int
@@ -71,6 +72,9 @@ func (o *Operations) ListLedger(filter LedgerFilter) ([]OperationLedgerEntryView
 	if !filter.Since.IsZero() {
 		query = query.Where("entry.occurred_at >= ?", filter.Since)
 	}
+	if !filter.Until.IsZero() {
+		query = query.Where("entry.occurred_at < ?", filter.Until)
+	}
 	if filter.Direction != "" && filter.Direction != "all" {
 		query = query.Where("entry.direction = ?", filter.Direction)
 	}
@@ -87,6 +91,10 @@ func (o *Operations) ListLedger(filter LedgerFilter) ([]OperationLedgerEntryView
 }
 
 func (o *Operations) LedgerSummary(since time.Time) (LedgerSummary, []LedgerCategorySummary, error) {
+	return o.LedgerSummaryRange(since, time.Time{})
+}
+
+func (o *Operations) LedgerSummaryRange(since, until time.Time) (LedgerSummary, []LedgerCategorySummary, error) {
 	var summary LedgerSummary
 	summaryQuery := o.db.Model(&OperationLedgerEntry{}).
 		Select(`
@@ -100,6 +108,9 @@ func (o *Operations) LedgerSummary(since time.Time) (LedgerSummary, []LedgerCate
 	if !since.IsZero() {
 		summaryQuery = summaryQuery.Where("occurred_at >= ?", since)
 	}
+	if !until.IsZero() {
+		summaryQuery = summaryQuery.Where("occurred_at < ?", until)
+	}
 	if err := summaryQuery.Scan(&summary).Error; err != nil {
 		return LedgerSummary{}, nil, err
 	}
@@ -110,6 +121,9 @@ func (o *Operations) LedgerSummary(since time.Time) (LedgerSummary, []LedgerCate
 		Order("amount DESC")
 	if !since.IsZero() {
 		breakdownQuery = breakdownQuery.Where("occurred_at >= ?", since)
+	}
+	if !until.IsZero() {
+		breakdownQuery = breakdownQuery.Where("occurred_at < ?", until)
 	}
 	if err := breakdownQuery.Scan(&breakdown).Error; err != nil {
 		return LedgerSummary{}, nil, err

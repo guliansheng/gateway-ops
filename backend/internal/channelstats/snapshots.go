@@ -24,19 +24,20 @@ const statisticsMaxBytes = 16 << 20
 // Complete describes the captured interval; Stale describes its current freshness.
 // Neither a read nor a failed refresh changes UpdatedAt or any captured amount.
 type Snapshot struct {
-	Range               string            `json:"range"`
-	ConfigurationKey    string            `json:"configuration_key"`
-	RangeStart          *time.Time        `json:"range_start,omitempty"`
-	RangeEnd            *time.Time        `json:"range_end,omitempty"`
-	UpdatedAt           *time.Time        `json:"updated_at,omitempty"`
-	CollectionStartedAt *time.Time        `json:"collection_started_at,omitempty"`
-	IntervalKind        string            `json:"interval_kind,omitempty"`
-	Complete            bool              `json:"complete"`
-	Stale               bool              `json:"stale"`
-	Refreshing          bool              `json:"refreshing"`
-	CollectionIssue     string            `json:"collection_issue,omitempty"`
-	Metrics             []Metric          `json:"metrics"`
-	Summary             StatisticsSummary `json:"summary"`
+	Range                   string            `json:"range"`
+	ConfigurationKey        string            `json:"configuration_key"`
+	DisplayConfigurationKey string            `json:"display_configuration_key"`
+	RangeStart              *time.Time        `json:"range_start,omitempty"`
+	RangeEnd                *time.Time        `json:"range_end,omitempty"`
+	UpdatedAt               *time.Time        `json:"updated_at,omitempty"`
+	CollectionStartedAt     *time.Time        `json:"collection_started_at,omitempty"`
+	IntervalKind            string            `json:"interval_kind,omitempty"`
+	Complete                bool              `json:"complete"`
+	Stale                   bool              `json:"stale"`
+	Refreshing              bool              `json:"refreshing"`
+	CollectionIssue         string            `json:"collection_issue,omitempty"`
+	Metrics                 []Metric          `json:"metrics"`
+	Summary                 StatisticsSummary `json:"summary"`
 }
 
 type StatisticsSummary struct {
@@ -61,17 +62,22 @@ type SnapshotStore interface {
 	Prune(context.Context, time.Time) error
 }
 
+type statisticsHistoryStore interface {
+	LoadHistory(context.Context, string, string, time.Time, int) ([]storage.ChannelStatisticsSnapshot, error)
+}
+
 type statisticsUsageSource interface {
 	PrepareChannelStatistics(context.Context, []storage.Channel) (relay.ChannelStatisticsInputs, error)
 	CollectChannelStatistics(context.Context, relay.ChannelStatisticsInputs, time.Time, time.Time) (relay.ChannelStatisticsUsage, error)
 }
 
 type statisticsInputs struct {
-	channels     []storage.Channel
-	usage        relay.ChannelStatisticsInputs
-	rangeName    string
-	since, until time.Time
-	scope, key   string
+	channels          []storage.Channel
+	usage             relay.ChannelStatisticsInputs
+	rangeName         string
+	since, until      time.Time
+	scope, key        string
+	configurationHash string
 }
 
 type statisticsEntry struct {
@@ -116,8 +122,11 @@ func (s *Service) SnapshotsEnabled() bool { return s.snapshots != nil }
 
 func (s *Service) prepareStatistics(ctx context.Context, rawRange string) (statisticsInputs, error) {
 	var inputs statisticsInputs
-	inputs.until = s.now()
-	inputs.since, inputs.rangeName = SinceAt(inputs.until, rawRange)
+	now := s.now()
+	inputs.since, inputs.until, inputs.rangeName = BoundsAt(now, rawRange)
+	if inputs.until.IsZero() {
+		inputs.until = now
+	}
 	if inputs.rangeName == "24h" {
 		// The upstream accepts calendar dates, not arbitrary timestamp filters.
 		// A fixed IANA offset can represent this closed, whole-hour 24h window
@@ -157,19 +166,30 @@ func (s *Service) prepareStatistics(ctx context.Context, rawRange string) (stati
 	// Calendar scopes turn over at midnight. The closed 24h scope turns over
 	// at the UTC hour: a prior hour's amounts must never masquerade as this
 	// hour's window. Version 2 invalidates the earlier date/cutoff semantics.
+	zone := inputs.until.Location().String()
+	stableRaw, err := json.Marshal(struct {
+		Version             int
+		Range, Zone, Source string
+		Channels            []channelConfiguration
+	}{1, inputs.rangeName, zone, inputs.usage.ScopeHash, config})
+	if err != nil {
+		return inputs, errors.New("invalid channel statistics configuration")
+	}
+	stableHash := sha256.Sum256(stableRaw)
+	inputs.configurationHash = hex.EncodeToString(stableHash[:])
 	intervalStart, intervalEnd := "", ""
 	if !inputs.since.IsZero() {
 		intervalStart = inputs.since.Format(time.RFC3339Nano)
 	}
 	intervalEnd = inputs.until.Format("2006-01-02")
-	if inputs.rangeName == "24h" {
+	if inputs.rangeName == "24h" || inputs.rangeName == "yesterday" {
 		intervalEnd = inputs.until.Format(time.RFC3339Nano)
 	}
 	raw, err := json.Marshal(struct {
 		Version                         int
 		Range, Start, End, Zone, Source string
 		Channels                        []channelConfiguration
-	}{2, inputs.rangeName, intervalStart, intervalEnd, inputs.until.Location().String(), inputs.usage.ScopeHash, config})
+	}{2, inputs.rangeName, intervalStart, intervalEnd, zone, inputs.usage.ScopeHash, config})
 	if err != nil {
 		return inputs, errors.New("invalid channel statistics configuration")
 	}
@@ -184,6 +204,37 @@ func statisticsConfigurationKey(scope string) string {
 	return hex.EncodeToString(hash[:])
 }
 
+func statisticsScopeForInterval(inputs statisticsInputs, since, until time.Time, usageScope string, version int) (string, error) {
+	type channelConfiguration struct {
+		ID                               uint
+		Name, Type, SiteURL, BalanceMode string
+		Multiplier                       float64
+		Enabled                          bool
+	}
+	config := make([]channelConfiguration, 0, len(inputs.channels))
+	for _, ch := range inputs.channels {
+		config = append(config, channelConfiguration{ch.ID, ch.Name, string(ch.Type), ch.SiteURL, string(ch.BalanceMode), ch.RechargeMultiplier, ch.MonitorEnabled})
+	}
+	start, end := "", ""
+	if !since.IsZero() {
+		start = since.Format(time.RFC3339Nano)
+	}
+	end = until.Format("2006-01-02")
+	if inputs.rangeName == "24h" || inputs.rangeName == "yesterday" {
+		end = until.Format(time.RFC3339Nano)
+	}
+	raw, err := json.Marshal(struct {
+		Version                         int
+		Range, Start, End, Zone, Source string
+		Channels                        []channelConfiguration
+	}{version, inputs.rangeName, start, end, until.Location().String(), usageScope, config})
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.Sum256(raw)
+	return hex.EncodeToString(hash[:]), nil
+}
+
 func statisticsIntervalKind(rangeName string) string {
 	if rangeName == "24h" {
 		return "closed_24h"
@@ -192,7 +243,7 @@ func statisticsIntervalKind(rangeName string) string {
 }
 
 func coldStatistics(inputs statisticsInputs) Snapshot {
-	view := Snapshot{Range: inputs.rangeName, ConfigurationKey: statisticsConfigurationKey(inputs.scope),
+	view := Snapshot{Range: inputs.rangeName, ConfigurationKey: statisticsConfigurationKey(inputs.scope), DisplayConfigurationKey: inputs.configurationHash,
 		RangeEnd: &inputs.until, IntervalKind: statisticsIntervalKind(inputs.rangeName),
 		CollectionIssue: "collecting", Metrics: []Metric{}}
 	if !inputs.since.IsZero() {
@@ -244,7 +295,26 @@ func (s *Service) statisticsSnapshot(ctx context.Context, rawRange string, reque
 		state.active[inputs.rangeName] = now
 	}
 	entry := state.entries[inputs.key]
-	hasView := entry != nil && entry.view.Complete && entry.view.UpdatedAt != nil && now.Sub(*entry.view.UpdatedAt) < storage.ChannelStatisticsSnapshotMaxAge
+	if entry == nil || !entry.view.Complete {
+		// A new logical window may immediately display the last complete capture
+		// from this configuration, without changing any captured metadata.
+		for _, previous := range state.entries {
+			if previous.view.Complete && previous.view.Range == inputs.rangeName && previous.view.DisplayConfigurationKey == inputs.configurationHash && previous.view.UpdatedAt != nil && (entry == nil || entry.view.UpdatedAt == nil || entry.view.UpdatedAt.Before(*previous.view.UpdatedAt)) {
+				next := *previous
+				next.view = cloneStatistics(previous.view)
+				next.expiresAt = *previous.view.UpdatedAt
+				next.lastUsed = now
+				if entry != nil {
+					next.nextAttempt, next.issue = entry.nextAttempt, entry.issue
+				}
+				entry = &next
+			}
+		}
+		if entry != nil && entry.view.Complete {
+			state.entries[inputs.key] = entry
+		}
+	}
+	hasView := entry != nil && entry.view.Complete && entry.view.UpdatedAt != nil
 	state.mu.Unlock()
 	if !hasView {
 		s.restoreStatistics(ctx, inputs)
@@ -256,9 +326,9 @@ func (s *Service) statisticsSnapshot(ctx context.Context, rawRange string, reque
 	view := coldStatistics(inputs)
 	if entry != nil {
 		entry.lastUsed = now
-		if entry.view.Complete && entry.view.UpdatedAt != nil && now.Sub(*entry.view.UpdatedAt) < storage.ChannelStatisticsSnapshotMaxAge {
+		if entry.view.Complete && entry.view.UpdatedAt != nil {
 			view = cloneStatistics(entry.view)
-			view.Stale = !now.Before(entry.expiresAt)
+			view.Stale = view.ConfigurationKey != statisticsConfigurationKey(inputs.scope) || !now.Before(entry.expiresAt)
 		}
 		if entry.issue != "" && (!view.Complete || view.Stale) {
 			view.CollectionIssue = entry.issue
@@ -301,8 +371,18 @@ func (s *Service) restoreStatistics(ctx context.Context, inputs statisticsInputs
 			defer state.wg.Done()
 			readCtx, cancel := context.WithTimeout(state.ctx, time.Second)
 			row, err := state.store.Load(readCtx, inputs.rangeName, inputs.scope, s.now())
+			view, valid := decodeStatisticsDisplaySnapshot(row, inputs, s.now())
+			if err == nil && !valid {
+				if historyStore, ok := state.store.(statisticsHistoryStore); ok {
+					var rows []storage.ChannelStatisticsSnapshot
+					rows, err = historyStore.LoadHistory(readCtx, inputs.rangeName, inputs.configurationHash, s.now(), 64)
+					if err == nil {
+						row = newestValidStatisticsHistory(rows, inputs, s.now())
+						view, valid = decodeStatisticsDisplaySnapshot(row, inputs, s.now())
+					}
+				}
+			}
 			cancel()
-			view, valid := decodeStatisticsSnapshot(row, inputs, s.now())
 			state.mu.Lock()
 			defer state.mu.Unlock()
 			if err == nil && valid && !state.stopped {
@@ -328,22 +408,88 @@ func (s *Service) restoreStatistics(ctx context.Context, inputs statisticsInputs
 	}
 }
 
+func newestValidStatisticsHistory(rows []storage.ChannelStatisticsSnapshot, inputs statisticsInputs, now time.Time) *storage.ChannelStatisticsSnapshot {
+	var latest *storage.ChannelStatisticsSnapshot
+	for index := range rows {
+		row := &rows[index]
+		if _, valid := decodeStatisticsDisplaySnapshot(row, inputs, now); valid && (latest == nil || latest.SnapshotAt.Before(row.SnapshotAt)) {
+			latest = row
+		}
+	}
+	return latest
+}
+
+// historyStatisticsInputs derives the old logical window in the current zone.
+// The source hash is recomputed from today's actual sources/credentials/bindings;
+// matching channel IDs or a claimed stable identity alone never validates a row.
+func historyStatisticsInputs(view Snapshot, row *storage.ChannelStatisticsSnapshot, inputs statisticsInputs) (statisticsInputs, bool) {
+	if view.RangeEnd == nil || view.CollectionStartedAt == nil || view.RangeEnd.After(inputs.until) || view.UpdatedAt == nil || view.UpdatedAt.Before(*view.RangeEnd) {
+		return statisticsInputs{}, false
+	}
+	historical := inputs
+	cutoff := view.RangeEnd.In(inputs.until.Location())
+	if inputs.rangeName == "24h" {
+		cutoff = view.RangeEnd.UTC()
+		historical.since, historical.until = cutoff.Add(-24*time.Hour), cutoff
+	} else {
+		// Every calendar range records an end within its collection day; that
+		// day (not today's date) reconstructs the old logical range boundary.
+		anchor := cutoff
+		historical.since, historical.until, _ = BoundsAt(anchor, inputs.rangeName)
+		if historical.until.IsZero() {
+			historical.until = cutoff
+		}
+	}
+	for _, source := range []string{inputs.usage.ScopeHash, inputs.usage.LegacyScopeHash} {
+		if source == "" {
+			continue
+		}
+		scope, err := statisticsScopeForInterval(historical, historical.since, historical.until, source, 2)
+		if err == nil && row.ScopeHash == scope && view.ConfigurationKey == statisticsConfigurationKey(scope) {
+			historical.scope, historical.key = scope, historical.rangeName+":"+scope
+			return historical, true
+		}
+	}
+	return statisticsInputs{}, false
+}
+
+// decodeStatisticsSnapshot remains strict about the requested interval. Display
+// history has a separate entrypoint so it cannot be mistaken for current coverage.
 func decodeStatisticsSnapshot(row *storage.ChannelStatisticsSnapshot, inputs statisticsInputs, now time.Time) (Snapshot, bool) {
+	if row == nil || row.ScopeHash != inputs.scope {
+		return Snapshot{}, false
+	}
+	return decodeStatisticsDisplaySnapshot(row, inputs, now)
+}
+
+func decodeStatisticsDisplaySnapshot(row *storage.ChannelStatisticsSnapshot, inputs statisticsInputs, now time.Time) (Snapshot, bool) {
 	var view Snapshot
-	if row == nil || row.SnapshotVersion != 1 || row.RangeKey != inputs.rangeName || row.ScopeHash != inputs.scope || row.SnapshotAt.IsZero() || row.SnapshotAt.After(now) || now.Sub(row.SnapshotAt) >= storage.ChannelStatisticsSnapshotMaxAge || len(row.SnapshotJSON) == 0 || len(row.SnapshotJSON) > storage.MaxChannelStatisticsSnapshotBytes {
+	if row == nil || row.SnapshotVersion != 1 || row.RangeKey != inputs.rangeName || row.SnapshotAt.IsZero() || row.SnapshotAt.After(now) || len(row.SnapshotJSON) == 0 || len(row.SnapshotJSON) > storage.MaxChannelStatisticsSnapshotBytes || (row.ConfigurationHash != "" && row.ConfigurationHash != inputs.configurationHash) {
 		return view, false
 	}
-	if json.Unmarshal([]byte(row.SnapshotJSON), &view) != nil || !validStatisticsSnapshot(view, inputs, now) {
+	if json.Unmarshal([]byte(row.SnapshotJSON), &view) != nil {
+		return Snapshot{}, false
+	}
+	validationInputs := inputs
+	if row.ScopeHash != inputs.scope {
+		var valid bool
+		validationInputs, valid = historyStatisticsInputs(view, row, inputs)
+		if !valid {
+			return Snapshot{}, false
+		}
+	}
+	if !validStatisticsSnapshot(view, validationInputs, now) {
 		return Snapshot{}, false
 	}
 	if delta := view.UpdatedAt.Sub(row.SnapshotAt); delta > time.Millisecond || delta < -time.Millisecond {
 		return Snapshot{}, false
 	}
+	view.DisplayConfigurationKey = inputs.configurationHash
 	return view, true
 }
 
 func validStatisticsSnapshot(view Snapshot, inputs statisticsInputs, now time.Time) bool {
-	if !view.Complete || view.Stale || view.Refreshing || view.CollectionIssue != "" || view.Range != inputs.rangeName || view.ConfigurationKey != statisticsConfigurationKey(inputs.scope) || view.UpdatedAt == nil || view.UpdatedAt.IsZero() || view.UpdatedAt.After(now) || now.Sub(*view.UpdatedAt) >= storage.ChannelStatisticsSnapshotMaxAge || view.RangeEnd == nil || view.RangeEnd.IsZero() || view.CollectionStartedAt == nil || view.CollectionStartedAt.IsZero() || view.CollectionStartedAt.After(*view.UpdatedAt) || view.RangeEnd.After(*view.CollectionStartedAt) || view.IntervalKind != statisticsIntervalKind(inputs.rangeName) || len(view.Metrics) != len(inputs.channels) || !view.Summary.UserChargeComplete || !view.Summary.UserChargeBreakdown.ChannelComplete {
+	if !view.Complete || view.Stale || view.Refreshing || view.CollectionIssue != "" || view.Range != inputs.rangeName || view.ConfigurationKey != statisticsConfigurationKey(inputs.scope) || view.UpdatedAt == nil || view.UpdatedAt.IsZero() || view.UpdatedAt.After(now) || (view.DisplayConfigurationKey != "" && view.DisplayConfigurationKey != inputs.configurationHash) || view.RangeEnd == nil || view.RangeEnd.IsZero() || view.CollectionStartedAt == nil || view.CollectionStartedAt.IsZero() || view.CollectionStartedAt.After(*view.UpdatedAt) || view.RangeEnd.After(*view.CollectionStartedAt) || view.IntervalKind != statisticsIntervalKind(inputs.rangeName) || len(view.Metrics) != len(inputs.channels) || !view.Summary.UserChargeComplete || !view.Summary.UserChargeBreakdown.ChannelComplete {
 		return false
 	}
 	if inputs.rangeName == "all" {
@@ -355,6 +501,10 @@ func validStatisticsSnapshot(view Snapshot, inputs statisticsInputs, now time.Ti
 	}
 	if inputs.rangeName == "24h" {
 		if !view.RangeEnd.Equal(inputs.until) || !view.RangeEnd.Equal(view.RangeEnd.UTC().Truncate(time.Hour)) || view.RangeEnd.Sub(*view.RangeStart) != 24*time.Hour {
+			return false
+		}
+	} else if inputs.rangeName == "yesterday" {
+		if !view.RangeEnd.Equal(inputs.until) {
 			return false
 		}
 	} else if view.RangeEnd.In(inputs.until.Location()).Format(time.DateOnly) != inputs.until.Format(time.DateOnly) || view.RangeEnd.After(inputs.until) {
@@ -467,7 +617,7 @@ func (s *Service) refreshStatistics(inputs statisticsInputs) {
 		return
 	}
 	writeCtx, writeCancel := context.WithTimeout(ctx, 2*time.Second)
-	err = state.store.Save(writeCtx, storage.ChannelStatisticsSnapshot{RangeKey: inputs.rangeName, ScopeHash: inputs.scope, SnapshotVersion: 1, SnapshotJSON: string(body), SnapshotAt: *view.UpdatedAt})
+	err = state.store.Save(writeCtx, storage.ChannelStatisticsSnapshot{RangeKey: inputs.rangeName, ScopeHash: inputs.scope, ConfigurationHash: inputs.configurationHash, SnapshotVersion: 1, SnapshotJSON: string(body), SnapshotAt: *view.UpdatedAt})
 	writeCancel()
 	if err != nil {
 		if s.log != nil {
@@ -496,7 +646,13 @@ func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs
 	if !ok {
 		return Snapshot{}, errors.New("fixed interval consumption is unavailable")
 	}
-	consumption, err := consumptionSource.ChannelConsumptionTotalsAt(ctx, inputs.since, inputs.until)
+	localCutoff := inputs.until
+	if inputs.rangeName == "yesterday" {
+		// Existing local balance/recharge repositories use inclusive cutoffs.
+		// Keep midnight itself out of the previous calendar day.
+		localCutoff = localCutoff.Add(-time.Nanosecond)
+	}
+	consumption, err := consumptionSource.ChannelConsumptionTotalsAt(ctx, inputs.since, localCutoff)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -506,7 +662,7 @@ func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs
 	if !ok {
 		return Snapshot{}, errors.New("fixed interval recharge totals are unavailable")
 	}
-	recharges, err := rechargeSource.ChannelRechargeTotalsAt(ctx, inputs.until)
+	recharges, err := rechargeSource.ChannelRechargeTotalsAt(ctx, localCutoff)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -514,7 +670,7 @@ func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs
 	if err != nil {
 		return Snapshot{}, err
 	}
-	view := Snapshot{Range: inputs.rangeName, ConfigurationKey: statisticsConfigurationKey(inputs.scope),
+	view := Snapshot{Range: inputs.rangeName, ConfigurationKey: statisticsConfigurationKey(inputs.scope), DisplayConfigurationKey: inputs.configurationHash,
 		RangeEnd: &inputs.until, CollectionStartedAt: &startedAt, IntervalKind: statisticsIntervalKind(inputs.rangeName),
 		Complete: true, Metrics: make([]Metric, 0, len(inputs.channels))}
 	if !inputs.since.IsZero() {
@@ -590,19 +746,16 @@ func (s *Service) WarmChannelStatistics(ctx context.Context) (int, error) {
 	}
 	state := s.snapshots
 	state.mu.Lock()
-	ranges := []string{"today"}
-	for _, key := range []string{"24h", "7d", "30d", "all"} {
-		if last := state.active[key]; !last.IsZero() && s.now().Sub(last) < 10*time.Minute {
-			ranges = append(ranges, key)
-		}
-	}
+	ranges := []string{"today", "yesterday", "24h", "7d", "30d", "all"}
 	// Advance even while both workers are busy so long-running ranges cannot
 	// starve ranges later in the list on every scheduler tick.
 	start := state.warmCursor % len(ranges)
 	state.warmCursor = (start + 1) % len(ranges)
 	state.mu.Unlock()
 	queued := 0
-	for i := range ranges {
+	// Offer a fixed pair per tick so a fast collector cannot turn one tick
+	// into six upstream scans. The cursor visits every supported range fairly.
+	for i := 0; i < 2; i++ {
 		key := ranges[(start+i)%len(ranges)]
 		if err := ctx.Err(); err != nil {
 			return queued, err

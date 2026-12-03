@@ -9,13 +9,9 @@ import type { DashboardRange } from "@/lib/api-types"
 import { cn } from "@/lib/utils"
 import { RelayAdjustmentLog } from "@/components/monitor/relay-adjustment-log"
 import { OperationSummaryCards } from "@/components/operations/summary-cards"
+import { dashboardRangeOptions } from "@/lib/time-ranges"
 
-const ranges: { value: DashboardRange; label: string }[] = [
-  { value: "today", label: "今天" },
-  { value: "24h", label: "24 小时" },
-  { value: "7d", label: "7 天" },
-  { value: "30d", label: "30 天" },
-]
+const ranges = dashboardRangeOptions
 
 function RelayRiskOverview({ range }: { range: DashboardRange }) {
   const summary = useDashboardSummary(range)

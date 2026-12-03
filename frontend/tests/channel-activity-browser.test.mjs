@@ -106,6 +106,7 @@ try {
         await new Promise((resolve) => { releaseSummary = resolve })
         return route.fulfill({ json: { data: { ...summary, range, recent_groups: [{ ...recentGroups[1], model_name: "7天新增分组" }], recent_rate_changes: [{ ...rateChanges[1], model_name: "7天倍率组" }] } } })
       }
+      if (range === "yesterday") return route.fulfill({ json: { data: { ...summary, range, recent_groups: [{ ...recentGroups[1], model_name: "昨天新增分组" }], recent_rate_changes: [{ ...rateChanges[1], model_name: "昨天倍率组" }] } } })
       if (range === "24h") return route.fulfill({ json: { data: { ...summary, range, recent_rate_changes: [], recent_groups: [] } } })
       const groups = generation === 1 ? recentGroups : [{ ...recentGroups[0], model_name: "刷新后的新增分组" }, ...recentGroups.slice(1)]
       const changes = generation === 1 ? rateChanges : [{ ...rateChanges[0], model_name: "刷新后的倍率组" }, ...rateChanges.slice(1)]
@@ -269,7 +270,9 @@ try {
   assert.equal(await groups.locator("li").count(), 50)
   console.log("PASS: global refresh updates both activity cards")
 
-  await page.getByRole("group", { name: "渠道统计时间范围" }).getByRole("button", { name: "7 天", exact: true }).click()
+  const rangeGroup = page.getByRole("group", { name: "渠道统计时间范围" })
+  assert.deepEqual(await rangeGroup.getByRole("button").allTextContents(), ["今天", "昨天", "24小时", "7 天", "30 天", "全部"])
+  await rangeGroup.getByRole("button", { name: "7 天", exact: true }).click()
   await groups.getByText("加载中…", { exact: true }).waitFor()
   assert.equal(await groups.getByText("刷新后的新增分组", { exact: true }).count(), 0, "range changes clear old groups while loading")
   await changes.getByText("加载中…", { exact: true }).waitFor()
@@ -280,7 +283,12 @@ try {
   assert.equal(await groups.locator("li").count(), 1)
   assert.equal(await changes.locator("li").count(), 1)
   assert.equal(requests.filter((request) => request === "GET /api/dashboard/summary?range=7d").length, 1)
-  await page.getByRole("group", { name: "渠道统计时间范围" }).getByRole("button", { name: "最近整点 24 小时", exact: true }).click()
+  await rangeGroup.getByRole("button", { name: "昨天", exact: true }).click()
+  await groups.getByText("昨天新增分组", { exact: true }).waitFor()
+  await changes.getByText("昨天倍率组", { exact: true }).waitFor()
+  assert.equal(requests.filter((request) => request === "GET /api/dashboard/summary?range=yesterday").length, 1)
+  assert.equal(requests.filter((request) => request === "GET /api/channels/statistics?range=yesterday").length, 1)
+  await rangeGroup.getByRole("button", { name: "24小时", exact: true }).click()
   await groups.getByText("暂无新增分组记录", { exact: true }).waitFor()
   await changes.getByText("暂无倍率变动记录", { exact: true }).waitFor()
   await page.getByRole("group", { name: "渠道统计时间范围" }).getByRole("button", { name: "30 天", exact: true }).click()

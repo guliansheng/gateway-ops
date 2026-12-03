@@ -15,31 +15,41 @@ import (
 	"github.com/guliansheng/gateway-ops/internal/storage"
 )
 
-var ErrInvalidRange = errors.New("range must be one of today, 24h, 7d, 30d, all")
+var ErrInvalidRange = errors.New("range must be one of today, yesterday, 24h, 7d, 30d, all")
 
 const ProfitEpsilon = 1e-9
 
 // SinceAt retains the dashboard's calendar-day and process-local timezone rules.
 // Unknown GET ranges continue to default to today; mutation callers must validate.
 func SinceAt(now time.Time, raw string) (time.Time, string) {
+	since, _, name := BoundsAt(now, raw)
+	return since, name
+}
+
+// BoundsAt returns a start-inclusive range and its optional exclusive end.
+// Yesterday is the preceding local calendar day, including 23/25-hour DST days.
+// Other ranges retain their existing open-ended or sliding-window semantics.
+func BoundsAt(now time.Time, raw string) (since, until time.Time, name string) {
 	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	switch raw {
 	case "all":
-		return time.Time{}, "all"
+		return time.Time{}, time.Time{}, "all"
+	case "yesterday":
+		return start.AddDate(0, 0, -1), start, "yesterday"
 	case "24h":
-		return now.Add(-24 * time.Hour), "24h"
+		return now.Add(-24 * time.Hour), time.Time{}, "24h"
 	case "7d":
-		return start.AddDate(0, 0, -6), "7d"
+		return start.AddDate(0, 0, -6), time.Time{}, "7d"
 	case "30d":
-		return start.AddDate(0, 0, -29), "30d"
+		return start.AddDate(0, 0, -29), time.Time{}, "30d"
 	default:
-		return start, "today"
+		return start, time.Time{}, "today"
 	}
 }
 
 func ValidRange(raw string) bool {
 	switch raw {
-	case "today", "24h", "7d", "30d", "all":
+	case "today", "yesterday", "24h", "7d", "30d", "all":
 		return true
 	default:
 		return false
@@ -93,6 +103,20 @@ type ConsumptionSource interface {
 	ChannelConsumptionTotals(since time.Time) (map[uint]float64, error)
 }
 
+func (s *Service) consumptionTotals(ctx context.Context, since time.Time, rangeName string) (map[uint]float64, error) {
+	if rangeName == "yesterday" {
+		bounded, ok := s.consumption.(interface {
+			ChannelConsumptionTotalsAt(context.Context, time.Time, time.Time) (map[uint]float64, error)
+		})
+		if !ok {
+			return nil, errors.New("bounded channel consumption source is unavailable")
+		}
+		// The balance ledger source has an inclusive closing timestamp.
+		return bounded.ChannelConsumptionTotalsAt(ctx, since, since.AddDate(0, 0, 1).Add(-time.Nanosecond))
+	}
+	return s.consumption.ChannelConsumptionTotals(since)
+}
+
 type RechargeSource interface {
 	ChannelRechargeTotals() (map[uint]float64, error)
 }
@@ -131,11 +155,22 @@ func (s *Service) Metrics(ctx context.Context, rawRange string) ([]Metric, error
 	if err != nil {
 		return nil, err
 	}
-	recharges, err := s.recharges.ChannelRechargeTotals()
+	var recharges map[uint]float64
+	if rangeName == "yesterday" {
+		bounded, ok := s.recharges.(interface {
+			ChannelRechargeTotalsAt(context.Context, time.Time) (map[uint]float64, error)
+		})
+		if !ok {
+			return nil, errors.New("bounded channel recharge source is unavailable")
+		}
+		recharges, err = bounded.ChannelRechargeTotalsAt(ctx, since.AddDate(0, 0, 1).Add(-time.Nanosecond))
+	} else {
+		recharges, err = s.recharges.ChannelRechargeTotals()
+	}
 	if err != nil {
 		return nil, err
 	}
-	consumption, err := s.consumption.ChannelConsumptionTotals(since)
+	consumption, err := s.consumptionTotals(ctx, since, rangeName)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +219,7 @@ func (s *Service) CheckProfitAlerts(ctx context.Context, rawRange string) (Profi
 	if !enabled {
 		return result, nil
 	}
-	consumption, err := s.consumption.ChannelConsumptionTotals(since)
+	consumption, err := s.consumptionTotals(ctx, since, rangeName)
 	if err != nil {
 		return result, err
 	}
@@ -199,7 +234,11 @@ func (s *Service) CheckProfitAlerts(ctx context.Context, rawRange string) (Profi
 	for _, item := range channels {
 		metrics = append(metrics, Amounts(item, usage[item.ID], consumption[item.ID], 0))
 	}
-	return s.dispatchProfitAlerts(ctx, channels, metrics, rangeName, since, now)
+	until := now
+	if rangeName == "yesterday" {
+		until = since.AddDate(0, 0, 1)
+	}
+	return s.dispatchProfitAlerts(ctx, channels, metrics, rangeName, since, until)
 }
 
 // Notification checks never use a restored or previously completed projection.

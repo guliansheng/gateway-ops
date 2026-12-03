@@ -67,7 +67,7 @@ func profitAPIRequest(engine *gin.Engine, method, path, body, token string) *htt
 }
 func TestChannelProfitCheckPOSTStrictParametersAndExactResponse(t *testing.T) {
 	engine, stats, token := newProfitAPI(t)
-	for _, body := range []string{"", `{}`, `null`, `[]`, `{"range":""}`, `{"range":"yesterday"}`, `{"range":" today"}`, `{"range":1}`, `{"range":"today","profit":-999}`, `{"range":"today"}{}`, `{"range":"today"} trailing`} {
+	for _, body := range []string{"", `{}`, `null`, `[]`, `{"range":""}`, `{"range":"yesterday "}`, `{"range":" today"}`, `{"range":1}`, `{"range":"today","profit":-999}`, `{"range":"today"}{}`, `{"range":"today"} trailing`} {
 		rec := profitAPIRequest(engine, http.MethodPost, "/api/channels/profit-alerts/check", body, token)
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("body=%q status=%d: %s", body, rec.Code, rec.Body.String())
@@ -76,7 +76,7 @@ func TestChannelProfitCheckPOSTStrictParametersAndExactResponse(t *testing.T) {
 	if stats.checks != 0 {
 		t.Fatalf("invalid bodies called checker %d times", stats.checks)
 	}
-	for _, rangeName := range []string{"today", "24h", "7d", "30d", "all"} {
+	for _, rangeName := range []string{"today", "yesterday", "24h", "7d", "30d", "all"} {
 		rec := profitAPIRequest(engine, http.MethodPost, "/api/channels/profit-alerts/check", `{"range":"`+rangeName+`"}`, token)
 		want := `{"data":{"range":"` + rangeName + `","checked_count":3,"negative_count":1,"skipped_count":2,"dispatch_error_count":1}}`
 		if rec.Code != http.StatusOK || rec.Body.String() != want || stats.rangeName != rangeName {

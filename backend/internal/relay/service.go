@@ -1925,7 +1925,7 @@ func (s *Service) usageStatsForAccountIDs(ctx context.Context, stationID uint, r
 	if len(accountIDs) < workers {
 		workers = len(accountIDs)
 	}
-	until := time.Now()
+	until := usageRangeEnd(rangeName, since, time.Now())
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
@@ -3629,7 +3629,7 @@ func (s *Service) userUsage(ctx context.Context, stationID uint, baseURL, apiKey
 	}
 	s.usageMu.Unlock()
 
-	until := time.Now()
+	until := usageRangeEnd(rangeName, since, time.Now())
 	remaining := userUsageCandidates(users, rangeName, since)
 	if rangeName != "24h" {
 		var ranking remoteUserRanking
@@ -4349,7 +4349,7 @@ func (s *Service) UsageTotal(ctx context.Context, stationID uint, rangeName stri
 	if err != nil {
 		return UsageSummary{}, fmt.Errorf("decrypt admin API key: %w", err)
 	}
-	until := time.Now()
+	until := usageRangeEnd(rangeName, since, time.Now())
 	var remote remoteUsageStats
 	if err := s.get(ctx, usageTotalEndpoint(station.BaseURL, since, until), apiKey, &remote); err != nil {
 		return UsageSummary{}, err
@@ -4383,6 +4383,7 @@ func userRankingEndpoint(baseURL string, since, until time.Time) string {
 	query := url.Values{}
 	query.Set("start_date", since.In(time.Local).Format("2006-01-02"))
 	query.Set("end_date", until.In(time.Local).Format("2006-01-02"))
+	setClosedCalendarDates(query, since, until)
 	// Sub2API currently caps this endpoint at 50 rows even when a larger
 	// limit is requested. Completeness is checked against its aggregate totals.
 	query.Set("limit", "50")
@@ -4405,6 +4406,12 @@ func usageStatsURL(baseURL string, accountID *int64, since, until time.Time) str
 	if !until.IsZero() {
 		query.Set("end_date", until.In(time.Local).Format("2006-01-02"))
 		query.Set("end_time", until.Format(time.RFC3339))
+	}
+	if setClosedCalendarDates(query, since, until) {
+		// Sub2API's usage/stats contract consumes dates and timezone only;
+		// start_time/end_time are ignored and must not imply exact filtering.
+		query.Del("start_time")
+		query.Del("end_time")
 	}
 	if accountID != nil {
 		query.Set("account_id", strconv.FormatInt(*accountID, 10))

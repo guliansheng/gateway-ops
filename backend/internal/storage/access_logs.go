@@ -48,6 +48,7 @@ type AccessLogFilter struct {
 	Scope, Kind, Outcome, Source string
 	IP, Fingerprint, Search      string
 	From, To                     *time.Time
+	ToExclusive                  bool
 	Page, PageSize               int
 }
 
@@ -124,7 +125,11 @@ func accessLogQuery(db *gorm.DB, f AccessLogFilter) *gorm.DB {
 		q = q.Where("occurred_at >= ?", *f.From)
 	}
 	if f.To != nil {
-		q = q.Where("occurred_at <= ?", *f.To)
+		if f.ToExclusive {
+			q = q.Where("occurred_at < ?", *f.To)
+		} else {
+			q = q.Where("occurred_at <= ?", *f.To)
+		}
 	}
 	if f.Search != "" {
 		// Parameterization prevents SQL injection; escaping keeps a search for

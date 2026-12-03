@@ -144,6 +144,9 @@ try {
   const filterForm = page.getByTestId("access-log-filters")
   const filterBar = page.getByTestId("access-log-filter-bar")
   const queryButton = filterForm.getByRole("button", { name: "查询", exact: true })
+  assert.deepEqual(await page.getByLabel("时间范围", { exact: true }).locator("option").evaluateAll((options) => options.map((option) => [option.value, option.textContent])), [
+    ["yesterday", "昨天"], ["24", "24小时"], ["168", "最近 7 天"], ["720", "最近 30 天"], ["all", "全部"],
+  ])
   const moreFilters = filterForm.getByRole("button", { name: /更多筛选/ })
   assert.equal(await filterForm.locator('button[type="submit"]').count(), 1)
   assert.equal(await filterForm.getByRole("button", { name: /^(搜索|应用筛选|刷新)$/ }).count(), 0)
@@ -187,6 +190,17 @@ try {
   }
   const fromAge = Date.now() - Date.parse(logQueries.at(-1).get("from"))
   assert.ok(fromAge >= 167.9 * 3600000 && fromAge <= 168.1 * 3600000)
+  const beforeYesterday = logQueries.length
+  await page.getByLabel("时间范围", { exact: true }).selectOption("yesterday")
+  await page.waitForLoadState("networkidle")
+  assert.equal(logQueries.length, beforeYesterday, "drafting yesterday does not fetch until query is applied")
+  const yesterdayResponse = page.waitForResponse((response) => response.url().includes("/api/access-logs?") && new URL(response.url()).searchParams.get("range") === "yesterday")
+  await queryButton.click()
+  await yesterdayResponse
+  assert.equal(logQueries.at(-1).get("range"), "yesterday")
+  assert.equal(logQueries.at(-1).has("from"), false, "the backend resolves the exact prior calendar day")
+  assert.equal(logQueries.at(-1).has("to"), false)
+  assert.equal(logQueries.at(-1).get("q"), "login")
   assert.equal(await page.getByLabel("精确 IP 筛选").inputValue(), "198.51.100.55")
   assert.equal(await filterForm.getByRole("status").count(), 0)
   await page.getByLabel("精确 IP 筛选").fill("198.51.100.56")

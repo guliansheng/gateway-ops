@@ -17,10 +17,11 @@ const entryID = "\0relay-table-layout-entry.tsx"
 const html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="root"></div><script type="module" src="/__relay-table-layout-entry.tsx"></script></body></html>'
 const entry = `import {StrictMode} from 'react';import {createRoot} from 'react-dom/client';import RelayStationsPage from '/app/relay-stations-page.tsx';import '/app/globals.css';createRoot(document.getElementById('root')).render(<StrictMode><main style={{padding:16,minWidth:0}}><RelayStationsPage /></main></StrictMode>);`
 const server = await createServer({
-  root, configFile: `${root}/vite.config.ts`, cacheDir: join(artifacts, "vite-cache"),
-  server: { host: "127.0.0.1", port, strictPort: true },
+  root, configFile: `${root}/vite.config.ts`, cacheDir: join(artifacts, "node_modules/.vite"),
+  server: { host: "127.0.0.1", port, strictPort: true, proxy: {}, watch: null },
   plugins: [{
     name: "relay-table-layout-acceptance", enforce: "pre",
+    configResolved(config) { config.server.proxy = {}; config.server.watch = null },
     resolveId(id) { if (id === "/__relay-table-layout-entry.tsx") return entryID },
     async load(id) { if (id === entryID) return (await transformWithEsbuild(entry, "relay-table-layout-entry.tsx", { loader: "tsx", jsx: "automatic" })).code },
     configureServer(vite) { vite.middlewares.use(async (req, res, next) => {
@@ -35,7 +36,7 @@ const groups = Array.from({ length: 16 }, (_, index) => ({ id: index + 1, extern
 const accounts = Array.from({ length: 24 }, (_, index) => ({ external_id: 11 + index, name: `账号${String(index + 1).padStart(2, "0")}${index === 0 ? "-long-name-for-table-truncation-verification" : ""}`, platform: "openai", type: "apikey", status: "active", schedulable: index % 2 === 0, concurrency: 10, current_concurrency: 0, priority: index + 2, pool_mode: false, pool_mode_retry_count: 0, model_type: index % 2 ? "claude" : "gpt", user_charge_excluded: false, created_at: `2026-01-${String(index + 1).padStart(2, "0")}T12:00:00Z`, cost_multiplier: index === 0 ? 0.3 : index === 2 ? 0 : 0.5, current_min_multiplier: groups[index % groups.length].rate_multiplier, margin: groups[index % groups.length].rate_multiplier - (index === 0 ? 0.3 : index === 2 ? 0 : 0.5), latency_samples: [], current_groups: [groups[index % groups.length]], unsafe_groups: [], no_profit_groups: [], downgrade_groups: [], suggested_group_ids: [], risk_state: "protected", can_apply: false, cache_hit_rate: 0.5, success_rate: 1 }))
 for (const group of groups) group.account_count = accounts.filter((account) => account.current_groups[0].external_id === group.external_id).length
 const config = { enabled: false, method: "pelican", model: "candidate", judge_model: "", effort: "none", interval_minutes: 60, pelican_interval_minutes: 60, candy_interval_minutes: 10, history_limit: 100, disable_on_degraded: false, protocol: "", preview_mode: "hover", result_visibility: "show" }
-const writes = [], unexpected = [], errors = []
+const writes = [], unexpected = [], errors = [], overviewRanges = [], usageRanges = []
 let browser
 async function openPage(width, initialModule = "accounts") {
   const context = await browser.newContext({ viewport: { width, height: 1000 }, serviceWorkers: "block" })
@@ -66,8 +67,16 @@ async function openPage(width, initialModule = "accounts") {
       assert.equal(method, "GET", `unexpected mutation ${method} ${path}`)
       if (path === "/api/relay-stations") return respond([station])
       if (path === "/api/sync-settings") return respond({ relay_rate_enabled: false, relay_rate_interval_seconds: 10, relay_snapshot_enabled: false, relay_snapshot_interval_seconds: 3600 })
-      if (path === "/api/relay-stations/1") return respond({ station, accounts, groups, summary: { account_count: accounts.length, risk_account_count: 0, no_profit_account_count: 0, no_safe_candidate_count: 0, unknown_cost_count: 0, auto_adjusted_count: 0 }, adjustments: [], monitor_channels: [], sync_available: true, range: "today", usage_complete: true, usage_failed_accounts: 0 })
-      if (path === "/api/relay-stations/1/usage") return respond({ accounts: [], range: "today", complete: true, failed_accounts: 0 })
+      if (path === "/api/relay-stations/1") {
+        const range = url.searchParams.get("range")
+        overviewRanges.push(range)
+        return respond({ station, accounts, groups, summary: { account_count: accounts.length, risk_account_count: 0, no_profit_account_count: 0, no_safe_candidate_count: 0, unknown_cost_count: 0, auto_adjusted_count: 0 }, adjustments: [], monitor_channels: [], sync_available: true, range: range ?? "today", usage_complete: true, usage_failed_accounts: 0 })
+      }
+      if (path === "/api/relay-stations/1/usage") {
+        const range = url.searchParams.get("range")
+        usageRanges.push(range)
+        return respond({ accounts: [], range: range ?? "today", complete: true, failed_accounts: 0 })
+      }
       if (path === "/api/relay-stations/1/account-degradation/latest") return respond({})
       if (path === "/api/relay-stations/1/new-account-tests/status") return respond({})
       if (/^\/api\/relay-stations\/1\/groups\/\d+\/degradation$/.test(path)) return respond({ config, results: [] })
@@ -155,6 +164,20 @@ try {
   await server.listen()
   browser = await chromium.launch({ headless: true })
   const { page, context } = await openPage(1440)
+  await page.getByRole("tab", { name: "账号列表", exact: true }).waitFor()
+  assert.ok(overviewRanges.includes("today"), "overview sends the selected named time range")
+  assert.ok(usageRanges.includes("today"), "account consumption sends the selected named time range")
+  const rangeTrigger = page.getByRole("combobox", { name: "账号消费统计时间范围", exact: true })
+  await rangeTrigger.click()
+  assert.deepEqual(await page.getByRole("option").allTextContents(), ["今天", "昨天", "24小时", "7 天", "30 天", "全部"])
+  const yesterdayResponses = Promise.all([
+    page.waitForResponse((response) => new URL(response.url()).pathname === "/api/relay-stations/1" && new URL(response.url()).searchParams.get("range") === "yesterday"),
+    page.waitForResponse((response) => new URL(response.url()).pathname === "/api/relay-stations/1/usage" && new URL(response.url()).searchParams.get("range") === "yesterday"),
+  ])
+  await page.getByRole("option", { name: "昨天", exact: true }).click()
+  await yesterdayResponses
+  assert.equal(overviewRanges.at(-1), "yesterday")
+  assert.equal(usageRanges.at(-1), "yesterday")
   for (const width of [1440, 1023, 768, 390, 320]) {
     await page.setViewportSize({ width, height: 1000 })
     await switchModule(page, "accounts")

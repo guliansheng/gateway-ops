@@ -79,14 +79,21 @@ func (r *Rates) GroupNamesByChannel(channelIDs []uint) (map[uint][]string, error
 // Older soft-deleted channels can retain snapshots, so filter their parent rows
 // explicitly instead of treating rate-change logs as group creation events.
 func (r *Rates) ListRecentGroupsSince(since time.Time, limit int) ([]RateSnapshot, error) {
+	return r.ListRecentGroupsRange(since, time.Time{}, limit)
+}
+
+func (r *Rates) ListRecentGroupsRange(since, until time.Time, limit int) ([]RateSnapshot, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	list := make([]RateSnapshot, 0)
-	err := r.db.Model(&RateSnapshot{}).Select("rate_snapshots.*").
+	query := r.db.Model(&RateSnapshot{}).Select("rate_snapshots.*").
 		Joins("JOIN channels ON channels.id = rate_snapshots.channel_id AND channels.deleted_at IS NULL").
-		Where("rate_snapshots.first_seen_at >= ?", since).
-		Order("rate_snapshots.first_seen_at DESC, rate_snapshots.id DESC").Limit(limit).Find(&list).Error
+		Where("rate_snapshots.first_seen_at >= ?", since)
+	if !until.IsZero() {
+		query = query.Where("rate_snapshots.first_seen_at < ?", until)
+	}
+	err := query.Order("rate_snapshots.first_seen_at DESC, rate_snapshots.id DESC").Limit(limit).Find(&list).Error
 	return list, err
 }
 
@@ -266,20 +273,34 @@ func (r *Rates) ListChanges(channelID uint, limit int, ratioOnly bool) ([]RateCh
 }
 
 func (r *Rates) ListChangesSince(since time.Time, limit int) ([]RateChangeLog, error) {
+	return r.ListChangesRange(since, time.Time{}, limit)
+}
+
+func (r *Rates) ListChangesRange(since, until time.Time, limit int) ([]RateChangeLog, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	var list []RateChangeLog
-	err := r.db.Where("changed_at >= ? AND old_ratio IS NOT NULL AND old_ratio <> new_ratio", since).
-		Order("changed_at DESC, id DESC").Limit(limit).Find(&list).Error
+	query := r.db.Where("changed_at >= ? AND old_ratio IS NOT NULL AND old_ratio <> new_ratio", since)
+	if !until.IsZero() {
+		query = query.Where("changed_at < ?", until)
+	}
+	err := query.Order("changed_at DESC, id DESC").Limit(limit).Find(&list).Error
 	return list, err
 }
 
 func (r *Rates) CountChangesSince(since time.Time) (int64, error) {
+	return r.CountChangesRange(since, time.Time{})
+}
+
+func (r *Rates) CountChangesRange(since, until time.Time) (int64, error) {
 	var count int64
-	err := r.db.Model(&RateChangeLog{}).
-		Where("changed_at >= ? AND old_ratio IS NOT NULL AND old_ratio <> new_ratio", since).
-		Count(&count).Error
+	query := r.db.Model(&RateChangeLog{}).
+		Where("changed_at >= ? AND old_ratio IS NOT NULL AND old_ratio <> new_ratio", since)
+	if !until.IsZero() {
+		query = query.Where("changed_at < ?", until)
+	}
+	err := query.Count(&count).Error
 	return count, err
 }
 
@@ -698,6 +719,10 @@ func (r *Rates) AggregateBalanceTrend(days int) ([]DailyAggregate, error) {
 }
 
 func (r *Rates) AggregateBalanceTrendSince(since time.Time) ([]DailyAggregate, error) {
+	return r.AggregateBalanceTrendRange(since, time.Time{})
+}
+
+func (r *Rates) AggregateBalanceTrendRange(since, until time.Time) ([]DailyAggregate, error) {
 	type row struct {
 		Day     time.Time
 		Balance float64
@@ -710,7 +735,7 @@ func (r *Rates) AggregateBalanceTrendSince(since time.Time) ([]DailyAggregate, e
 				date_trunc('day', sampled_at) AS day,
 				MAX(sampled_at)               AS last_at
 			FROM balance_snapshots
-			WHERE sampled_at >= ?
+			WHERE sampled_at >= ? AND (? OR sampled_at < ?)
 			GROUP BY channel_id, date_trunc('day', sampled_at)
 		)
 		SELECT pd.day AS day, SUM(bs.balance * CASE WHEN c.balance_mode = 'manual' THEN 1 ELSE COALESCE(NULLIF(c.recharge_multiplier, 0), 1) END) AS balance
@@ -720,7 +745,7 @@ func (r *Rates) AggregateBalanceTrendSince(since time.Time) ([]DailyAggregate, e
 		JOIN channels c ON c.id = bs.channel_id AND c.deleted_at IS NULL
 		GROUP BY pd.day
 		ORDER BY pd.day ASC
-	`, since).Scan(&rows).Error
+	`, since, until.IsZero(), until).Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}
@@ -744,6 +769,10 @@ func (r *Rates) AggregateBalanceTrendHourly(hours int) ([]DailyAggregate, error)
 }
 
 func (r *Rates) AggregateBalanceTrendHourlySince(since time.Time) ([]DailyAggregate, error) {
+	return r.AggregateBalanceTrendHourlyRange(since, time.Time{})
+}
+
+func (r *Rates) AggregateBalanceTrendHourlyRange(since, until time.Time) ([]DailyAggregate, error) {
 	type row struct {
 		Day     time.Time
 		Balance float64
@@ -756,7 +785,7 @@ func (r *Rates) AggregateBalanceTrendHourlySince(since time.Time) ([]DailyAggreg
 				date_trunc('hour', sampled_at) AS hour,
 				MAX(sampled_at)                AS last_at
 			FROM balance_snapshots
-			WHERE sampled_at >= ?
+			WHERE sampled_at >= ? AND (? OR sampled_at < ?)
 			GROUP BY channel_id, date_trunc('hour', sampled_at)
 		)
 		SELECT ph.hour AS day, SUM(bs.balance * CASE WHEN c.balance_mode = 'manual' THEN 1 ELSE COALESCE(NULLIF(c.recharge_multiplier, 0), 1) END) AS balance
@@ -766,7 +795,7 @@ func (r *Rates) AggregateBalanceTrendHourlySince(since time.Time) ([]DailyAggreg
 		JOIN channels c ON c.id = bs.channel_id AND c.deleted_at IS NULL
 		GROUP BY ph.hour
 		ORDER BY ph.hour ASC
-	`, since).Scan(&rows).Error
+	`, since, until.IsZero(), until).Scan(&rows).Error
 	if err != nil {
 		return nil, err
 	}

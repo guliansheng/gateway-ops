@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/guliansheng/gateway-ops/internal/channelstats"
 	"github.com/guliansheng/gateway-ops/internal/storage"
 )
 
@@ -186,6 +187,18 @@ func parseAccessLogFilter(c *gin.Context) (storage.AccessLogFilter, error) {
 				return f, errors.New("时间筛选必须使用带时区的 RFC3339 格式")
 			}
 			*target = &value
+		}
+	}
+	if rawRange := c.Query("range"); rawRange != "" {
+		if !channelstats.ValidRange(rawRange) || f.From != nil || f.To != nil {
+			return f, errors.New("时间范围无效，且不能与自定义时间同时使用")
+		}
+		since, until, _ := channelstats.BoundsAt(time.Now(), rawRange)
+		if !since.IsZero() {
+			f.From = &since
+		}
+		if !until.IsZero() {
+			f.To, f.ToExclusive = &until, true
 		}
 	}
 	if f.From != nil && f.To != nil && f.To.Before(*f.From) {

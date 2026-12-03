@@ -15,6 +15,7 @@ import { RecentGroups } from "@/components/monitor/recent-groups"
 import { ChannelBusinessPanel } from "@/components/monitor/channel-business-panel"
 import type { RelayUsageRange } from "@/lib/api-types"
 import { cn } from "@/lib/utils"
+import { statisticsRangeOptions } from "@/lib/time-ranges"
 
 const intervals = [5, 10, 15, 30, 60, 180, 360, 720, 1440]
 // 倍率探测间隔参考中转站“倍率探测”，支持秒级节奏。
@@ -26,13 +27,7 @@ function rateIntervalLabel(value: number) {
   if (value % 3600 === 0) return `每 ${value / 3600} 小时`
   return `每 ${value / 60} 分钟`
 }
-const ranges: { value: RelayUsageRange; label: string }[] = [
-  { value: "today", label: "今天" },
-  { value: "24h", label: "最近整点 24 小时" },
-  { value: "7d", label: "7 天" },
-  { value: "30d", label: "30 天" },
-  { value: "all", label: "全部" },
-]
+const ranges = statisticsRangeOptions
 
 // Settings edits must not rebuild every channel card and activity list.
 // Each child still receives refresh ticks through its own query hooks.

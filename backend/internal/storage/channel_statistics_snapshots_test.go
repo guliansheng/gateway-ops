@@ -64,9 +64,9 @@ func channelStatisticsSnapshotCheckBound(t *testing.T, query string, args []driv
 func channelStatisticsSnapshotRow(snapshot ChannelStatisticsSnapshot) degradationSQLStep {
 	return degradationSQLStep{
 		contains: `FROM "channel_statistics_snapshots"`,
-		columns:  []string{"id", "range_key", "scope_hash", "snapshot_version", "snapshot_json", "snapshot_at"},
+		columns:  []string{"id", "range_key", "scope_hash", "configuration_hash", "snapshot_version", "snapshot_json", "snapshot_at"},
 		rows: [][]driver.Value{{
-			int64(snapshot.ID), snapshot.RangeKey, snapshot.ScopeHash,
+			int64(snapshot.ID), snapshot.RangeKey, snapshot.ScopeHash, snapshot.ConfigurationHash,
 			int64(snapshot.SnapshotVersion), snapshot.SnapshotJSON, snapshot.SnapshotAt,
 		}},
 	}
@@ -74,7 +74,7 @@ func channelStatisticsSnapshotRow(snapshot ChannelStatisticsSnapshot) degradatio
 
 func TestChannelStatisticsSnapshotKeyValidation(t *testing.T) {
 	now := time.Now().UTC()
-	for _, rangeKey := range []string{"today", "24h", "7d", "30d", "all"} {
+	for _, rangeKey := range []string{"today", "yesterday", "24h", "7d", "30d", "all"} {
 		t.Run(rangeKey, func(t *testing.T) {
 			snapshot := channelStatisticsSnapshotFixture()
 			snapshot.RangeKey = rangeKey
@@ -117,9 +117,9 @@ func TestChannelStatisticsSnapshotKeyValidation(t *testing.T) {
 	}
 }
 
-func TestChannelStatisticsSnapshotLoadUsesExactRecentScopeWithoutMutation(t *testing.T) {
+func TestChannelStatisticsSnapshotLoadUsesExactScopeWithoutFreshnessLimit(t *testing.T) {
 	if ChannelStatisticsSnapshotMaxAge != 24*time.Hour || MaxChannelStatisticsSnapshotBytes != 1<<20 {
-		t.Fatal("channel statistics snapshot age or byte budget changed")
+		t.Fatal("channel statistics snapshot freshness or byte budget changed")
 	}
 	want := channelStatisticsSnapshotFixture()
 	want.ID = 17
@@ -135,7 +135,9 @@ func TestChannelStatisticsSnapshotLoadUsesExactRecentScopeWithoutMutation(t *tes
 		if !regexp.MustCompile(`\bsnapshot_version\s*=\s*1\b`).MatchString(sql) {
 			channelStatisticsSnapshotCheckBound(t, query, args, `snapshot_version\s*=`, int64(1))
 		}
-		channelStatisticsSnapshotCheckBound(t, query, args, `snapshot_at\s*>`, now.Add(-24*time.Hour))
+		if regexp.MustCompile(`\bsnapshot_at\s*>\s*\$`).MatchString(channelStatisticsSnapshotSQL(query)) {
+			t.Fatal("display load applies a freshness age limit")
+		}
 		channelStatisticsSnapshotCheckBound(t, query, args, `snapshot_at\s*<=`, now)
 		channelStatisticsSnapshotCheckBound(t, query, args, `octet_length\(snapshot_json\)\s+between\s+1\s+and`, int64(MaxChannelStatisticsSnapshotBytes))
 	}
@@ -247,7 +249,7 @@ func channelStatisticsSnapshotInsertStep(t *testing.T, want ChannelStatisticsSna
 				t.Fatalf("snapshot write is not insert: %s", query)
 			}
 			columns, values := strings.Split(insert[1], ","), strings.Split(insert[2], ",")
-			wantValues := map[string]any{"range_key": want.RangeKey, "scope_hash": want.ScopeHash, "snapshot_version": int64(1), "snapshot_json": want.SnapshotJSON, "snapshot_at": want.SnapshotAt}
+			wantValues := map[string]any{"range_key": want.RangeKey, "scope_hash": want.ScopeHash, "configuration_hash": want.ConfigurationHash, "snapshot_version": int64(1), "snapshot_json": want.SnapshotJSON, "snapshot_at": want.SnapshotAt}
 			if len(columns) != len(values) {
 				t.Fatalf("snapshot insert shape mismatch: %s", query)
 			}
@@ -285,7 +287,7 @@ func channelStatisticsSnapshotInsertStep(t *testing.T, want ChannelStatisticsSna
 					t.Fatalf("upsert changes immutable key %q: %s", column, query)
 				}
 			}
-			for _, column := range []string{"snapshot_json", "snapshot_at", "snapshot_version"} {
+			for _, column := range []string{"snapshot_json", "snapshot_at", "snapshot_version", "configuration_hash"} {
 				if !regexp.MustCompile(`(^|,)\s*` + column + `\s*=`).MatchString(updates) {
 					t.Fatalf("upsert omits %q: %s", column, query)
 				}
@@ -353,34 +355,34 @@ func TestChannelStatisticsSnapshotSaveJSONBoundariesAndErrors(t *testing.T) {
 	})
 }
 
-func TestChannelStatisticsSnapshotPruneUsesAgeThenGlobal64RowCap(t *testing.T) {
-	now := channelStatisticsSnapshotFixture().SnapshotAt
-	repo, _ := newDegradationSQL(t,
-		degradationSQLStep{contains: `DELETE FROM "channel_statistics_snapshots"`, check: func(query string, args []driver.NamedValue) {
-			channelStatisticsSnapshotCheckBound(t, query, args, `snapshot_at\s*<=`, now.Add(-ChannelStatisticsSnapshotMaxAge))
-		}},
-		degradationSQLStep{contains: `DELETE FROM channel_statistics_snapshots`, check: func(query string, args []driver.NamedValue) {
-			sql := channelStatisticsSnapshotSQL(query)
-			if !regexp.MustCompile(`where\s+id\s+in\s*\(\s*select id from channel_statistics_snapshots\s+order by snapshot_at desc\s*,\s*id desc\s+offset (64|\$\d+)\s*\)`).MatchString(sql) {
-				t.Fatalf("capacity prune does not retain newest 64 with deterministic ties: %s", query)
+func TestChannelStatisticsSnapshotPruneKeepsLatestPerConfigurationBefore64RowCap(t *testing.T) {
+	repo, _ := newDegradationSQL(t, degradationSQLStep{contains: `DELETE FROM channel_statistics_snapshots`, check: func(query string, args []driver.NamedValue) {
+		sql := channelStatisticsSnapshotSQL(query)
+		if strings.Contains(sql, "snapshot_at <=") || len(args) != 0 {
+			t.Fatalf("capacity prune added an age cutoff or unexpected args: %s %v", query, args)
+		}
+		for _, required := range []string{
+			"row_number() over (partition by range_key, configuration_hash order by snapshot_at desc,id desc)",
+			"configuration_hash = '' or configuration_rank = 1",
+			"order by snapshot_at desc,id desc limit 64",
+			"snapshots.id = ranked.id and snapshots.snapshot_at = ranked.snapshot_at",
+			"ranked.id not in (select id from retained)",
+		} {
+			if !strings.Contains(sql, required) {
+				t.Fatalf("prune lost stable-range history/concurrent-writer invariant %q: %s", required, query)
 			}
-			if strings.Contains(sql, "offset $") {
-				channelStatisticsSnapshotCheckBound(t, query, args, `offset`, int64(64))
-			} else if len(args) != 0 {
-				t.Fatalf("unexpected capacity prune args: %v", args)
-			}
-		}},
-	)
-	if err := NewChannelStatisticsSnapshots(repo.db).Prune(context.Background(), now); err != nil {
+		}
+	}})
+	if err := NewChannelStatisticsSnapshots(repo.db).Prune(context.Background(), channelStatisticsSnapshotFixture().SnapshotAt); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func TestChannelStatisticsSnapshotPruneStopsAfterAgeFailure(t *testing.T) {
+func TestChannelStatisticsSnapshotPrunePropagatesCapacityFailure(t *testing.T) {
 	queryErr := errors.New("isolated prune failure")
-	repo, _ := newDegradationSQL(t, degradationSQLStep{contains: `DELETE FROM "channel_statistics_snapshots"`, err: queryErr})
+	repo, _ := newDegradationSQL(t, degradationSQLStep{contains: `DELETE FROM channel_statistics_snapshots`, err: queryErr})
 	if err := NewChannelStatisticsSnapshots(repo.db).Prune(context.Background(), time.Now()); !errors.Is(err, queryErr) {
-		t.Fatalf("prune masked age-delete error: %v", err)
+		t.Fatalf("prune masked capacity-delete error: %v", err)
 	}
 }
 
@@ -406,7 +408,7 @@ func TestChannelStatisticsSnapshotSchemaAndAutoMigrateRegistration(t *testing.T)
 	if parsed.LookIndex("idx_channel_statistics_snapshots_snapshot_at") == nil {
 		t.Fatal("missing snapshot timestamp index")
 	}
-	for _, name := range []string{"range_key", "scope_hash", "snapshot_version", "snapshot_json", "snapshot_at"} {
+	for _, name := range []string{"range_key", "scope_hash", "configuration_hash", "snapshot_version", "snapshot_json", "snapshot_at"} {
 		field := parsed.FieldsByDBName[name]
 		if field == nil || !field.NotNull || field.AutoCreateTime != 0 || field.AutoUpdateTime != 0 {
 			t.Fatalf("missing/not-null/automatic timestamp schema invariant for %q: %+v", name, field)
@@ -415,7 +417,7 @@ func TestChannelStatisticsSnapshotSchemaAndAutoMigrateRegistration(t *testing.T)
 	if parsed.FieldsByDBName["range_key"].Size != 16 || parsed.FieldsByDBName["scope_hash"].Size != 64 || parsed.FieldsByDBName["snapshot_version"].DefaultValue != "1" || parsed.FieldsByDBName["snapshot_json"].DataType != schema.DataType("text") {
 		t.Fatal("snapshot column size/type/version default changed")
 	}
-	if len(parsed.Relationships.Relations) != 0 || len(parsed.Fields) != 6 || len(parsed.PrimaryFields) != 1 || parsed.PrimaryFields[0].DBName != "id" {
+	if len(parsed.Relationships.Relations) != 0 || len(parsed.Fields) != 7 || len(parsed.PrimaryFields) != 1 || parsed.PrimaryFields[0].DBName != "id" {
 		t.Fatal("snapshot schema acquired private relations, extra fields, or a different primary key")
 	}
 	migration, err := os.ReadFile("../../migrations/0024_channel_statistics_snapshots.sql")
@@ -427,6 +429,18 @@ func TestChannelStatisticsSnapshotSchemaAndAutoMigrateRegistration(t *testing.T)
 		if !strings.Contains(migrationSQL, required) {
 			t.Fatalf("migration missing schema invariant %q", required)
 		}
+	}
+	historyMigration, err := os.ReadFile("../../migrations/0026_channel_statistics_snapshot_history.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{"alter table channel_statistics_snapshots", "add column if not exists configuration_hash varchar(64) not null default ''", "create index if not exists idx_channel_statistics_range_configuration", "(range_key, configuration_hash, snapshot_at desc)"} {
+		if !strings.Contains(channelStatisticsSnapshotSQL(string(historyMigration)), required) {
+			t.Fatalf("history migration missing %q", required)
+		}
+	}
+	if index := parsed.LookIndex("idx_channel_statistics_range_configuration"); index == nil || len(index.Fields) < 2 || index.Fields[0].Field.DBName != "range_key" || index.Fields[1].Field.DBName != "configuration_hash" {
+		t.Fatal("missing bounded same-configuration history index")
 	}
 	startup, err := os.ReadFile("storage.go")
 	if err != nil {
@@ -444,7 +458,7 @@ func TestChannelStatisticsListForStatisticsProjectsNoCredentials(t *testing.T) {
 		rows:     [][]driver.Value{{int64(3), "public fixture", string(ChannelTypeNewAPI), "https://fixture.invalid", string(BalanceModeManual), 2.0, true, 4.5, 3.25}},
 		check: func(query string, _ []driver.NamedValue) {
 			sql := channelStatisticsSnapshotSQL(query)
-			if !strings.Contains(sql, "select id,name,type,site_url,balance_mode,recharge_multiplier,monitor_enabled,manual_balance,last_balance") || !strings.Contains(sql, "order by id asc") {
+			if !strings.Contains(sql, "select id,name,type,site_url,site_aliases,balance_mode,recharge_multiplier,monitor_enabled,manual_balance,last_balance") || !strings.Contains(sql, "order by id asc") {
 				t.Fatalf("statistics channel projection/order changed: %s", query)
 			}
 			selected := strings.SplitN(sql, " from ", 2)[0]
@@ -540,17 +554,6 @@ func TestChannelRechargeTotalsAtProjectsOnlyBoundedUpstreamExpenses(t *testing.T
 	got, err := NewOperations(repo.db).ChannelRechargeTotalsAt(context.Background(), until)
 	if err != nil || !reflect.DeepEqual(got, map[uint]float64{2: 15.5, 8: 25}) {
 		t.Fatalf("recharge totals=%v err=%v", got, err)
-	}
-}
-
-func TestChannelStatisticsSnapshotPrunePropagatesCapacityFailure(t *testing.T) {
-	queryErr := errors.New("isolated capacity prune failure")
-	repo, _ := newDegradationSQL(t,
-		degradationSQLStep{contains: `DELETE FROM "channel_statistics_snapshots"`},
-		degradationSQLStep{contains: `DELETE FROM channel_statistics_snapshots`, err: queryErr},
-	)
-	if err := NewChannelStatisticsSnapshots(repo.db).Prune(context.Background(), time.Now()); !errors.Is(err, queryErr) {
-		t.Fatalf("prune masked capacity-delete error: %v", err)
 	}
 }
 
