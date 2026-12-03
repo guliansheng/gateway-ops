@@ -86,8 +86,6 @@ func dashboardSummary(c *gin.Context, d *Deps) {
 
 	stats := make([]dashboardChannelStat, 0, len(channels))
 	var totalBalance float64
-	var consumptionAmount float64
-	var matchedAccountCount int
 	var lowest *dashboardLowest
 	var activeCount, failedCount int
 
@@ -116,27 +114,6 @@ func dashboardSummary(c *gin.Context, d *Deps) {
 			}
 		}
 	}
-	consumption, err := d.Rates.ChannelConsumptionTotals(since)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, err)
-		return
-	}
-	recharges, err := d.Operations.ChannelRechargeTotals()
-	if err != nil {
-		fail(c, http.StatusInternalServerError, err)
-		return
-	}
-	cumulativeRechargeAmount := dashboardCumulativeRecharge(channels, recharges)
-	usage, err := d.Relay.ChannelUsageTotals(c.Request.Context(), channels, rangeName, since)
-	if err != nil {
-		fail(c, http.StatusInternalServerError, err)
-		return
-	}
-	for _, ch := range channels {
-		interval := usage[ch.ID]
-		consumptionAmount += channelAmounts(ch, interval, consumption[ch.ID], recharges[ch.ID]).ConsumptionAmount
-		matchedAccountCount += interval.MatchedAccountCount
-	}
 
 	recentChanges, err := d.Rates.ListChangesSince(since, 50)
 	if err != nil {
@@ -158,18 +135,10 @@ func dashboardSummary(c *gin.Context, d *Deps) {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
-	userChargeAmount, userChargeErr := dashboardUserChargeTotal(c.Request.Context(), d.Relay, relayStats, rangeName, since)
-	excludedCharges, excludedErr := d.Relay.ExcludedUserCharge(c.Request.Context(), rangeName, since)
-	if excludedErr != nil {
-		// 扣减金额读取失败时按已读到的部分扣减，并把合计标记为不完整。
-		userChargeErr = errors.Join(userChargeErr, excludedErr)
-		if d.Log != nil {
-			d.Log.Warn("dashboard excluded user charge failed", "err", excludedErr)
-		}
-	}
-	userChargeAmount = math.Max(0, userChargeAmount-excludedCharges.Total)
-	if userChargeErr != nil && d.Log != nil {
-		d.Log.Warn("dashboard relay user charge failed", "err", userChargeErr)
+	finance, financeSnapshot, err := dashboardStatistics(c.Request.Context(), d, channels, relayStats, rangeName, since)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err)
+		return
 	}
 	relayAdjustments, err := relayDashboardAdjustments(d)
 	if err != nil {
@@ -189,13 +158,14 @@ func dashboardSummary(c *gin.Context, d *Deps) {
 			"active_channels":             activeCount,
 			"failed_channels":             failedCount,
 			"total_balance":               totalBalance,
-			"cumulative_recharge_amount":  cumulativeRechargeAmount,
-			"consumption_amount":          consumptionAmount,
-			"user_charge_amount":          userChargeAmount,
-			"excluded_user_charge_amount": excludedCharges.Total,
-			"matched_account_count":       matchedAccountCount,
-			"user_charge_complete":        userChargeErr == nil,
-			"user_charge_breakdown":       dashboardUserChargeBreakdown(userChargeAmount, userChargeErr == nil, usage),
+			"cumulative_recharge_amount":  finance.CumulativeRechargeAmount,
+			"consumption_amount":          finance.ConsumptionAmount,
+			"user_charge_amount":          finance.UserChargeAmount,
+			"excluded_user_charge_amount": finance.ExcludedUserChargeAmount,
+			"matched_account_count":       finance.MatchedAccountCount,
+			"user_charge_complete":        finance.UserChargeComplete,
+			"user_charge_breakdown":       finance.UserChargeBreakdown,
+			"statistics_snapshot":         financeSnapshot,
 			"lowest_balance":              lowest,
 			"channels":                    stats,
 			"rate_change_count":           rateChangeCount,
@@ -206,6 +176,38 @@ func dashboardSummary(c *gin.Context, d *Deps) {
 			"recent_relay_adjustments":    relayAdjustments,
 		},
 	})
+}
+
+// Enabled production services use a single captured financial projection. The
+// legacy branch keeps embedders without snapshot wiring source-compatible.
+func dashboardStatistics(ctx context.Context, d *Deps, channels []storage.Channel, stations []relayDashboardStat, rangeName string, since time.Time) (channelstats.StatisticsSummary, *channelstats.Snapshot, error) {
+	if source, ok := channelStatisticsService(d).(channelStatisticsSnapshotReader); ok && source.SnapshotsEnabled() {
+		view, err := source.Snapshot(ctx, rangeName)
+		return view.Summary, &view, err
+	}
+	var summary channelstats.StatisticsSummary
+	consumption, err := d.Rates.ChannelConsumptionTotals(since)
+	if err != nil { return summary, nil, err }
+	recharges, err := d.Operations.ChannelRechargeTotals()
+	if err != nil { return summary, nil, err }
+	usage, err := d.Relay.ChannelUsageTotals(ctx, channels, rangeName, since)
+	if err != nil { return summary, nil, err }
+	summary.CumulativeRechargeAmount = dashboardCumulativeRecharge(channels, recharges)
+	for _, ch := range channels {
+		interval := usage[ch.ID]
+		summary.ConsumptionAmount += channelAmounts(ch, interval, consumption[ch.ID], recharges[ch.ID]).ConsumptionAmount
+		summary.MatchedAccountCount += interval.MatchedAccountCount
+	}
+	total, totalErr := dashboardUserChargeTotal(ctx, d.Relay, stations, rangeName, since)
+	excluded, excludedErr := d.Relay.ExcludedUserCharge(ctx, rangeName, since)
+	totalErr = errors.Join(totalErr, excludedErr)
+	if totalErr != nil && d.Log != nil { d.Log.Warn("dashboard user charge collection failed") }
+	summary.UserChargeAmount = math.Max(0, total-excluded.Total)
+	summary.ExcludedUserChargeAmount = excluded.Total
+	summary.UserChargeComplete = totalErr == nil
+	breakdown := dashboardUserChargeBreakdown(summary.UserChargeAmount, summary.UserChargeComplete, usage)
+	summary.UserChargeBreakdown = channelstats.UserChargeBreakdown{ChannelAmount:breakdown.ChannelAmount, ChannelComplete:breakdown.ChannelComplete, UnlinkedAmount:breakdown.UnlinkedAmount}
+	return summary, nil, nil
 }
 
 type relayUsageTotalReader interface {

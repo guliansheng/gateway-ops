@@ -29,7 +29,11 @@ import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import ChannelsPage from '/app/channels-page.tsx'
 import { RefreshProvider, useTriggerRefresh } from '/lib/refresh-context.tsx'
+import { channelStatisticsQuery } from '/lib/channel-statistics-query.ts'
 import '/app/globals.css'
+// Read-only inspection for original time/bounds and scope assertions; no store
+// behavior or widget is mocked/replaced by the acceptance harness.
+window.__channelStatisticsState = (range) => channelStatisticsQuery(range).getSnapshot()
 function Harness() {
   const refresh = useTriggerRefresh()
   return <main style={{padding:24}}><p style={{fontSize:12}}>MOCK-ONLY · 浏览器隔离验收（无真实上游 / 通知）</p><button onClick={refresh}>刷新测试数据</button><ChannelsPage /></main>
@@ -42,6 +46,7 @@ const assetErrors = []
 const pendingGates = new Set()
 const contexts = []
 const scenarios = []
+const clockedPages = new WeakSet()
 const cacheDir = await mkdtemp(resolve(tmpdir(), "gateway-ops-channel-business-vite-"))
 const server = await createServer({
   root, configFile: `${root}/vite.config.ts`, cacheDir,
@@ -142,8 +147,8 @@ const validRanges = new Set(["today", "24h", "7d", "30d", "all"])
 function makeScenario(channels = baseChannels, metrics = { today: todayMetrics }, extra = {}) {
   return {
     channels: structuredClone(channels), metrics: structuredClone(metrics),
-    generation: 1, channelsError: null, metricErrors: {}, metricGates: {},
-    postPlans: {}, results: {}, requests: [], posts: [], ...extra,
+    generation: 1, channelsError: null, metricErrors: {}, metricGates: {}, snapshotOverrides: {}, configurationKeys: {},
+    postPlans: {}, results: {}, requests: [], posts: [], statisticsActive: 0, statisticsMaxActive: 0, ...extra,
   }
 }
 function gate() {
@@ -175,6 +180,26 @@ function summaryFor(state, range) {
     ],
     recent_notification_logs: [], relay: [], recent_relay_adjustments: [],
   }
+}
+function statisticsFor(state, range) {
+  const summary = summaryFor(state, range)
+  const intervalEnd = range === "24h" ? Math.floor(now / 3600000) * 3600000 : now
+  const snapshot = {
+    range, configuration_key: state.configurationKeys[range] ?? `mock-site-config-${range}-1`,
+    range_start: range === "all" ? undefined : new Date(intervalEnd - (range === "today" ? 0 : range === "7d" ? 6 : range === "30d" ? 29 : 1) * 86400000).toISOString(),
+    range_end: new Date(intervalEnd).toISOString(), updated_at: new Date(now + state.generation * 1000).toISOString(),
+    collection_started_at: new Date(now).toISOString(), interval_kind: range === "24h" ? "closed_24h" : "calendar",
+    complete: true, stale: false, refreshing: false,
+    metrics: structuredClone(state.metrics[range] ?? []),
+    summary: {
+      consumption_amount: summary.consumption_amount, cumulative_recharge_amount: summary.cumulative_recharge_amount,
+      user_charge_amount: summary.user_charge_amount, excluded_user_charge_amount: summary.excluded_user_charge_amount,
+      matched_account_count: summary.matched_account_count, user_charge_complete: summary.user_charge_complete,
+      user_charge_breakdown: summary.user_charge_breakdown,
+    },
+    ...structuredClone(state.snapshotOverrides[range] ?? {}),
+  }
+  return snapshot
 }
 function countRequest(state, method, pathname, range) {
   return state.requests.filter((request) => request.method === method && request.pathname === pathname && (range == null || request.range === range)).length
@@ -217,15 +242,21 @@ async function mockAPI(route, state) {
     if (state.channelsError) return route.fulfill({ status: 503, json: { error: state.channelsError } })
     return route.fulfill({ json: { data: structuredClone(state.channels) } })
   }
-  if (url.pathname === "/api/channels/metrics") {
+  if (url.pathname === "/api/channels/statistics") {
     assert.ok(validRanges.has(record.range))
     const error = state.metricErrors[record.range]
-    const data = structuredClone(state.metrics[record.range] ?? [])
+    const data = statisticsFor(state, record.range)
     const held = state.metricGates[record.range]
     delete state.metricGates[record.range]
-    if (held) await held.wait
-    if (error) return route.fulfill({ status: 503, json: { error } })
-    return route.fulfill({ json: { data } })
+    state.statisticsActive++
+    state.statisticsMaxActive = Math.max(state.statisticsMaxActive, state.statisticsActive)
+    try {
+      if (held) await held.wait
+      if (error) return await route.fulfill({ status: 503, json: { error } })
+      return await route.fulfill({ json: { data } })
+    } finally {
+      state.statisticsActive--
+    }
   }
   if (["/api/channels/latency-trends", "/api/captcha-configs"].includes(url.pathname) || /^\/api\/channels\/\d+\/rates$/.test(url.pathname)) {
     return route.fulfill({ json: { data: [] } })
@@ -237,7 +268,7 @@ async function mockAPI(route, state) {
   return route.fulfill({ status: 501, json: { error: `Unexpected mocked endpoint: ${url.pathname}` } })
 }
 let browser
-async function openScenario(state) {
+async function openScenario(state, { clock = true } = {}) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, locale: "zh-CN", serviceWorkers: "block" })
   contexts.push(context)
   await context.route("**/*", async (route) => {
@@ -265,16 +296,45 @@ async function openScenario(state) {
   page.on("requestfailed", (request) => {
     if (["document", "script", "stylesheet"].includes(request.resourceType())) assetErrors.push(`${request.failure()?.errorText} ${request.url()}`)
   })
+  // Pause only wall-clock time: every test still renders the real ChannelsPage
+  // and runs real effects. Expensive layout checks cannot accidentally consume
+  // a 15-second poll or the unrelated 30-second global refresh.
+  if (clock) {
+    await page.clock.install({ time: new Date(now) })
+    await page.clock.pauseAt(new Date(now))
+    clockedPages.add(page)
+  }
   await page.goto(`${origin}/__channel-business-test__`)
+  await page.getByRole("heading", { name: "渠道管理", exact: true }).waitFor()
+  if (clock) {
+    // Initial mock GETs settle before advancing zero-delay notification effects.
+    await page.waitForFunction(() => !document.querySelector('button[aria-busy="true"]'))
+    await settle(page)
+  }
   return { context, page, business: page.getByRole("region", { name: "区间营业统计", exact: true }) }
 }
 async function settle(page) {
-  // Two render frames plus the zero-delay effect let assertions about the
-  // absence of an automatic POST observe a settled UI, not just a fast GET.
-  await page.evaluate(async () => {
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-    await new Promise((resolve) => setTimeout(resolve, 25))
-  })
+  // Clocked runs use bounded time rather than sleep/rAF (both freeze under the
+  // clock). An async evaluate lets React finish publishing network responses.
+  await page.evaluate(async () => { for (let i = 0; i < 5; i++) await Promise.resolve() })
+  if (clockedPages.has(page)) {
+    await page.clock.runFor(100)
+    await page.evaluate(async () => { for (let i = 0; i < 5; i++) await Promise.resolve() })
+  } else {
+    await page.evaluate(async () => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    })
+  }
+}
+async function settleStatistics(page) {
+  await page.waitForFunction(() => !document.querySelector('button[aria-busy="true"]'))
+  await settle(page)
+}
+async function refreshScenario(page, { pending = false } = {}) {
+  await page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
+  if (pending) await settle(page)
+  else await settleStatistics(page)
 }
 async function amount(locator, expected) {
   const text = (await locator.innerText()).trim()
@@ -282,6 +342,8 @@ async function amount(locator, expected) {
   assert.ok(Math.abs(Number(text.replace(/[¥,]/g, "")) - expected) < 1e-8, `${text} must represent ${expected}`)
 }
 function profit(business, id) { return business.getByTestId(`channel-profit-${id}`) }
+function kpi(page, label) { return page.locator('[data-slot="card"]').filter({ has: page.getByText(label, { exact: true }) }).first() }
+function channelCard(page, name) { return page.locator('[data-slot="card"]').filter({ has: page.getByText(name, { exact: true }) }).last() }
 function row(business, id) { return business.locator(`li[data-channel-id="${id}"]`) }
 async function rowIDs(business) {
   return business.locator("li[data-channel-id]").evaluateAll((items) => items.map((item) => Number(item.dataset.channelId)))
@@ -301,7 +363,7 @@ async function compactUI(business) {
 }
 async function silentCheck(business) {
   await compactUI(business)
-  assert.equal(await business.getByRole("status").count(), 0, "notification checking/success does not render a status")
+  assert.doesNotMatch((await business.getByRole("status").allTextContents()).join(" "), /通知检查|正在核算|检查成功|发送成功/, "notification checking/success remains silent")
   assert.equal(await business.getByRole("alert").count(), 0)
   assert.equal(await business.getByRole("button", { name: "重试", exact: true }).count(), 0)
 }
@@ -441,6 +503,7 @@ async function selectRange(page, label) {
   const group = page.getByRole("group", { name: "渠道统计时间范围", exact: true })
   await group.getByRole("button", { name: label, exact: true }).click()
   assert.equal(await group.getByRole("button", { name: label, exact: true }).getAttribute("aria-pressed"), "true")
+  await settle(page)
 }
 async function closeScenario(context) {
   await context.close()
@@ -505,7 +568,7 @@ try {
   await compactUI(business)
   assert.equal(countRequest(state, "GET", "/api/dashboard/summary", "today"), 1)
   assert.equal(countRequest(state, "GET", "/api/channels"), 1)
-  assert.equal(countRequest(state, "GET", "/api/channels/metrics", "today"), 1)
+  assert.equal(countRequest(state, "GET", "/api/channels/statistics", "today"), 1)
   assert.equal(countPosts(state), 1, "StrictMode must not duplicate the automatic profit check")
   assert.deepEqual(state.posts[0].body, { range: "today" })
   assert.equal(state.posts[0].rawBody, JSON.stringify({ range: "today" }))
@@ -544,7 +607,10 @@ try {
   await screenshot(page, "channel-business-notification-error.png")
   console.log("PASS: three equal desktop cards; title/padding/fonts/dividers/dots/profit badges match activity cards; subtitle sorting, wrapped names and independent scrolling have no overflow")
 
+  const failedRetryResponse = page.waitForResponse((response) => isResponse(response, "POST", "/api/channels/profit-alerts/check", "today"))
   await business.getByRole("button", { name: "重试", exact: true }).click()
+  await settle(page)
+  await failedRetryResponse
   await business.getByRole("alert").filter({ hasText: "1 个渠道通知处理失败" }).waitFor()
   assert.equal(countPosts(state), 2, "a dispatch failure remains retryable")
   await compactUI(business)
@@ -552,8 +618,8 @@ try {
   state.postPlans.today[0].gate = retryGate
   const retryRequest = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/channels/profit-alerts/check")
   await business.getByRole("button", { name: "重试", exact: true }).click()
-  await retryRequest
   await settle(page)
+  await retryRequest
   assert.equal(countPosts(state), 3)
   await silentCheck(business)
   // A sort change during an in-flight check neither restarts/cancels the
@@ -617,16 +683,16 @@ try {
   const refreshGate = gate()
   state.metricGates.today = refreshGate
   await page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
-  await business.getByRole("status").filter({ hasText: "正在刷新，暂显示上次统计" }).waitFor()
   await settle(page)
+  assert.equal(await business.getByRole("status").count(), 0, "business panel omits the duplicate background status")
   assert.equal(countPosts(state), 3, "no new notification check runs with stale metrics during refresh")
   await amount(profit(business, 2), -20)
   await assertSortLabel(business, "consumption_asc")
   await compactUI(business)
   const refreshedPost = page.waitForResponse((response) => isResponse(response, "POST", "/api/channels/profit-alerts/check", "today"))
   refreshGate.release()
+  await settleStatistics(page)
   await refreshedPost
-  await business.getByRole("status").waitFor({ state: "detached" })
   await amount(profit(business, 1), 150)
   await amount(profit(business, 2), -70)
   assert.match(await row(business, 2).innerText(), /刷新后的亏损渠道/)
@@ -637,7 +703,7 @@ try {
   await changes.getByText("today · 倍率组 2", { exact: true }).waitFor()
   assert.match(await groups.innerText(), /today · 新增分组 2/)
   assert.equal(countRequest(state, "GET", "/api/channels"), 2)
-  assert.equal(countRequest(state, "GET", "/api/channels/metrics", "today"), 2)
+  assert.equal(countRequest(state, "GET", "/api/channels/statistics", "today"), 2)
   assert.equal(countRequest(state, "GET", "/api/dashboard/summary", "today"), 2)
   assert.equal(countPosts(state), 4)
   await silentCheck(business)
@@ -656,16 +722,13 @@ try {
   assert.equal(await business.getByRole("button", { name: "重试", exact: true }).count(), 0, "a GET failure cannot be retried by POST")
   await screenshot(page, "channel-business-get-error.png")
   delete state.metricErrors.today
-  const recoveredPost = page.waitForResponse((response) => isResponse(response, "POST", "/api/channels/profit-alerts/check", "today"))
-  await page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
-  await recoveredPost
+  await refreshScenario(page)
   await business.getByRole("alert").waitFor({ state: "detached" })
-  await settle(page)
   await silentCheck(business)
   await assertSortLabel(business, "consumption_asc")
   await assertOrder(business, [4, 9, 1, 12, 2, 11, ...unavailableIDs])
-  assert.equal(countPosts(state), 5)
-  console.log("PASS: failed metrics refresh retains explicitly stale rows and the sort, forbids POST/notification retry, and recovers on global refresh")
+  assert.equal(countPosts(state), 4, "recovery of the same completed snapshot reuses its successful check")
+  console.log("PASS: failed metrics refresh retains explicitly stale rows and the sort, forbids POST/notification retry, and recovers without rechecking the same snapshot")
 
   const sevenMetricsGate = gate()
   const sevenPostGate = gate()
@@ -682,6 +745,7 @@ try {
   assert.equal(countPosts(state, "7d"), 0, "new-range metrics must finish before POST")
   const sevenPostRequest = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/channels/profit-alerts/check" && request.postDataJSON().range === "7d")
   sevenMetricsGate.release()
+  await settleStatistics(page)
   await sevenPostRequest
   await business.getByText("加载中…", { exact: true }).waitFor({ state: "detached" })
   await settle(page)
@@ -689,17 +753,18 @@ try {
   await amount(profit(business, 2), 35)
   await assertOrder(business, [2, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12], "consumption-ascending survives the range remount; unavailable IDs stay last")
   await silentCheck(business)
-  assert.equal(countRequest(state, "GET", "/api/channels/metrics", "7d"), 1)
+  assert.equal(countRequest(state, "GET", "/api/channels/statistics", "7d"), 1)
   assert.equal(countRequest(state, "GET", "/api/dashboard/summary", "7d"), 1)
   await selectSort(page, business, state, "profit_desc")
   await assertOrder(business, [2, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12])
-  await selectRange(page, "24 小时")
+  await selectRange(page, "最近整点 24 小时")
   await profit(business, 1).getByText("¥11.00", { exact: true }).waitFor()
   const latePostResponse = page.waitForResponse((response) => isResponse(response, "POST", "/api/channels/profit-alerts/check", "7d"))
   sevenPostGate.release()
   await latePostResponse
   await settle(page)
-  assert.equal(await business.getByText("24 小时", { exact: true }).count(), 1, "subtitle is the current range only")
+  assert.equal(await business.getByText("最近整点 24 小时", { exact: true }).count(), 1, "subtitle is the current range only")
+  assert.equal(await business.getByRole("status").count(), 0, "fresh business statistics do not repeat interval or capture details")
   assert.doesNotMatch(await business.innerText(), /模拟旧7天通知检查失败|通知检查失败/)
   await assertSortLabel(business, "profit_desc")
   await assertOrder(business, [12, 11, 9, 8, 7, 6, 5, 4, 2, 1, 10], "new range keeps profit-descending, while invalid multiplier remains unavailable")
@@ -720,7 +785,7 @@ try {
   assert.equal(await business.locator("li[data-channel-id]").count(), 0)
   assert.equal(await business.getByRole("button", { name: "重试", exact: true }).count(), 0)
   assert.equal(await business.getByText("暂无启用监控的渠道", { exact: true }).count(), 0, "GET failure is not an empty success")
-  const lateMetricsResponse = page.waitForResponse((response) => isResponse(response, "GET", "/api/channels/metrics", "all"))
+  const lateMetricsResponse = page.waitForResponse((response) => isResponse(response, "GET", "/api/channels/statistics", "all"))
   allMetricsGate.release()
   await lateMetricsResponse
   await settle(page)
@@ -729,7 +794,7 @@ try {
   assert.equal(await business.locator("li").count(), 0, "late old-range GET cannot restore its negative rows")
   assert.equal(countPosts(state, "all"), 0, "cancelled-range GET must not cause a POST")
   assert.equal(countPosts(state, "30d"), 0, "failed new-range GET must not cause a POST")
-  assert.equal(countPosts(state), 6)
+  assert.equal(countPosts(state), 5)
   await selectSort(page, business, state, "revenue_desc")
   assert.equal(await business.locator("li[data-channel-id]").count(), 0, "sort during failed GET cannot synthesize rows or trigger POST")
   assert.match(await business.getByRole("alert").innerText(), /模拟30天统计读取失败/)
@@ -757,7 +822,7 @@ try {
   assert.equal(countPosts(pausedState), 0, "paused/unspecified losses plus unavailable raw losses produce no automatic check candidates")
   await silentCheck(paused.business)
   await screenshot(paused.page, "channel-business-paused-only.png")
-  await selectRange(paused.page, "24 小时")
+  await selectRange(paused.page, "最近整点 24 小时")
   await paused.business.getByText("统计缺失", { exact: false }).first().waitFor()
   assert.equal(await paused.business.getByText("暂不可核算", { exact: true }).count(), 6)
   assert.equal(await paused.business.locator("li[data-negative='true']").count(), 0)
@@ -780,9 +845,8 @@ try {
   pausedState.channels.find((item) => item.id === 3).monitor_enabled = true
   pausedState.metrics.all = [metric(1, 0, 10000), metric(3, 10, 60)]
   const newlyEnabledPost = paused.page.waitForResponse((response) => isResponse(response, "POST", "/api/channels/profit-alerts/check", "all"))
-  await paused.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
+  await refreshScenario(paused.page)
   await newlyEnabledPost
-  await settle(paused.page)
   assert.equal(await row(paused.business, 1).count(), 0)
   await amount(profit(paused.business, 3), -50)
   assert.equal(await paused.business.getByText("1 个亏损", { exact: true }).count(), 1)
@@ -805,7 +869,7 @@ try {
   assert.equal(countPosts(channelErrorState), 0, "negative metrics alone cannot trigger POST without a successful channel GET")
   channelErrorState.channelsError = null
   const channelRecoveryPost = channelError.page.waitForResponse((response) => isResponse(response, "POST", "/api/channels/profit-alerts/check", "today"))
-  await channelError.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
+  await refreshScenario(channelError.page)
   await channelRecoveryPost
   await channelError.business.getByRole("alert").waitFor({ state: "detached" })
   await settle(channelError.page)
@@ -843,6 +907,151 @@ try {
   assert.equal(countPosts(disabledState), 0, "no explicitly true monitor flag means no rows/counts/POST despite real raw losses")
   await silentCheck(disabled.business)
   await closeScenario(disabled.context)
+  const snapshotState = makeScenario([channel(1, "快照验收渠道")], { today: [metric(1, 80, 100)] }, {
+    snapshotOverrides: { today: { stale: true, refreshing: true, collection_issue: "collecting", summary: { consumption_amount: 120, cumulative_recharge_amount: 500, user_charge_amount: 111, excluded_user_charge_amount: 0, matched_account_count: 1, user_charge_complete: true, user_charge_breakdown: { channel_amount: 80, channel_complete: true, unlinked_amount: 31 } } } },
+  })
+  const saved = await openScenario(snapshotState)
+  await amount(profit(saved.business, 1), -20)
+  const snapshotStatus = saved.page.getByRole("status").filter({ hasText: "历史统计 · 后台更新中" })
+  await snapshotStatus.waitFor()
+  assert.doesNotMatch(await saved.business.innerText(), /统计区间|采集完成|逐站采集，非同秒切片/, "business panel omits duplicate range/capture details")
+  await settle(saved.page)
+  assert.equal(countPosts(snapshotState), 0, "restored historical losses never start a notification POST")
+  assert.equal(countRequest(snapshotState, "GET", "/api/channels/statistics", "today"), 1, "all three financial widgets share one snapshot request")
+  assert.equal(countRequest(snapshotState, "GET", "/api/channels/metrics"), 0, "compatibility metrics endpoint is not independently collected")
+  assert.match(await kpi(saved.page, "今日用户扣费").innerText(), /\$111/, "KPI uses the shared snapshot summary")
+  assert.match(await channelCard(saved.page, "快照验收渠道").innerText(), /区间用户扣费\s*\$80/, "channel card uses the same snapshot metrics")
+
+  snapshotState.snapshotOverrides.today = { complete: false, stale: false, refreshing: false, collection_issue: "upstream_error", metrics: [], updated_at: undefined, range_end: new Date(now + 60000).toISOString() }
+  await saved.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
+  await amount(profit(saved.business, 1), -20)
+  await saved.page.getByRole("status").filter({ hasText: "历史统计 · 后台采集暂不可用" }).waitFor()
+  assert.doesNotMatch(await saved.business.innerText(), /统计区间|采集完成|逐站采集，非同秒切片/, "partial response still omits duplicate interval details")
+  assert.equal(countPosts(snapshotState), 0, "incomplete response retaining a loss cannot POST")
+  assert.match(await kpi(saved.page, "今日用户扣费").innerText(), /\$111/)
+  assert.match(await channelCard(saved.page, "快照验收渠道").innerText(), /区间用户扣费\s*\$80/)
+
+  snapshotState.configurationKeys.today = "changed-site-or-configuration"
+  snapshotState.snapshotOverrides.today = { complete: false, refreshing: true, collection_issue: "collecting", metrics: [metric(1, 0, 0)], updated_at: undefined, summary: { consumption_amount: 0, cumulative_recharge_amount: 0, user_charge_amount: 0, excluded_user_charge_amount: 0, matched_account_count: 0, user_charge_complete: false, user_charge_breakdown: { channel_amount: 0, channel_complete: false, unlinked_amount: null } } }
+  await saved.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
+  await saved.business.getByText("统计暂不可用", { exact: true }).waitFor()
+  assert.equal(await saved.business.locator("li[data-channel-id]").count(), 0, "a changed site/configuration cannot retain previous financial rows")
+  const coldKpi = kpi(saved.page, "今日用户扣费")
+  assert.match(await coldKpi.innerText(), /—/)
+  assert.doesNotMatch(await coldKpi.innerText(), /[¥$]/, "cold summary zero is not displayed as a completed monetary value")
+  const coldCard = channelCard(saved.page, "快照验收渠道")
+  assert.match(await coldCard.innerText(), /区间用户扣费\s*—/)
+  assert.equal(countPosts(snapshotState), 0)
+
+  snapshotState.snapshotOverrides.today = {}
+  snapshotState.generation = 5
+  const freshPost = saved.page.waitForResponse((response) => isResponse(response, "POST", "/api/channels/profit-alerts/check", "today"))
+  await refreshScenario(saved.page)
+  await freshPost
+  await amount(profit(saved.business, 1), -20)
+  assert.equal(countPosts(snapshotState), 1, "only a new current complete fresh snapshot can initiate the mocked check")
+  assert.equal(await saved.page.getByRole("status").count(), 0, "fresh snapshot needs no historical-state message")
+  snapshotState.metricErrors.today = "模拟快照网络失败"
+  await saved.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
+  await saved.business.getByRole("alert").filter({ hasText: "模拟快照网络失败" }).waitFor()
+  await amount(profit(saved.business, 1), -20)
+  await saved.page.getByRole("status").filter({ hasText: "历史统计 · 后台读取失败，保留上次数据" }).waitFor()
+  assert.equal(countPosts(snapshotState), 1)
+
+  delete snapshotState.metricErrors.today
+  snapshotState.configurationKeys.today = "next-calendar-day-token"
+  snapshotState.snapshotOverrides.today = { complete: false, metrics: [], updated_at: undefined, range_start: new Date(now + 86400000).toISOString(), range_end: new Date(now + 86400000).toISOString(), refreshing: false, collection_issue: "collecting" }
+  await saved.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
+  await saved.page.getByRole("status").filter({ hasText: "统计暂不可用" }).waitFor()
+  assert.equal(await saved.business.locator("li[data-channel-id]").count(), 0, "new calendar-window token clears the previous day's snapshot")
+  assert.equal(countPosts(snapshotState), 1)
+  await closeScenario(saved.context)
+  console.log("PASS: shared snapshot request, restored historical loss safety, partial/error amount-and-time retention, cold unknown values, site/configuration/calendar isolation and fresh-only POST")
+
+  // The production page, shared store and all three real consumers run under a
+  // deterministic browser clock. Advancing layout/effects does not wait 15s.
+  const pollingState = makeScenario([channel(1, "自动快照渠道")], { today: [metric(1, 10, 20)] }, {
+    results: { today: { range: "today", checked_count: 1, negative_count: 1, skipped_count: 0, dispatch_error_count: 0 } },
+    postPlans: { today: [{ error: "MOCK-ONLY: 首次检查失败" }, {}, {}] },
+  })
+  const polling = await openScenario(pollingState, { clock: true })
+  await polling.page.waitForFunction(() => {
+    const state = window.__channelStatisticsState("today")
+    return state.data?.complete === true && !state.reading
+  })
+  await settle(polling.page)
+  await polling.business.getByRole("alert").filter({ hasText: "MOCK-ONLY: 首次检查失败" }).waitFor()
+  assert.equal(countRequest(pollingState, "GET", "/api/channels/statistics", "today"), 1)
+  assert.equal(countPosts(pollingState), 1, "fresh initial snapshot starts one real-page mocked check")
+  await polling.page.getByRole("button", { name: "重试", exact: true }).click()
+  await settle(polling.page)
+  await polling.business.getByRole("alert").waitFor({ state: "detached" })
+  assert.equal(countPosts(pollingState), 2, "explicit retry clears one failed result and succeeds")
+  const originalSnapshot = await polling.page.evaluate(() => window.__channelStatisticsState("today").data)
+
+  const periodicRead = polling.page.waitForResponse((response) => isResponse(response, "GET", "/api/channels/statistics", "today"))
+  await polling.page.clock.runFor(15_000)
+  await periodicRead
+  await settle(polling.page)
+  assert.equal(countRequest(pollingState, "GET", "/api/channels/statistics", "today"), 2, "visible page automatically reads after 15 seconds")
+  assert.equal(countPosts(pollingState), 2, "same configuration/range/capture does not check profit again after the explicit retry")
+  assert.equal(pollingState.statisticsMaxActive, 1, "shared widgets never make concurrent statistics GETs")
+
+  const sameManualRead = polling.page.waitForResponse((response) => isResponse(response, "GET", "/api/channels/statistics", "today"))
+  await polling.page.getByRole("button", { name: "刷新统计", exact: true }).click()
+  await sameManualRead
+  await settle(polling.page)
+  assert.equal(countRequest(pollingState, "GET", "/api/channels/statistics", "today"), 3, "manual refresh reads a shared snapshot")
+  assert.equal(countPosts(pollingState), 2, "manual refresh of the same snapshot does not repeat its check")
+
+  const retained = await polling.page.evaluate(() => window.__channelStatisticsState("today").data)
+  assert.equal(retained.updated_at, originalSnapshot.updated_at)
+  assert.deepEqual(retained.metrics, originalSnapshot.metrics, "same-snapshot polling leaves its amounts untouched")
+
+  pollingState.generation = 2
+  pollingState.metrics.today = [metric(1, 12, 20)]
+  const newerSnapshotRead = polling.page.waitForResponse((response) => isResponse(response, "GET", "/api/channels/statistics", "today"))
+  await polling.page.clock.runFor(15_000)
+  await newerSnapshotRead
+  await settle(polling.page)
+  assert.equal(countPosts(pollingState), 3, "new complete capture timestamp starts exactly one check")
+  await amount(profit(polling.business, 1), -8)
+  assert.match(await channelCard(polling.page, "自动快照渠道").innerText(), /区间用户扣费\s*\$12/, "new complete snapshot automatically replaces displayed card money")
+  const updatedSnapshot = await polling.page.evaluate(() => window.__channelStatisticsState("today").data)
+  assert.notEqual(updatedSnapshot.updated_at, originalSnapshot.updated_at)
+  await polling.page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true })
+    document.dispatchEvent(new Event("visibilitychange"))
+  })
+  await polling.page.clock.runFor(45_000)
+  assert.equal(countRequest(pollingState, "GET", "/api/channels/statistics", "today"), 4, "hidden tab pauses automatic polling")
+  const resumedRead = polling.page.waitForResponse((response) => isResponse(response, "GET", "/api/channels/statistics", "today"))
+  await polling.page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: false })
+    document.dispatchEvent(new Event("visibilitychange"))
+  })
+  await resumedRead
+  await settle(polling.page)
+  assert.equal(countRequest(pollingState, "GET", "/api/channels/statistics", "today"), 5, "visibility restoration reads immediately")
+  assert.equal(countPosts(pollingState), 3, "visibility resumption keeps snapshot-specific notification dedupe")
+
+  const slowRead = gate()
+  pollingState.metricGates.today = slowRead
+  const pendingRead = polling.page.waitForRequest((request) => request.method() === "GET" && new URL(request.url()).pathname === "/api/channels/statistics" && new URL(request.url()).searchParams.get("range") === "today")
+  await polling.page.getByRole("button", { name: "刷新统计", exact: true }).click()
+  await pendingRead
+  await polling.page.waitForFunction(() => document.querySelector('button[aria-busy="true"]'))
+  assert.equal(await polling.page.getByRole("button", { name: "刷新统计", exact: true }).isDisabled(), true)
+  await polling.page.clock.runFor(60_000)
+  assert.equal(countRequest(pollingState, "GET", "/api/channels/statistics", "today"), 6, "a slow request suppresses polling and cannot overlap itself")
+  assert.equal(pollingState.statisticsMaxActive, 1)
+  slowRead.release()
+  await settleStatistics(polling.page)
+  assert.equal(pollingState.statisticsActive, 0)
+  assert.equal(countPosts(pollingState), 3, "a failed check is neither repeated by polling nor retried automatically")
+  await closeScenario(polling.context)
+  console.log("PASS: actual ChannelsPage 15s polling, shared/manual/slow GET dedupe, hidden pause/immediate resume, same-snapshot POST suppression, new-snapshot POST and explicit failed-check retry")
+
   assert.deepEqual(unexpectedRequests, [], "only explicitly mocked APIs and local Vite assets were requested")
   assert.deepEqual(runtimeErrors, [], "no browser runtime errors")
   assert.deepEqual(assetErrors, [], "the isolated Vite entry and its modules/styles load successfully")

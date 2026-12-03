@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { apiFetch } from "@/lib/api"
 import { useRefreshTick } from "@/lib/refresh-context"
 import { QueryResponseCache } from "@/lib/query-response-cache"
@@ -9,6 +9,7 @@ import type {
   CaptchaConfig,
   Channel,
   ChannelMetric,
+  ChannelStatisticsSnapshot,
   ChannelLatencyTrend,
   DashboardSummary,
   UnlinkedAccountsResult,
@@ -33,6 +34,8 @@ import type {
   OperationLinkStation,
   OperationSummary,
 } from "@/lib/api-types"
+import { channelStatisticsDisplayMetrics } from "@/lib/channel-statistics"
+import { channelStatisticsQuery } from "@/lib/channel-statistics-query"
 
 export interface QueryState<T> {
   data: T | null
@@ -196,8 +199,48 @@ export function useChannels() {
   return useApi<Channel[]>("/channels")
 }
 
+export interface ChannelStatisticsQueryState extends QueryState<ChannelStatisticsSnapshot> {
+  /** The local GET is in flight; backend collection may continue after it ends. */
+  reading: boolean
+  /** The compatibility metric projection, only present for a completed response. */
+  metrics: ChannelMetric[]
+}
+
+export function useChannelStatistics(range: RelayUsageRange = "today"): ChannelStatisticsQueryState {
+  const query = channelStatisticsQuery(range)
+  const state = useSyncExternalStore(query.subscribe, query.getSnapshot, query.getSnapshot)
+  const globalTick = useRefreshTick()
+  useEffect(() => query.refreshForTick(globalTick), [query, globalTick])
+
+  const snapshot = useMemo(() => state.data
+    ? {
+        ...state.data,
+        stale: state.data.stale || state.error != null,
+        refreshing: state.reading || state.data.refreshing,
+      }
+    : null, [state.data, state.error, state.reading])
+  return {
+    data: snapshot,
+    loading: state.loading && snapshot == null,
+    refreshing: state.reading || (snapshot?.refreshing ?? false),
+    reading: state.reading,
+    error: state.error,
+    refetch: query.read,
+    metrics: channelStatisticsDisplayMetrics(snapshot),
+  }
+}
+
+/** Backwards-compatible projection; all financial consumers share the statistics URL. */
 export function useChannelMetrics(range: RelayUsageRange = "today") {
-  return useApi<ChannelMetric[]>(`/channels/metrics?range=${range}`)
+  const statistics = useChannelStatistics(range)
+  return {
+    data: statistics.metrics.length > 0 || statistics.data?.complete ? statistics.metrics : null,
+    loading: statistics.loading,
+    refreshing: statistics.refreshing,
+    error: statistics.error,
+    refetch: statistics.refetch,
+    snapshot: statistics.data,
+  }
 }
 
 export function useChannelLatencyTrends(limit = 60) {

@@ -1,12 +1,12 @@
 import { memo, useEffect, useState } from "react"
-import { Clock3, LayoutList, Save } from "lucide-react"
+import { Clock3, LayoutList, RefreshCw, Save } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
-import { useSyncSettings } from "@/lib/queries"
+import { useChannelStatistics, useSyncSettings } from "@/lib/queries"
 import { apiFetch } from "@/lib/api"
 import { ChannelCards } from "@/components/monitor/channel-cards"
 import { KpiRow } from "@/components/monitor/kpi-row"
@@ -28,7 +28,7 @@ function rateIntervalLabel(value: number) {
 }
 const ranges: { value: RelayUsageRange; label: string }[] = [
   { value: "today", label: "今天" },
-  { value: "24h", label: "24 小时" },
+  { value: "24h", label: "最近整点 24 小时" },
   { value: "7d", label: "7 天" },
   { value: "30d", label: "30 天" },
   { value: "all", label: "全部" },
@@ -49,6 +49,7 @@ export default function ChannelsPage() {
   const [rateInterval, setRateInterval] = useState(60)
   const [saving, setSaving] = useState(false)
   const [range, setRange] = useState<RelayUsageRange>("today")
+  const statistics = useChannelStatistics(range)
 
   useEffect(() => {
     if (!settings.data) return
@@ -94,12 +95,17 @@ export default function ChannelsPage() {
           <h1 className="flex items-center gap-2 text-xl font-bold text-foreground"><LayoutList className="size-5 text-brand" />{"渠道管理"}</h1>
           <p className="mt-1 text-xs text-muted-foreground">{"默认按最近分组倍率变动排序，可切换按余额正序 / 倒序，管理监控状态、账号、余额与同步任务。"}</p>
         </div>
-        <div className="inline-flex rounded-md border border-border bg-muted/30 p-0.5" role="group" aria-label="渠道统计时间范围">
-          {ranges.map((item) => (
-            <button key={item.value} type="button" aria-pressed={range === item.value} onClick={() => setRange(item.value)} className={cn("h-11 rounded px-3 text-xs transition-colors sm:h-8", range === item.value ? "bg-background font-medium text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground")}>
-              {item.label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-md border border-border bg-muted/30 p-0.5" role="group" aria-label="渠道统计时间范围">
+            {ranges.map((item) => (
+              <button key={item.value} type="button" aria-pressed={range === item.value} onClick={() => setRange(item.value)} className={cn("h-11 rounded px-3 text-xs transition-colors sm:h-8", range === item.value ? "bg-background font-medium text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground")}>
+                {item.label}
+              </button>
+            ))}
+          </div>
+          <Button variant="outline" size="sm" className="h-11 gap-1.5 sm:h-9" disabled={statistics.reading} aria-busy={statistics.reading} onClick={() => void statistics.refetch().catch(() => {})}>
+            <RefreshCw className={cn("size-3.5", statistics.reading && "animate-spin")} />{"刷新统计"}
+          </Button>
         </div>
       </header>
 

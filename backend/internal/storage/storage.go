@@ -106,6 +106,7 @@ func AutoMigrate(db *gorm.DB) error {
 	}
 	if err := db.AutoMigrate(
 		&Channel{},
+		&ChannelStatisticsSnapshot{},
 		&ChannelAccount{},
 		&AuthSession{},
 		&CaptchaConfig{},

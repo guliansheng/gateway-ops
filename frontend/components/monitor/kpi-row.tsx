@@ -7,9 +7,10 @@ import { Card } from "@/components/ui/card"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { cn } from "@/lib/utils"
-import { useDashboardSummary, useUnlinkedAccounts } from "@/lib/queries"
-import type { DashboardSummary, RelayUsageRange } from "@/lib/api-types"
+import { useDashboardSummary, useUnlinkedAccounts, useChannelStatistics } from "@/lib/queries"
+import type { ChannelStatisticsSnapshot, RelayUsageRange } from "@/lib/api-types"
 import { cny, money } from "@/lib/format"
+import { channelStatisticsStatus } from "@/lib/channel-statistics"
 import type { LucideIcon } from "lucide-react"
 import type { ReactNode } from "react"
 
@@ -22,14 +23,15 @@ interface Kpi {
   footer: ReactNode
 }
 
-function UserChargeDetails({ data, rangeLabel, loading, onOpenUnlinked }: { data: DashboardSummary | null; rangeLabel: string; loading: boolean; onOpenUnlinked: () => void }) {
-  const breakdown = data?.user_charge_breakdown
+function UserChargeDetails({ snapshot, rangeLabel, loading, onOpenUnlinked }: { snapshot: ChannelStatisticsSnapshot | null; rangeLabel: string; loading: boolean; onOpenUnlinked: () => void }) {
+  const summary = snapshot?.complete ? snapshot.summary : null
+  const breakdown = summary?.user_charge_breakdown
 
   return (
     <Tooltip delayDuration={150}>
       <TooltipTrigger asChild>
         <button type="button" className="inline-flex items-center gap-1.5 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={`查看${rangeLabel}用户扣费明细`}>
-          {money(data?.user_charge_amount ?? 0, { precise: true })}
+          {summary ? money(summary.user_charge_amount, { precise: true }) : "—"}
           <Info className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         </button>
       </TooltipTrigger>
@@ -46,7 +48,7 @@ function UserChargeDetails({ data, rangeLabel, loading, onOpenUnlinked }: { data
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-3">
-                  <dt className="text-muted-foreground">未关联渠道账号扣费</dt>
+                  <dt className="text-muted-foreground">未分配扣费差额</dt>
                   <dd className={cn("flex items-center gap-2 font-mono tabular-nums", breakdown.unlinked_amount == null && "text-warning")}>
                     <span>{breakdown.unlinked_amount == null ? "暂不可用" : money(breakdown.unlinked_amount, { precise: true })}</span>
                     <Button type="button" variant="outline" size="sm" className="h-6 gap-1 px-2 text-[11px] font-sans" onClick={onOpenUnlinked}>
@@ -57,14 +59,14 @@ function UserChargeDetails({ data, rangeLabel, loading, onOpenUnlinked }: { data
                 </div>
                 <div className="flex items-center justify-between gap-3 border-t border-border pt-2 font-semibold">
                   <dt>用户扣费合计</dt>
-                  <dd className={cn("font-mono tabular-nums", !data?.user_charge_complete && "text-warning")}>{money(data?.user_charge_amount, { precise: true })}{!data?.user_charge_complete && "（部分）"}</dd>
+                  <dd className={cn("font-mono tabular-nums", !summary?.user_charge_complete && "text-warning")}>{summary ? money(summary.user_charge_amount, { precise: true }) : "—"}{summary && !summary.user_charge_complete && "（部分）"}</dd>
                 </div>
               </dl>
-              {data && data.excluded_user_charge_amount > 0 ? (
-                <p className="text-xs leading-5 text-muted-foreground">已从合计中剔除“不计入用户扣费统计”的账号扣费 {money(data.excluded_user_charge_amount, { precise: true })}，这些账号的原始扣费仍保留在明细里。</p>
+              {summary && summary.excluded_user_charge_amount > 0 ? (
+                <p className="text-xs leading-5 text-muted-foreground">已从合计中剔除“不计入用户扣费统计”的账号扣费 {money(summary.excluded_user_charge_amount, { precise: true })}，这些账号的原始扣费仍保留在明细里。</p>
               ) : null}
               {breakdown.unlinked_amount == null && <p className="text-warning">统计尚不完整或正在更新，暂无法准确拆分未关联扣费。</p>}
-              <p className="text-muted-foreground">按当前渠道关联拆分；未关联扣费为合计减去渠道扣费，含临时、福利账号，不计入渠道消耗。</p>
+              <p className="text-muted-foreground">差额为全站合计减去已关联渠道扣费，含未关联账号；日历区间还包含账号与全站先后采集期间新增的用量，不能视为同一时刻的精确拆分。账号明细单独查询，金额可能与快照不同。</p>
             </>
           ) : <p className="text-muted-foreground">{loading ? "正在读取扣费明细…" : "暂无法读取扣费明细"}</p>}
         </div>
@@ -76,6 +78,7 @@ function UserChargeDetails({ data, rangeLabel, loading, onOpenUnlinked }: { data
 function UnlinkedAccountsDialog({ open, onOpenChange, range, rangeLabel }: { open: boolean; onOpenChange: (open: boolean) => void; range: RelayUsageRange; rangeLabel: string }) {
   const query = useUnlinkedAccounts(open ? range : null)
   const data = query.data
+  const detailRangeLabel = range === "24h" ? "当前查询" : rangeLabel
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -83,7 +86,7 @@ function UnlinkedAccountsDialog({ open, onOpenChange, range, rangeLabel }: { ope
         <DialogHeader className="shrink-0 border-b border-border px-4 py-4 text-left sm:px-6">
           <DialogTitle>未关联渠道账号扣费明细</DialogTitle>
           <DialogDescription>
-            {rangeLabel}内没有归属到任何监控渠道的中转站账号，与首页“未关联渠道账号扣费”使用同一套关联规则。
+            {range === "24h" ? "此处按上游日期接口单独查询当前账号明细，与首页最近整点 24 小时快照的起止时间不同。" : `此处单独查询${detailRangeLabel}内没有归属到任何监控渠道的中转站账号。`}采集时间可能与上次完成快照不同，金额不保证完全一致。
           </DialogDescription>
         </DialogHeader>
         <DialogBody className="px-4 py-4 sm:px-6">
@@ -96,7 +99,7 @@ function UnlinkedAccountsDialog({ open, onOpenChange, range, rangeLabel }: { ope
             <div className="rounded-md border border-danger/30 bg-danger/5 px-3 py-2.5 text-sm leading-5 text-danger">{query.error}</div>
           ) : !data || data.accounts.length === 0 ? (
             <div className="rounded-md border border-dashed border-border px-4 py-10 text-center text-sm text-muted-foreground">
-              {rangeLabel}没有未关联渠道的账号扣费
+              {detailRangeLabel}没有未关联渠道的账号扣费
             </div>
           ) : (
             <div className="space-y-3">
@@ -146,23 +149,26 @@ function UnlinkedAccountsDialog({ open, onOpenChange, range, rangeLabel }: { ope
 }
 
 export function KpiRow({ range = "today", variant = "overview" }: { range?: RelayUsageRange; variant?: "overview" | "channels" }) {
-  const summary = useDashboardSummary(range)
+  const dashboard = useDashboardSummary(range)
+  const statistics = useChannelStatistics(range)
   const [unlinkedOpen, setUnlinkedOpen] = useState(false)
 
-  const data = summary.data
+  const data = dashboard.data
+  const snapshot = statistics.data
+  const financial = snapshot?.complete ? snapshot.summary : null
   const total = data?.total_channels ?? 0
   const active = data?.active_channels ?? 0
   const failed = data?.failed_channels ?? 0
   const totalBalance = data?.total_balance ?? 0
-  const cumulativeRechargeAmount = data?.cumulative_recharge_amount ?? 0
-  const consumptionAmount = data?.consumption_amount ?? 0
-  const userChargeAmount = data?.user_charge_amount ?? 0
+  const cumulativeRechargeAmount = financial?.cumulative_recharge_amount ?? null
+  const consumptionAmount = financial?.consumption_amount ?? null
+  const userChargeAmount = financial?.user_charge_amount ?? null
   // 区间收益 = 用户扣费 - 渠道消耗，与成本管理把用户扣费直接计入收入的口径一致。
-  const profitAmount = userChargeAmount - consumptionAmount
+  const profitAmount = userChargeAmount == null || consumptionAmount == null ? null : userChargeAmount - consumptionAmount
   const lowest = data?.lowest_balance ?? null
 
   const changeCount = data?.rate_change_count ?? 0
-  const rangeLabel = range === "all" ? "全部时间" : range === "today" ? "今日" : range === "24h" ? "24 小时" : range === "7d" ? "7 天" : "30 天"
+  const rangeLabel = range === "all" ? "全部时间" : range === "today" ? "今日" : range === "24h" ? "最近整点 24 小时" : range === "7d" ? "7 天" : "30 天"
 
   const kpis: Kpi[] = [
     {
@@ -185,11 +191,11 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
     ...(variant === "overview"
       ? [{
           label: "累计充值",
-          value: cny(cumulativeRechargeAmount),
+          value: cumulativeRechargeAmount == null ? "—" : cny(cumulativeRechargeAmount),
           icon: WalletCards,
           iconBg: "bg-success/10",
           iconColor: "text-success",
-          footer: <span className="text-muted-foreground">全部渠道历史充值合计</span>,
+          footer: <span className={financial ? "text-muted-foreground" : "text-warning"}>{financial ? "全部渠道历史充值合计" : "等待完整统计"}</span>,
         }]
       : []),
     {
@@ -218,7 +224,7 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
     },
     {
       label: `${rangeLabel}渠道消耗`,
-      value: cny(consumptionAmount),
+      value: consumptionAmount == null ? "—" : cny(consumptionAmount),
       icon: CircleDollarSign,
       iconBg: "bg-warning/10",
       iconColor: "text-warning",
@@ -226,15 +232,17 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
     },
     {
       label: `${rangeLabel}用户扣费`,
-      value: <UserChargeDetails data={data} rangeLabel={rangeLabel} loading={summary.loading} onOpenUnlinked={() => setUnlinkedOpen(true)} />,
+      value: <UserChargeDetails snapshot={snapshot} rangeLabel={rangeLabel} loading={statistics.loading} onOpenUnlinked={() => setUnlinkedOpen(true)} />,
       icon: CircleDollarSign,
       iconBg: "bg-brand/10",
       iconColor: "text-brand",
       footer: (
-        <span className={cn(data && !data.user_charge_complete ? "text-warning" : "text-muted-foreground")}>
-          {data && !data.user_charge_complete
-            ? "部分中转站统计失败，扣费合计不完整"
-            : "全部中转站，含未关联渠道账号"}
+        <span className={cn(!financial || !financial.user_charge_complete ? "text-warning" : "text-muted-foreground")}>
+          {!financial
+            ? "统计未完成，暂不展示金额"
+            : !financial.user_charge_complete
+              ? "部分中转站统计失败，扣费合计不完整"
+              : "全部中转站，含未关联渠道账号"}
         </span>
       ),
     },
@@ -242,17 +250,16 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
       ? [{
           label: `${rangeLabel}收益`,
           value: (
-            <span className={cn(profitAmount < 0 ? "text-danger" : "text-success")} title={`${rangeLabel}用户扣费 ${cny(userChargeAmount)} − 渠道消耗 ${cny(consumptionAmount)}`}>
-              {profitAmount < 0 ? "-" : ""}
-              {cny(Math.abs(profitAmount))}
+            <span className={cn(profitAmount == null ? "text-muted-foreground" : profitAmount < 0 ? "text-danger" : "text-success")} title={profitAmount == null ? "统计未完成，暂不展示收益" : `${rangeLabel}用户扣费 ${cny(userChargeAmount!)} − 渠道消耗 ${cny(consumptionAmount!)}`}>
+              {profitAmount == null ? "—" : <>{profitAmount < 0 ? "-" : ""}{cny(Math.abs(profitAmount))}</>}
             </span>
           ),
           icon: TrendingUp,
           iconBg: "bg-success/10",
           iconColor: "text-success",
           footer: (
-            <span className={cn(data && !data.user_charge_complete ? "text-warning" : "text-muted-foreground")}>
-              {data && !data.user_charge_complete ? "部分中转站统计失败，收益可能偏低" : "用户扣费减渠道消耗"}
+            <span className={cn(!financial || !financial.user_charge_complete ? "text-warning" : "text-muted-foreground")}>
+              {!financial ? "统计未完成，暂不展示收益" : !financial.user_charge_complete ? "部分中转站统计失败，收益可能偏低" : "用户扣费减渠道消耗"}
             </span>
           ),
         }]
@@ -277,6 +284,7 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
 
   return (
     <>
+      {channelStatisticsStatus(snapshot, statistics.refreshing, statistics.error) ? <p className="col-span-full text-xs text-muted-foreground" role="status">{channelStatisticsStatus(snapshot, statistics.refreshing, statistics.error)}</p> : null}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-6">
         {kpis.map((k) => (
           <Card

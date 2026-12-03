@@ -25,6 +25,7 @@ func registerChannels(g *gin.RouterGroup, d *Deps) {
 	gp := g.Group("/channels")
 	gp.GET("", func(c *gin.Context) { listChannels(c, d) })
 	gp.GET("/metrics", func(c *gin.Context) { channelMetrics(c, d) })
+	gp.GET("/statistics", func(c *gin.Context) { channelStatisticsSnapshot(c, d) })
 	gp.POST("/profit-alerts/check", func(c *gin.Context) { checkChannelProfitAlerts(c, d) })
 	gp.GET("/latency-trends", func(c *gin.Context) { channelLatencyTrends(c, d) })
 	gp.POST("/sync-all", func(c *gin.Context) { syncAllChannels(c, d) })
@@ -249,6 +250,25 @@ func channelStatisticsService(d *Deps) channelStatistics {
 type channelLatencyTrendView struct {
 	ChannelID uint                         `json:"channel_id"`
 	Samples   []storage.RelayLatencySample `json:"samples"`
+}
+
+type channelStatisticsSnapshotReader interface {
+	SnapshotsEnabled() bool
+	Snapshot(context.Context, string) (channelstats.Snapshot, error)
+}
+
+func channelStatisticsSnapshot(c *gin.Context, d *Deps) {
+	source, ok := channelStatisticsService(d).(channelStatisticsSnapshotReader)
+	if !ok || !source.SnapshotsEnabled() {
+		fail(c, http.StatusServiceUnavailable, errors.New("channel statistics snapshots are unavailable"))
+		return
+	}
+	view, err := source.Snapshot(c.Request.Context(), c.DefaultQuery("range", "today"))
+	if err != nil {
+		fail(c, http.StatusInternalServerError, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": view})
 }
 
 func channelMetrics(c *gin.Context, d *Deps) {

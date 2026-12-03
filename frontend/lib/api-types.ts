@@ -96,6 +96,37 @@ export interface ChannelMetric {
   current_balance: number
 }
 
+export type ChannelStatisticsCollectionIssue = "collecting" | "upstream_error" | "timeout" | "invalid_response"
+
+/** Backend's range/config-scoped channel statistics snapshot. */
+export interface ChannelStatisticsSnapshot {
+  range: RelayUsageRange
+  configuration_key: string
+  range_start?: string
+  range_end?: string
+  updated_at?: string
+  collection_started_at?: string
+  interval_kind?: "calendar" | "closed_24h"
+  complete: boolean
+  stale: boolean
+  refreshing: boolean
+  collection_issue?: ChannelStatisticsCollectionIssue
+  metrics: ChannelMetric[]
+  summary: {
+    consumption_amount: number
+    cumulative_recharge_amount: number
+    user_charge_amount: number
+    excluded_user_charge_amount: number
+    matched_account_count: number
+    user_charge_complete: boolean
+    user_charge_breakdown: {
+      channel_amount: number
+      channel_complete: boolean
+      unlinked_amount: number | null
+    }
+  }
+}
+
 export interface ChannelProfitCheckResult {
   range: RelayUsageRange
   checked_count: number

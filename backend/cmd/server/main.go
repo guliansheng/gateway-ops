@@ -148,6 +148,7 @@ func main() {
 	monitorSvc := monitor.NewService(channels, rates, monLogs, channelSvc, dispatcher, relaySvc, log)
 
 	channelStats := channelstats.New(channels, rates, operations, relaySvc, dispatcher, log)
+	channelStats.EnableSnapshots(storage.NewChannelStatisticsSnapshots(db))
 	sch := scheduler.New(cfg.Scheduler, monitorSvc, monLogs, rates, notifies, settings, relaySvc, channelStats, log)
 	if err := sch.Start(); err != nil {
 		log.Error("start scheduler failed", "err", err)

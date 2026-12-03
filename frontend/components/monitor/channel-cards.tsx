@@ -29,7 +29,7 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip"
 import { useConfirm } from "@/components/ui/confirm-dialog"
-import { useChannels, useChannelLatencyTrends, useChannelMetrics, useChannelRates } from "@/lib/queries"
+import { useChannels, useChannelLatencyTrends, useChannelStatistics, useChannelRates } from "@/lib/queries"
 import { apiFetch } from "@/lib/api"
 import { useTriggerRefresh } from "@/lib/refresh-context"
 import { channelTypeLabel, cny, relativeTime } from "@/lib/format"
@@ -192,7 +192,7 @@ function AccountBalance({ accounts, total }: { accounts: ChannelAccount[]; total
 const usageRanges: { value: RelayUsageRange; label: string }[] = [
   { value: "all", label: "全部" },
   { value: "today", label: "今天" },
-  { value: "24h", label: "24 小时" },
+  { value: "24h", label: "最近整点 24 小时" },
   { value: "7d", label: "7 天" },
   { value: "30d", label: "30 天" },
 ]
@@ -722,10 +722,11 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
   const normalizedGroupNameQuery = groupNameQuery.trim().toLocaleLowerCase()
   const [remarkQuery, setRemarkQuery] = useState("")
   const hasActiveFilters = monitorStatus !== "enabled" || managementMode !== "all" || accountCount !== "all" || channelNameQuery.trim() !== "" || normalizedGroupNameQuery !== "" || remarkQuery.trim() !== ""
-  const metrics = useChannelMetrics(usageRange)
+  const statistics = useChannelStatistics(usageRange)
+  const metrics = statistics.metrics
   const latencyTrends = useChannelLatencyTrends(60)
-  const metricByChannel = new Map((metrics.data ?? []).map((item) => [item.channel_id, item]))
-  const latencyByChannel = new Map((latencyTrends.data ?? []).map((item) => [item.channel_id, item.samples]))
+  const metricByChannel = useMemo(() => new Map(metrics.map((item) => [item.channel_id, item])), [metrics])
+  const latencyByChannel = useMemo(() => new Map((latencyTrends.data ?? []).map((item) => [item.channel_id, item.samples])), [latencyTrends.data])
   const filteredChannels = useMemo(() => {
     if (!channels) return []
     const nameQuery = channelNameQuery.trim().toLocaleLowerCase()
@@ -892,7 +893,6 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-baseline gap-3">
           <h2 className="text-base font-semibold text-foreground">{"渠道列表"}</h2>
-          <p className="text-xs text-muted-foreground">{"监控状态、当前余额与最近同步结果"}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2 sm:gap-3">
           <div className="relative">
@@ -1071,10 +1071,10 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
                   <Row label="管理">{c.balance_mode === "manual" ? "手动余额" : "自动读取"}</Row>
                   <Row label="充值倍率"><span className="font-mono tabular-nums" title="实际金额（元）= 上游额度 × 充值倍率">{rechargeMultiplier(c)}×</span></Row>
                   {c.balance_mode !== "manual" ? <Row label="凭据">{c.credential_mode === "token" ? "Token" : "账号密码"}</Row> : null}
-				  <Row label="余额"><span className={cn("font-mono text-base font-bold tabular-nums", balanceTone({ ...c, last_balance: currentBalance }))}>{metrics.loading && c.balance_mode === "manual" ? "读取中…" : c.balance_mode === "auto" ? <AccountBalance accounts={accounts} total={currentBalance} /> : cny(currentBalance)}</span></Row>
-                  <Row label="区间消耗"><span className="font-mono font-bold tabular-nums text-warning" title={c.balance_mode === "manual" ? `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange}归属账号的上游成本消耗，已按充值倍率换算为实际金额` : `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange}余额下降累计，按成本管理中关联渠道的充值记录校正（充值本身不计入消耗），已按充值倍率换算为实际金额`}>{metrics.loading && !metric ? "读取中…" : cny(metric?.consumption_amount)}</span></Row>
-                  <Row label="累计充值"><span className="font-mono tabular-nums">{metrics.loading && !metric ? "读取中…" : cny(metric?.cumulative_recharge_amount)}</span></Row>
-                  <Row label="区间用户扣费"><span className={cn("font-mono tabular-nums", metric && !metric.user_charge_complete && "text-warning")} title={metric ? `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange} · 匹配 ${metric.matched_account_count} 个归属账号${metric.user_charge_complete ? "" : "，部分账号统计失败"}` : metrics.error ?? ""}>{metrics.loading && !metric ? "读取中…" : charge(metric?.user_charge_amount)}</span></Row>
+				  <Row label="余额"><span className={cn("font-mono text-base font-bold tabular-nums", balanceTone({ ...c, last_balance: currentBalance }))}>{loading && c.balance_mode === "manual" ? "读取中…" : c.balance_mode === "auto" ? <AccountBalance accounts={accounts} total={currentBalance} /> : cny(currentBalance)}</span></Row>
+                  <Row label="区间消耗"><span className="font-mono font-bold tabular-nums text-warning" title={c.balance_mode === "manual" ? `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange}归属账号的上游成本消耗，已按充值倍率换算为实际金额` : `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange}余额下降累计，按成本管理中关联渠道的充值记录校正（充值本身不计入消耗），已按充值倍率换算为实际金额`}>{metrics.length === 0 ? (statistics.loading ? "读取中…" : "—") : metric ? cny(metric.consumption_amount) : "—"}</span></Row>
+                  <Row label="累计充值"><span className="font-mono tabular-nums">{metrics.length === 0 ? (statistics.loading ? "读取中…" : "—") : metric ? cny(metric.cumulative_recharge_amount) : "—"}</span></Row>
+                  <Row label="区间用户扣费"><span className={cn("font-mono tabular-nums", metric && !metric.user_charge_complete && "text-warning")} title={metric ? `${usageRanges.find((item) => item.value === usageRange)?.label ?? usageRange} · 匹配 ${metric.matched_account_count} 个归属账号${metric.user_charge_complete ? "" : "，部分账号统计失败"}` : statistics.error ?? statistics.data?.collection_issue ?? ""}>{metrics.length === 0 ? (statistics.loading ? "读取中…" : "—") : metric ? charge(metric.user_charge_amount) : "—"}</span></Row>
                   <Row label="阈值">{c.balance_threshold > 0 ? cny(c.balance_threshold) : "未设置"}</Row>
                   <Row label="状态">
                     <span className={cn("inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium", meta.cls)}>

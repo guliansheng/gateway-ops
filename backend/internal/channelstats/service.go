@@ -114,6 +114,7 @@ type Service struct {
 	dispatcher  Dispatcher
 	log         *slog.Logger
 	now         func() time.Time
+	snapshots   *statisticsState
 }
 
 func New(channels ChannelSource, consumption ConsumptionSource, recharges RechargeSource, usage UsageSource, dispatcher Dispatcher, log *slog.Logger) *Service {
@@ -121,6 +122,10 @@ func New(channels ChannelSource, consumption ConsumptionSource, recharges Rechar
 }
 
 func (s *Service) Metrics(ctx context.Context, rawRange string) ([]Metric, error) {
+	if s.SnapshotsEnabled() {
+		view, err := s.Snapshot(ctx, rawRange)
+		return view.Metrics, err
+	}
 	since, rangeName := SinceAt(s.now(), rawRange)
 	channels, err := s.channels.List()
 	if err != nil {
@@ -163,6 +168,9 @@ func (s *Service) CheckProfitAlerts(ctx context.Context, rawRange string) (Profi
 	if s.dispatcher == nil {
 		return result, errors.New("channel profit notifications are unavailable")
 	}
+	if s.SnapshotsEnabled() {
+		return s.checkStatisticsProfitAlerts(ctx, rawRange)
+	}
 	now := s.now()
 	since, rangeName := SinceAt(now, rawRange)
 	channels, err := s.channels.List()
@@ -187,14 +195,53 @@ func (s *Service) CheckProfitAlerts(ctx context.Context, rawRange string) (Profi
 	if err != nil {
 		return result, err
 	}
+	metrics := make([]Metric, 0, len(channels))
 	for _, item := range channels {
+		metrics = append(metrics, Amounts(item, usage[item.ID], consumption[item.ID], 0))
+	}
+	return s.dispatchProfitAlerts(ctx, channels, metrics, rangeName, since, now)
+}
+
+// Notification checks never use a restored or previously completed projection.
+// Recheck its configuration after collection so an edit or interval rollover
+// cannot dispatch a message for a superseded attribution/window.
+func (s *Service) checkStatisticsProfitAlerts(ctx context.Context, rawRange string) (ProfitAlertCheck, error) {
+	result := ProfitAlertCheck{Range: rawRange}
+	inputs, err := s.prepareStatistics(ctx, rawRange)
+	if err != nil {
+		return result, err
+	}
+	enabled := false
+	for _, item := range inputs.channels {
+		enabled = enabled || item.MonitorEnabled
+	}
+	if !enabled {
+		return result, nil
+	}
+	view, err := s.collectStatistics(ctx, inputs)
+	if err != nil {
+		return result, err
+	}
+	current, err := s.prepareStatistics(ctx, rawRange)
+	if err != nil {
+		return result, err
+	}
+	if current.key != inputs.key {
+		return result, errors.New("channel statistics configuration changed")
+	}
+	return s.dispatchProfitAlerts(ctx, inputs.channels, view.Metrics, inputs.rangeName, inputs.since, inputs.until)
+}
+
+func (s *Service) dispatchProfitAlerts(ctx context.Context, channels []storage.Channel, metrics []Metric, rangeName string, since, until time.Time) (ProfitAlertCheck, error) {
+	result := ProfitAlertCheck{Range: rangeName}
+	for i, item := range channels {
 		if !item.MonitorEnabled {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		metric := Amounts(item, usage[item.ID], consumption[item.ID], 0)
+		metric := metrics[i]
 		profit, complete := metric.Profit()
 		// Zero retains the legacy default multiplier of 1; corrupted negative
 		// or non-finite multipliers must not silently produce a loss alert.
@@ -207,7 +254,7 @@ func (s *Service) CheckProfitAlerts(ctx context.Context, rawRange string) (Profi
 			continue
 		}
 		result.NegativeCount++
-		if err := s.dispatcher.Dispatch(ctx, profitMessage(item, metric, profit, rangeName, since, now)); err != nil {
+		if err := s.dispatcher.Dispatch(ctx, profitMessage(item, metric, profit, rangeName, since, until)); err != nil {
 			result.DispatchErrorCount++
 			if s.log != nil {
 				s.log.Warn("channel negative profit notification failed", "channel_id", item.ID, "range", rangeName, "err", err)

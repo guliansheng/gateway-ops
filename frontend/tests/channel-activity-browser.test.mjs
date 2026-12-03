@@ -28,9 +28,10 @@ createRoot(document.getElementById('root')).render(<StrictMode><RefreshProvider>
 const port = Number(process.env.CHANNEL_ACTIVITY_TEST_PORT || 3041)
 const server = await createServer({
   root, configFile: `${root}/vite.config.ts`,
-  server: { host: "127.0.0.1", port, strictPort: true },
+  server: { host: "127.0.0.1", port, strictPort: true, proxy: {}, watch: null },
   plugins: [{
     name: "isolated-channel-activity-test", enforce: "pre",
+    configResolved(config) { config.server.proxy = {}; config.server.watch = null },
     resolveId(id) { if (id === "/__channel-activity-test-entry.tsx") return entryID },
     async load(id) {
       if (id === entryID) return (await transformWithEsbuild(entry, "channel-activity-test-entry.tsx", { loader: "tsx", jsx: "automatic" })).code
@@ -79,7 +80,13 @@ let browser
 try {
   await server.listen()
   browser = await chromium.launch({ headless: true })
-  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: "block" })
+  await context.route("**/*", async (route) => {
+    const url = new URL(route.request().url())
+    if (url.origin === `http://127.0.0.1:${port}`) return route.continue()
+    unexpectedRequests.push(`external ${route.request().method()} ${url.origin}${url.pathname}`)
+    return route.abort("blockedbyclient")
+  })
   await context.route(/^https?:\/\/(?:newapi|sub2api)\.channel\.test\//, async (route) => {
     siteVisits.push(route.request().url())
     await route.fulfill({ status: 200, contentType: "text/html", body: '<!doctype html><html lang="zh-CN"><head><title>模拟渠道页面</title></head><body>模拟渠道页面</body></html>' })
@@ -105,7 +112,19 @@ try {
       return route.fulfill({ json: { data: { ...summary, range, recent_rate_changes: changes, recent_groups: groups } } })
     }
     if (url.pathname === "/api/channels") return route.fulfill({ json: { data: channels } })
-    if (["/api/channels/metrics", "/api/channels/latency-trends", "/api/captcha-configs"].includes(url.pathname)) return route.fulfill({ json: { data: [] } })
+    if (url.pathname === "/api/channels/statistics") {
+      const range = url.searchParams.get("range")
+      return route.fulfill({ json: { data: {
+        range, configuration_key: `activity-fixture-${range}`,
+        range_start: "2026-01-01T00:00:00Z", range_end: "2026-01-02T00:00:00Z",
+        collection_started_at: "2026-01-02T00:00:00Z", updated_at: "2026-01-02T00:00:01Z",
+        interval_kind: range === "24h" ? "closed_24h" : "calendar",
+        complete: true, stale: false, refreshing: false,
+        metrics: channels.map((channel) => ({ channel_id: channel.id, consumption_amount: 0, user_charge_amount: 0, current_balance: 0, cumulative_recharge_amount: 0, matched_account_count: 0, user_charge_complete: true })),
+        summary: { consumption_amount: 0, cumulative_recharge_amount: 0, user_charge_amount: 0, excluded_user_charge_amount: 0, matched_account_count: 0, user_charge_complete: true, user_charge_breakdown: { channel_amount: 0, channel_complete: true, unlinked_amount: 0 } },
+      } } })
+    }
+    if (["/api/channels/latency-trends", "/api/captcha-configs"].includes(url.pathname)) return route.fulfill({ json: { data: [] } })
     if (url.pathname === "/api/sync-settings") return route.fulfill({ json: { data: { channel_enabled: false, channel_interval_minutes: 30, channel_rate_enabled: false, channel_rate_interval_seconds: 60 } } })
     unexpectedRequests.push(`${request.method()} ${url.pathname}`)
     return route.fulfill({ status: 501, json: { error: `Unexpected mocked endpoint: ${url.pathname}` } })
@@ -191,6 +210,8 @@ try {
   assert.match(await changes.locator("li").first().innerText(), /1\.000\s*→\s*1\.500/)
   assert.equal(requests.filter((request) => request === "GET /api/dashboard/summary?range=today").length, 1, "both cards and KPIs share one summary request")
   assert.equal(requests.filter((request) => request === "GET /api/channels").length, 1, "channel metadata requests are deduplicated")
+  assert.equal(requests.filter((request) => request === "GET /api/channels/statistics?range=today").length, 1, "KPIs, business panel and channel cards share one financial snapshot request")
+  assert.equal(requests.filter((request) => request.startsWith("GET /api/channels/metrics")).length, 0, "financial views no longer fetch the legacy metrics separately")
   const changesBox = await changes.boundingBox()
   const groupsBox = await groups.boundingBox()
   assert.equal(changesBox.y, groupsBox.y, "desktop cards share one row")
@@ -259,7 +280,7 @@ try {
   assert.equal(await groups.locator("li").count(), 1)
   assert.equal(await changes.locator("li").count(), 1)
   assert.equal(requests.filter((request) => request === "GET /api/dashboard/summary?range=7d").length, 1)
-  await page.getByRole("group", { name: "渠道统计时间范围" }).getByRole("button", { name: "24 小时", exact: true }).click()
+  await page.getByRole("group", { name: "渠道统计时间范围" }).getByRole("button", { name: "最近整点 24 小时", exact: true }).click()
   await groups.getByText("暂无新增分组记录", { exact: true }).waitFor()
   await changes.getByText("暂无倍率变动记录", { exact: true }).waitFor()
   await page.getByRole("group", { name: "渠道统计时间范围" }).getByRole("button", { name: "30 天", exact: true }).click()
@@ -270,6 +291,9 @@ try {
   assert.deepEqual(unexpectedRequests, [])
   assert.deepEqual(errors, [])
   console.log("PASS: shared time filtering, loading without stale rows, empty/error states and no runtime errors or API writes")
+} catch (error) {
+  console.error("Activity acceptance diagnostics:", JSON.stringify({ requests, unexpectedRequests, errors }))
+  throw error
 } finally {
   releaseSummary?.()
   if (browser) await browser.close()

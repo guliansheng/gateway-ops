@@ -26,6 +26,11 @@ type publicMonitorWarmer interface {
 	StopMonitorBackgroundWork()
 }
 
+type channelStatisticsWarmer interface {
+	WarmChannelStatistics(context.Context) (int, error)
+	StopStatisticsBackgroundWork()
+}
+
 const channelProfitCheckInterval = "@every 5m"
 const publicMonitorWarmInterval = "@every 5s"
 const publicMonitorWarmTimeout = 5 * time.Second
@@ -49,6 +54,10 @@ type Scheduler struct {
 	publicMonitorStopped      bool
 	publicMonitorStartupWG    sync.WaitGroup
 	publicMonitorID           cron.EntryID
+	channelStatistics         channelStatisticsWarmer
+	channelStatisticsRunning  atomic.Bool
+	channelStatisticsCancel   context.CancelFunc
+	channelStatisticsID       cron.EntryID
 	legacyBalanceID           cron.EntryID
 	legacyRateID              cron.EntryID
 	channelSyncID             cron.EntryID
@@ -97,6 +106,9 @@ func New(
 	// Avoid a typed nil interface in callers that do not configure relay stations.
 	if relaySvc != nil {
 		s.publicMonitor = relaySvc
+	}
+	if warmer, ok := channelProfit.(channelStatisticsWarmer); ok {
+		s.channelStatistics = warmer
 	}
 	return s
 }
@@ -170,6 +182,9 @@ func (s *Scheduler) Start() error {
 		return err
 	}
 	if err := s.startPublicMonitorWarmup(); err != nil {
+		return err
+	}
+	if err := s.startChannelStatisticsWarmup(); err != nil {
 		return err
 	}
 	// Serialize the final start with Stop so a concurrent shutdown cannot leave
@@ -285,6 +300,9 @@ func (s *Scheduler) Stop() {
 	if s.publicMonitorCancel != nil {
 		s.publicMonitorCancel()
 	}
+	if s.channelStatisticsCancel != nil {
+		s.channelStatisticsCancel()
+	}
 	var stopped context.Context
 	if s.cron != nil {
 		stopped = s.cron.Stop()
@@ -296,6 +314,9 @@ func (s *Scheduler) Stop() {
 	// The startup candidate scan is launched outside cron, so join it explicitly
 	// after cancellation and before stopping relay-owned detached workers.
 	s.publicMonitorStartupWG.Wait()
+	if s.channelStatistics != nil {
+		s.channelStatistics.StopStatisticsBackgroundWork()
+	}
 	if s.publicMonitor != nil {
 		s.publicMonitor.StopMonitorBackgroundWork()
 	}
