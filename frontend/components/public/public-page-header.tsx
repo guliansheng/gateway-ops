@@ -16,12 +16,14 @@ interface PublicPageHeaderProps {
   refreshIn?: number
   refreshLabel?: string
   onRefresh?: () => void
+  silentRefresh?: boolean
+  unknownUpdatedAt?: string
 }
 
-function updatedTime(value?: string | null, format: "short" | "full" | "time" = "short") {
-  if (!value) return "读取中…"
+function updatedTime(value?: string | null, format: "short" | "full" | "time" = "short", emptyLabel = "读取中…") {
+  if (!value) return emptyLabel
   const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return "暂无"
+  if (Number.isNaN(date.getTime())) return emptyLabel
   return date.toLocaleString("zh-CN", {
     ...(format === "full" ? { year: "numeric" as const } : {}),
     ...(format !== "time" ? { month: "2-digit" as const, day: "2-digit" as const } : {}),
@@ -30,7 +32,7 @@ function updatedTime(value?: string | null, format: "short" | "full" | "time" = 
 }
 
 /** Compact identity row; refresh/time stay top-right, only page-specific controls get a second row. */
-export function PublicPageHeader({ icon: Icon, title, description, controls, metadata, updatedAt, refreshing = false, refreshIn, refreshLabel, onRefresh }: PublicPageHeaderProps) {
+export function PublicPageHeader({ icon: Icon, title, description, controls, metadata, updatedAt, refreshing = false, refreshIn, refreshLabel, onRefresh, silentRefresh = false, unknownUpdatedAt = "读取中…" }: PublicPageHeaderProps) {
   const refreshActionLabel = refreshLabel || `刷新${title}`
   return <header data-public-page-header className="mb-3 min-w-0 shrink-0 overflow-hidden rounded-xl border border-border/70 bg-card text-card-foreground shadow-sm shadow-slate-900/5">
     <div data-public-header-identity className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-1 px-4 py-3">
@@ -42,17 +44,17 @@ export function PublicPageHeader({ icon: Icon, title, description, controls, met
       </div>
       <div data-public-header-status className="flex h-8 shrink-0 items-center justify-end gap-1.5">
         <div data-public-header-metadata className="flex items-center gap-2 text-[11px] leading-4 text-muted-foreground">
-          {refreshIn != null ? <span className="hidden lg:inline">{refreshing ? "正在刷新…" : `${refreshIn} 秒后刷新`}</span> : null}
-          <span className="whitespace-nowrap" title={`更新于 ${updatedTime(updatedAt, "full")}`}>
+          {!silentRefresh && refreshIn != null ? <span className="hidden lg:inline">{refreshing ? "正在刷新…" : `${refreshIn} 秒后刷新`}</span> : null}
+          <span className="whitespace-nowrap" title={`更新于 ${updatedTime(updatedAt, "full", unknownUpdatedAt)}`}>
             <span className="hidden sm:inline">更新于 </span>
             <time dateTime={updatedAt || undefined}>
-              <span className="sm:hidden">{updatedTime(updatedAt, "time")}</span>
-              <span className="hidden sm:inline">{updatedTime(updatedAt)}</span>
+              <span className="sm:hidden">{updatedTime(updatedAt, "time", unknownUpdatedAt)}</span>
+              <span className="hidden sm:inline">{updatedTime(updatedAt, "short", unknownUpdatedAt)}</span>
             </time>
           </span>
         </div>
         {onRefresh ? <Button type="button" variant="outline" size="icon" className="size-8 shrink-0 rounded-md" disabled={refreshing} aria-label={refreshActionLabel} title={refreshActionLabel} onClick={onRefresh}>
-          <RefreshCw aria-hidden="true" className={cn("size-3.5", refreshing && "animate-spin motion-reduce:animate-none")} />
+          <RefreshCw aria-hidden="true" className={cn("size-3.5", refreshing && !silentRefresh && "animate-spin motion-reduce:animate-none")} />
         </Button> : null}
       </div>
       <p data-public-header-description className="col-span-2 min-w-0 text-xs leading-4 text-muted-foreground [overflow-wrap:anywhere] sm:col-span-1 sm:col-start-1 sm:pl-10">{description}</p>

@@ -29,12 +29,16 @@ type monitorWindowConfig struct {
 	windowDuration time.Duration
 	bucketDuration time.Duration
 	bucketCount    int
+	calendarStart  time.Time
+	calendarEnd    time.Time
 }
 
 func monitorWindowConfigFor(raw string) (monitorWindowConfig, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "90m":
 		return monitorWindowConfig{key: "90m", windowDuration: 90 * time.Minute, bucketDuration: 5 * time.Minute, bucketCount: 18}, true
+	case "yesterday":
+		return monitorWindowConfigAt(time.Now(), monitorWindowConfig{key: "yesterday", bucketDuration: time.Hour}), true
 	case "24h":
 		return monitorWindowConfig{key: "24h", windowDuration: 24 * time.Hour, bucketDuration: time.Hour, bucketCount: 24}, true
 	case "7d":
@@ -52,8 +56,44 @@ func NormalizePublicMonitorRange(raw string) (string, bool) {
 	return config.key, ok
 }
 
+func monitorWindowConfigAt(now time.Time, config monitorWindowConfig) monitorWindowConfig {
+	if config.key == "yesterday" {
+		local := now.In(time.Local)
+		end := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.Local)
+		config.calendarStart, config.calendarEnd = end.AddDate(0, 0, -1), end
+		config.windowDuration = end.Sub(config.calendarStart)
+		config.bucketDuration = time.Hour
+		config.bucketCount = int((config.windowDuration + time.Hour - 1) / time.Hour)
+	}
+	return config
+}
+
 func monitorWindowStart(now time.Time, config monitorWindowConfig) time.Time {
+	if !config.calendarStart.IsZero() {
+		return config.calendarStart
+	}
 	return now.Truncate(config.bucketDuration).Add(-time.Duration(config.bucketCount-1) * config.bucketDuration)
+}
+
+func monitorWindowEnd(now time.Time, config monitorWindowConfig) time.Time {
+	if !config.calendarEnd.IsZero() {
+		// Raw event APIs and aggregation use an inclusive upper bound.
+		return config.calendarEnd.Add(-time.Nanosecond)
+	}
+	return now
+}
+
+func publicMonitorViewMatchesCurrentCalendar(view PublicGroupMonitor, now time.Time) bool {
+	if view.Range != "yesterday" {
+		return true
+	}
+	config := monitorWindowConfigAt(now, monitorWindowConfig{key: "yesterday"})
+	for _, group := range view.Groups {
+		if len(group.Buckets) != config.bucketCount || !group.Buckets[0].StartAt.Equal(config.calendarStart) || !group.Buckets[len(group.Buckets)-1].EndAt.Equal(config.calendarEnd) {
+			return false
+		}
+	}
+	return true
 }
 
 type PublicGroupMonitorBucket struct {
@@ -77,6 +117,11 @@ func (s *Service) fetchMonitorWindow(ctx context.Context, baseURL, key string, g
 
 func (s *Service) fetchMonitorWindowForConfig(ctx context.Context, baseURL, key string, groupID int64, kind monitorFetchKind, now time.Time, config monitorWindowConfig) ([]monitorEvent, error) {
 	since := monitorWindowStart(now, config)
+	if config.key == "yesterday" {
+		// Public projections provide the bounded cache. Re-read the fixed day
+		// rather than incrementing a sliding raw-event watermark into today.
+		return s.fetchMonitorInterval(ctx, baseURL, key, groupID, kind, since, monitorWindowEnd(now, config))
+	}
 	cacheKey := monitorWindowCacheKey(baseURL, key, groupID, kind, config.key)
 	previous, reusable := s.cachedMonitorWindow(cacheKey, since, now)
 	fetchSince := since
@@ -119,6 +164,8 @@ func (s *Service) fetchMonitorInterval(ctx context.Context, baseURL, key string,
 		// The ops API ignores date-only filters and otherwise defaults to one hour.
 		query.Set("start_time", since.Format(time.RFC3339Nano))
 		query.Set("end_time", now.Format(time.RFC3339Nano))
+	} else if setClosedCalendarDates(query, since, now.Add(time.Nanosecond)) {
+		// Yesterday is one native local date; Sub2API ignores timestamp filters.
 	} else {
 		// Date filters are interpreted in the requested timezone by Sub2API.
 		// Explicit UTC prevents a different server timezone from silently omitting
@@ -284,12 +331,16 @@ func buildMonitorBucketsForConfig(usage, failures []monitorEvent, complete, cach
 
 func buildMonitorBucketsFromEvents(events []monitorEvent, complete, cacheComplete bool, now time.Time, config monitorWindowConfig) ([]PublicGroupMonitorBucket, *float64, *int64, cacheRateSummary) {
 	start := monitorWindowStart(now, config)
+	until := monitorWindowEnd(now, config)
 	buckets := make([]PublicGroupMonitorBucket, config.bucketCount)
 	for index := range buckets {
 		buckets[index] = PublicGroupMonitorBucket{
 			StartAt:      start.Add(time.Duration(index) * config.bucketDuration),
 			EndAt:        start.Add(time.Duration(index+1) * config.bucketDuration),
 			DataComplete: complete,
+		}
+		if !config.calendarEnd.IsZero() && buckets[index].EndAt.After(config.calendarEnd) {
+			buckets[index].EndAt = config.calendarEnd
 		}
 	}
 	firstSums := make([]int64, config.bucketCount)
@@ -299,11 +350,11 @@ func buildMonitorBucketsFromEvents(events []monitorEvent, complete, cacheComplet
 	cacheSamples := make([]cacheRateSample, 0)
 	var allFirst, allFirstCount int64
 	for _, event := range events {
-		if event.createdAt.Before(start) || event.createdAt.After(now) {
+		if event.createdAt.Before(start) || event.createdAt.After(until) {
 			continue
 		}
 		index := int(event.createdAt.Sub(start) / config.bucketDuration)
-		if event.createdAt.Equal(now) {
+		if event.createdAt.Equal(until) || index >= len(buckets) {
 			index = len(buckets) - 1
 		}
 		if index < 0 || index >= len(buckets) {

@@ -99,18 +99,18 @@ func TestRelayPublicMonitorSnapshotLoadRejectsInvalidKeyBeforeSQL(t *testing.T) 
 	}
 }
 
-func TestRelayPublicMonitorSnapshotLoadExactRecentScopeReadOnly(t *testing.T) {
-	if relayPublicMonitorSnapshotMaxAge != 30*time.Minute || MaxRelayPublicMonitorSnapshotBytes != 1<<20 {
-		t.Fatal("display snapshot age/byte budget changed")
+func TestRelayPublicMonitorSnapshotLoadExactHistoricalScopeReadOnly(t *testing.T) {
+	if MaxRelayPublicMonitorSnapshotBytes != 1<<20 {
+		t.Fatal("display snapshot byte budget changed")
 	}
-	for _, rangeKey := range []string{"90m", "24h", "7d", "30d"} {
+	for _, rangeKey := range []string{"90m", "yesterday", "24h", "7d", "30d"} {
 		t.Run(rangeKey, func(t *testing.T) {
 			want := publicMonitorSnapshotFixture()
 			want.ID, want.RangeKey = 42, rangeKey
 			if rangeKey == "30d" {
 				want.ScopeHash = strings.ToUpper(want.ScopeHash)
 			}
-			now := want.SnapshotAt.Add(20 * time.Minute)
+			now := want.SnapshotAt.Add(45 * 24 * time.Hour)
 			step := publicMonitorSnapshotRow(want)
 			step.check = func(query string, args []driver.NamedValue) {
 				sql := publicMonitorSnapshotSQL(query)
@@ -121,7 +121,9 @@ func TestRelayPublicMonitorSnapshotLoadExactRecentScopeReadOnly(t *testing.T) {
 				publicMonitorSnapshotCheckBound(t, query, args, `range_key\s*=`, want.RangeKey)
 				publicMonitorSnapshotCheckBound(t, query, args, `scope_hash\s*=`, want.ScopeHash)
 				publicMonitorSnapshotCheckBound(t, query, args, `snapshot_version\s*=`, int64(1))
-				publicMonitorSnapshotCheckBound(t, query, args, `snapshot_at\s*>`, now.Add(-30*time.Minute))
+				if regexp.MustCompile(`\bsnapshot_at\s*(?:>|>=|between)`).MatchString(sql) {
+					t.Fatalf("snapshot display read must not discard history by capture age: %s", query)
+				}
 				publicMonitorSnapshotCheckBound(t, query, args, `snapshot_at\s*<=`, now)
 				publicMonitorSnapshotCheckBound(t, query, args, `octet_length\(snapshot_json\)\s+between\s+1\s+and`, int64(MaxRelayPublicMonitorSnapshotBytes))
 			}
@@ -139,6 +141,73 @@ func TestRelayPublicMonitorSnapshotLoadExactRecentScopeReadOnly(t *testing.T) {
 				t.Fatal("snapshot read opened a transaction")
 			}
 		})
+	}
+}
+
+func TestRelayPublicMonitorSnapshotCandidatesKeepBoundedHistoricalReads(t *testing.T) {
+	for _, rangeKey := range []string{"90m", "yesterday", "24h", "7d", "30d"} {
+		t.Run(rangeKey, func(t *testing.T) {
+			newer := publicMonitorSnapshotFixture()
+			newer.ID, newer.RangeKey = 43, rangeKey
+			older := newer
+			older.ID, older.ScopeHash = 42, strings.Repeat("b2", 32)
+			older.SnapshotAt = newer.SnapshotAt.Add(-24 * time.Hour)
+			now := newer.SnapshotAt.Add(45 * 24 * time.Hour)
+			step := publicMonitorSnapshotRow(newer)
+			step.rows = append(step.rows, publicMonitorSnapshotRow(older).rows...)
+			step.check = func(query string, args []driver.NamedValue) {
+				sql := publicMonitorSnapshotSQL(query)
+				if !strings.HasPrefix(sql, "select ") || strings.Contains(sql, " for update") || strings.Contains(sql, " join ") || regexp.MustCompile(`\bsnapshot_at\s*(?:>|>=|between)`).MatchString(sql) {
+					t.Fatalf("history candidates must be a local age-independent read: %s", query)
+				}
+				publicMonitorSnapshotCheckBound(t, query, args, `relay_station_id\s*=`, int64(newer.RelayStationID))
+				publicMonitorSnapshotCheckBound(t, query, args, `range_key\s*=`, rangeKey)
+				publicMonitorSnapshotCheckBound(t, query, args, `snapshot_version\s*=`, int64(1))
+				publicMonitorSnapshotCheckBound(t, query, args, `snapshot_at\s*<=`, now)
+				publicMonitorSnapshotCheckBound(t, query, args, `octet_length\(snapshot_json\)\s+between\s+1\s+and`, int64(MaxRelayPublicMonitorSnapshotBytes))
+				publicMonitorSnapshotCheckBound(t, query, args, `limit`, int64(128))
+				if !strings.Contains(sql, "order by snapshot_at desc, id desc") {
+					t.Fatalf("history candidates lost latest-first deterministic ordering: %s", query)
+				}
+			}
+			repo, state := newDegradationSQL(t, step)
+			got, err := repo.PublicMonitorSnapshotCandidates(context.Background(), newer.RelayStationID, rangeKey, now)
+			if err != nil || !reflect.DeepEqual(got, []RelayPublicMonitorSnapshot{newer, older}) {
+				t.Fatalf("history candidates changed capture values/times: got=%+v err=%v", got, err)
+			}
+			if state.commits != 0 || state.rollbacks != 0 {
+				t.Fatal("history candidates opened a transaction")
+			}
+		})
+	}
+}
+
+func TestRelayPublicMonitorSnapshotCandidatesValidationAndErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		station uint
+		rangeID string
+		now     time.Time
+	}{
+		{"zero station", 0, "90m", time.Now()},
+		{"empty range", 7, "", time.Now()},
+		{"unsupported range", 7, "1h", time.Now()},
+		{"range whitespace", 7, "90m ", time.Now()},
+		{"zero clock", 7, "90m", time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, _ := newDegradationSQL(t)
+			got, err := repo.PublicMonitorSnapshotCandidates(context.Background(), tc.station, tc.rangeID, tc.now)
+			if err == nil || got != nil {
+				t.Fatalf("invalid candidate key accepted: got=%+v err=%v", got, err)
+			}
+		})
+	}
+	queryErr := errors.New("isolated public history candidate query failure")
+	repo, _ := newDegradationSQL(t, degradationSQLStep{contains: `FROM "relay_public_monitor_snapshots"`, err: queryErr})
+	key := publicMonitorSnapshotFixture()
+	if got, err := repo.PublicMonitorSnapshotCandidates(context.Background(), key.RelayStationID, key.RangeKey, key.SnapshotAt); !errors.Is(err, queryErr) || len(got) != 0 {
+		t.Fatalf("history candidate query error hidden: got=%+v err=%v", got, err)
 	}
 }
 
@@ -370,24 +439,33 @@ func TestRelayPublicMonitorSnapshotSaveValidJSONBoundaries(t *testing.T) {
 	})
 }
 
-func TestRelayPublicMonitorSnapshotPruneExpiredDeletedAndCapacity(t *testing.T) {
+func TestRelayPublicMonitorSnapshotPruneDeletedAnd1024CapacityWithoutAgeCutoff(t *testing.T) {
+	if relayPublicMonitorSnapshotCapacity != 1024 {
+		t.Fatalf("whole-view and group-history capacity=%d, want 1024", relayPublicMonitorSnapshotCapacity)
+	}
 	now := publicMonitorSnapshotFixture().SnapshotAt
 	repo, _ := newDegradationSQL(t,
 		degradationSQLStep{contains: `DELETE FROM "relay_public_monitor_snapshots"`, check: func(query string, args []driver.NamedValue) {
 			sql := publicMonitorSnapshotSQL(query)
-			publicMonitorSnapshotCheckBound(t, query, args, `snapshot_at\s*<=`, now.Add(-30*24*time.Hour))
-			if !regexp.MustCompile(`\bor\s+relay_station_id\s+not in\s*\(select id from relay_stations where deleted_at is null\)`).MatchString(sql) || strings.Contains(sql, "scope_hash") {
-				t.Fatalf("snapshot prune does not remove deleted/missing stations or wrongly selects a scope: %s", query)
+			if !regexp.MustCompile(`where\s+relay_station_id\s+not in\s*\(select id from relay_stations where deleted_at is null\)`).MatchString(sql) || strings.Contains(sql, "snapshot_at") || strings.Contains(sql, "scope_hash") || len(args) != 0 {
+				t.Fatalf("first prune must remove only deleted/missing stations, not old captures: %s args=%v", query, args)
 			}
 		}},
 		degradationSQLStep{contains: `DELETE FROM relay_public_monitor_snapshots`, check: func(query string, args []driver.NamedValue) {
 			sql := publicMonitorSnapshotSQL(query)
-			if !regexp.MustCompile(`where\s+stale\.id\s+in\s*\(\s*select id from relay_public_monitor_snapshots\s+order by snapshot_at desc\s*,\s*id desc\s+offset (128|\$\d+)\s*\)`).MatchString(sql) {
-				t.Fatalf("snapshot prune does not retain newest 128 rows with deterministic ties: %s", query)
+			for _, required := range []string{
+				"using ( select id, snapshot_at from relay_public_monitor_snapshots order by snapshot_at desc, id desc offset $",
+				") as ranked where stale.id = ranked.id and stale.snapshot_at = ranked.snapshot_at",
+			} {
+				if !strings.Contains(sql, required) {
+					t.Fatalf("capacity prune lost deterministic ranking or concurrent newer-write guard %q: %s", required, query)
+				}
 			}
-			if strings.Contains(sql, "offset $") {
-				publicMonitorSnapshotCheckBound(t, query, args, `offset`, int64(128))
-			} else if len(args) != 0 {
+			if regexp.MustCompile(`\bsnapshot_at\s*(?:<|<=|>|>=|between)`).MatchString(sql) {
+				t.Fatalf("capacity prune must not expire captures by age: %s", query)
+			}
+			publicMonitorSnapshotCheckBound(t, query, args, `offset`, int64(1024))
+			if len(args) != 1 {
 				t.Fatalf("unexpected capacity prune arguments: %v", args)
 			}
 		}},
@@ -416,7 +494,7 @@ func TestRelayPublicMonitorSnapshotPruneErrors(t *testing.T) {
 
 func TestRelayPublicMonitorSnapshotOperationsHonorCancellation(t *testing.T) {
 	for _, expired := range []bool{false, true} {
-		for _, operation := range []string{"load", "save", "prune"} {
+		for _, operation := range []string{"load", "candidates", "save", "prune"} {
 			t.Run(fmt.Sprintf("%s/expired=%v", operation, expired), func(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				wantErr := context.Canceled
@@ -437,6 +515,12 @@ func TestRelayPublicMonitorSnapshotOperationsHonorCancellation(t *testing.T) {
 					got, err = repo.LoadPublicMonitorSnapshot(ctx, snapshot.RelayStationID, snapshot.RangeKey, snapshot.ScopeHash, snapshot.SnapshotAt)
 					if got != nil {
 						t.Fatal("canceled load returned a snapshot")
+					}
+				case "candidates":
+					var got []RelayPublicMonitorSnapshot
+					got, err = repo.PublicMonitorSnapshotCandidates(ctx, snapshot.RelayStationID, snapshot.RangeKey, snapshot.SnapshotAt)
+					if len(got) != 0 {
+						t.Fatal("canceled candidate read returned snapshots")
 					}
 				case "save":
 					err = repo.SavePublicMonitorSnapshot(ctx, snapshot)

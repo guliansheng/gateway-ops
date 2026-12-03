@@ -6,13 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/guliansheng/gateway-ops/internal/storage"
 )
 
 const (
-	publicMonitorRetainTTL                = 30 * time.Minute
+	// Keep stale complete public data in memory for the same bounded horizon as
+	// durable snapshots. Freshness still expires after groupMonitorCacheTTL.
+	publicMonitorRetainTTL                = 30 * 24 * time.Hour
 	publicMonitorCacheEntries             = 128
 	publicMonitorCacheBytes         int64 = 16 << 20
 	publicMonitorRefreshConcurrency       = 2
@@ -111,17 +114,28 @@ func (s *Service) restorePublicMonitorSnapshot(ctx context.Context, inputs publi
 		loadCtx, cancel := context.WithTimeout(workerCtx, time.Second)
 		defer cancel()
 		snapshot, err := store.LoadPublicMonitorSnapshot(loadCtx, inputs.station.ID, config.key, inputs.scope, time.Now().UTC())
-		if err != nil || snapshot == nil {
+		var view PublicGroupMonitor
+		var ok bool
+		if err == nil && snapshot != nil {
+			view, ok = decodePersistedPublicMonitorSnapshot(*snapshot, inputs, config, time.Now().UTC())
+		}
+		if err == nil && !ok {
+			view, ok = s.restoreLegacyPublicMonitorSnapshot(loadCtx, inputs, config)
+		}
+		if err == nil {
+			if groups, found := s.restorePublicMonitorGroups(loadCtx, inputs, config); found {
+				if !ok {
+					view, ok = groups, true
+				} else if publicMonitorHasNewerGroups(groups, view) {
+					view = retainCompletedPublicMonitorGroups(groups, view)
+				}
+			}
+		}
+		if err != nil || !ok {
 			s.rememberPublicMonitorSnapshotMiss(key, 5*time.Second)
 			return nil, err
 		}
-		view, ok := decodePersistedPublicMonitorSnapshot(*snapshot, inputs, config, time.Now().UTC())
-		if !ok {
-			s.rememberPublicMonitorSnapshotMiss(key, 30*time.Second)
-			return nil, nil
-		}
-		stale := stalePublicMonitor(view)
-		retainedUntil := view.UpdatedAt.Add(publicMonitorRetainTTL)
+		retainedUntil := time.Now().Add(publicMonitorRetainTTL)
 		cacheKey := fmt.Sprintf("%d:%s", inputs.station.ID, config.key)
 		s.publicMonitorMu.Lock()
 		defer s.publicMonitorMu.Unlock()
@@ -131,15 +145,20 @@ func (s *Service) restorePublicMonitorSnapshot(ctx context.Context, inputs publi
 		if current, exists := s.publicMonitorCache[cacheKey]; exists && current.Revision == revision && current.Scope == inputs.scope && time.Now().Before(current.RetainUntil) {
 			candidate := publicMonitorCacheProjection(current, time.Now())
 			// A newer partial attempt is not a replacement for a completed result.
-			if publicMonitorHasCompleteData(candidate) && !candidate.UpdatedAt.Before(view.UpdatedAt) {
+			if publicMonitorHasCompleteData(candidate) && !candidate.UpdatedAt.Before(view.UpdatedAt) && !publicMonitorHasNewerGroups(view, candidate) {
 				return candidate, nil
 			}
+			view = retainCompletedPublicMonitorGroups(view, candidate)
 		}
+		stale := stalePublicMonitor(view)
 		known := clonePublicGroupMonitor(view)
 		entry := publicMonitorCacheEntry{
 			ExpiresAt: view.UpdatedAt, RetainUntil: retainedUntil, Revision: revision, Scope: inputs.scope,
-			View: stale, LastKnown: &known, LastKnownUntil: retainedUntil, LastKnownExpiresAt: view.UpdatedAt,
-			EstimatedBytes: estimatePublicMonitorBytes(stale) + estimatePublicMonitorBytes(known),
+			View: stale, EstimatedBytes: estimatePublicMonitorBytes(stale),
+		}
+		if publicMonitorHasCompleteData(known) {
+			entry.LastKnown, entry.LastKnownUntil, entry.LastKnownExpiresAt = &known, retainedUntil, view.UpdatedAt
+			entry.EstimatedBytes += estimatePublicMonitorBytes(known)
 		}
 		if s.publicMonitorCache == nil {
 			s.publicMonitorCache = make(map[string]publicMonitorCacheEntry)
@@ -162,50 +181,133 @@ func (s *Service) restorePublicMonitorSnapshot(ctx context.Context, inputs publi
 }
 
 func decodePersistedPublicMonitorSnapshot(snapshot storage.RelayPublicMonitorSnapshot, inputs publicMonitorInputs, config monitorWindowConfig, now time.Time) (PublicGroupMonitor, bool) {
-	if snapshot.SnapshotVersion != 1 || snapshot.RelayStationID != inputs.station.ID || snapshot.RangeKey != config.key || snapshot.ScopeHash != inputs.scope || snapshot.SnapshotAt.IsZero() || snapshot.SnapshotAt.After(now) || now.Sub(snapshot.SnapshotAt) > 30*time.Minute || len(snapshot.SnapshotJSON) == 0 || len(snapshot.SnapshotJSON) > storage.MaxRelayPublicMonitorSnapshotBytes {
+	if snapshot.SnapshotVersion != 1 || snapshot.RelayStationID != inputs.station.ID || snapshot.RangeKey != config.key || snapshot.ScopeHash != inputs.scope || snapshot.SnapshotAt.IsZero() || snapshot.SnapshotAt.After(now) || len(snapshot.SnapshotJSON) == 0 || len(snapshot.SnapshotJSON) > storage.MaxRelayPublicMonitorSnapshotBytes {
 		return PublicGroupMonitor{}, false
 	}
 	var view PublicGroupMonitor
 	if err := json.Unmarshal([]byte(snapshot.SnapshotJSON), &view); err != nil {
 		return PublicGroupMonitor{}, false
 	}
-	if view.StationID != inputs.station.ID || view.StationName != inputs.station.Name || view.Range != config.key || view.Stale || view.Refreshing || view.UpdatedAt.IsZero() || view.UpdatedAt.After(now) || now.Sub(view.UpdatedAt) > publicMonitorRetainTTL || len(view.Groups) != len(inputs.groups) || !publicMonitorComplete(view) {
+	if view.StationID != inputs.station.ID || view.Range != config.key || view.Stale || view.Refreshing || view.UpdatedAt.IsZero() || view.UpdatedAt.After(now) || len(view.Groups) != len(inputs.groups) || !publicMonitorHasCoherentGroups(view) || !monitorSnapshotTimesMatch(view.UpdatedAt, snapshot.SnapshotAt) {
 		return PublicGroupMonitor{}, false
 	}
-	if delta := view.UpdatedAt.Sub(snapshot.SnapshotAt); delta > time.Millisecond || delta < -time.Millisecond {
-		return PublicGroupMonitor{}, false
+	for i := range view.Groups {
+		if view.Groups[i].UpdatedAt.After(view.UpdatedAt) || view.Groups[i].Stale {
+			return PublicGroupMonitor{}, false
+		}
+		view.Groups[i].collectedAt = view.UpdatedAt
 	}
 	configurationKey := publicMonitorConfigurationKey(inputs.scope)
 	if view.ConfigurationKey != "" && view.ConfigurationKey != configurationKey {
 		return PublicGroupMonitor{}, false
 	}
-	for index, configured := range inputs.groups {
-		group := view.Groups[index]
-		if group.ExternalID != configured.ExternalID || group.Name != configured.Name || group.Description != configured.Description || group.Platform != configured.Platform || group.GroupStatus != configured.Status || group.RateMultiplier != configured.RateMultiplier || group.Enabled != configured.MonitorEnabled || !group.DataComplete {
-			return PublicGroupMonitor{}, false
-		}
-	}
-	view.ConfigurationKey = configurationKey
-	return clonePublicGroupMonitor(view), true
+	view.SummaryComplete = true // v1 complete rows predate the explicit flag.
+	return projectPublicMonitorMetadata(view, inputs)
 }
 
-// Scope is a private hash: it never exposes a credential or an upstream URL.
-// Include every displayed configuration field, including the order of groups.
+// Scope identifies metrics, not their presentation. Exact source, credential,
+// station and monitored group set remain isolated; renames/rates/order are safe
+// to project onto the original metrics without pretending they were recollected.
 func publicMonitorScope(station storage.RelayStation, groups []storage.RelayGroup) string {
+	h := sha256.New()
+	_ = json.NewEncoder(h).Encode([]any{"public-monitor-data-v2", station.ID, station.BaseURL, station.APIKeyCipher})
+	ids := make([]int64, 0, len(groups))
+	for _, group := range groups {
+		if group.MonitorEnabled {
+			ids = append(ids, group.ExternalID)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	_ = json.NewEncoder(h).Encode(ids)
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// Legacy rows can be recovered only by reconstituting their exact old scope
+// using their own display metadata and the CURRENT private source/credential.
+// A payload from another source cannot manufacture the required old hash.
+func legacyPublicMonitorScope(station storage.RelayStation, groups []storage.RelayGroup) string {
 	h := sha256.New()
 	_ = json.NewEncoder(h).Encode([]string{station.Name, station.BaseURL, station.APIKeyCipher})
 	for _, group := range groups {
-		if !group.MonitorEnabled {
-			continue
+		if group.MonitorEnabled {
+			_ = json.NewEncoder(h).Encode(struct {
+				ID                                  int64
+				Name, Description, Platform, Status string
+				Rate                                float64
+				Order                               int
+			}{group.ExternalID, group.Name, group.Description, group.Platform, group.Status, group.RateMultiplier, group.SortOrder})
 		}
-		_ = json.NewEncoder(h).Encode(struct {
-			ID                                  int64
-			Name, Description, Platform, Status string
-			Rate                                float64
-			Order                               int
-		}{group.ExternalID, group.Name, group.Description, group.Platform, group.Status, group.RateMultiplier, group.SortOrder})
 	}
 	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func projectPublicMonitorMetadata(view PublicGroupMonitor, inputs publicMonitorInputs) (PublicGroupMonitor, bool) {
+	view = clonePublicGroupMonitor(view)
+	byID := make(map[int64]PublicGroupMonitorGroup, len(view.Groups))
+	for _, group := range view.Groups {
+		if _, duplicate := byID[group.ExternalID]; duplicate {
+			return PublicGroupMonitor{}, false
+		}
+		byID[group.ExternalID] = group
+	}
+	groups := make([]PublicGroupMonitorGroup, 0, len(inputs.groups))
+	changed := view.StationName != inputs.station.Name
+	for _, configured := range inputs.groups {
+		if !configured.MonitorEnabled {
+			continue
+		}
+		group, found := byID[configured.ExternalID]
+		if !found {
+			return PublicGroupMonitor{}, false
+		}
+		if !group.Enabled {
+			return PublicGroupMonitor{}, false
+		}
+		changed = changed || group.Name != configured.Name || group.Description != configured.Description || group.Platform != configured.Platform || group.GroupStatus != configured.Status || group.RateMultiplier != configured.RateMultiplier
+		group.Name, group.Description, group.Platform = configured.Name, configured.Description, configured.Platform
+		group.GroupStatus, group.RateMultiplier, group.Enabled = configured.Status, configured.RateMultiplier, configured.MonitorEnabled
+		// Recompute only the display status affected by active/disabled metadata.
+		events := make([]monitorEvent, len(group.Calls))
+		for i, call := range group.Calls {
+			events[i].success = call.Success
+		}
+		group.Status = classifyGroupMonitor(configured.Status, group.DataComplete, events)
+		groups = append(groups, group)
+	}
+	if len(groups) != len(byID) {
+		return PublicGroupMonitor{}, false
+	}
+	view.StationName, view.ConfigurationKey, view.Groups = inputs.station.Name, publicMonitorConfigurationKey(inputs.scope), groups
+	if changed {
+		view = stalePublicMonitor(view)
+	}
+	setPublicMonitorSummary(&view, view.SummaryComplete)
+	return view, true
+}
+
+func setPublicMonitorSummary(view *PublicGroupMonitor, complete bool) {
+	view.SummaryComplete = complete
+	view.Summary = PublicGroupMonitorSummary{Total: len(view.Groups)}
+	for _, group := range view.Groups {
+		status := group.Status
+		if !complete {
+			status = "unknown"
+		}
+		switch status {
+		case "available":
+			view.Summary.Available++
+		case "degraded":
+			view.Summary.Degraded++
+		case "unavailable":
+			view.Summary.Unavailable++
+		case "idle":
+			view.Summary.Idle++
+		case "disabled":
+			view.Summary.Disabled++
+		default:
+			view.Summary.Unknown++
+		}
+	}
 }
 
 func (s *Service) monitorRevision(stationID uint) uint64 {
@@ -250,6 +352,14 @@ func (s *Service) PublicGroupMonitorSnapshotForRange(ctx context.Context, statio
 	if err != nil {
 		return PublicGroupMonitor{}, err
 	}
+	s.publicMonitorMu.Lock()
+	if s.publicMonitorVisited == nil {
+		s.publicMonitorVisited = make(map[string]bool)
+	}
+	if len(s.publicMonitorVisited) < publicMonitorCacheEntries {
+		s.publicMonitorVisited[fmt.Sprintf("%d:%s", stationID, config.key)] = true
+	}
+	s.publicMonitorMu.Unlock()
 	// An empty monitored set is authoritative local data, not an expired remote
 	// snapshot. It needs no upstream refresh, including after a previous TTL.
 	if len(inputs.groups) == 0 {
@@ -269,6 +379,9 @@ func (s *Service) PublicGroupMonitorSnapshotForRange(ctx context.Context, statio
 			if restored, found := s.restorePublicMonitorSnapshot(ctx, inputs, config, revision); found {
 				view = restored
 			}
+		}
+		if projected, valid := projectPublicMonitorMetadata(view, inputs); valid {
+			view = projected
 		}
 		if view.Stale {
 			s.queuePublicMonitorRefresh(inputs, config, revision)
@@ -314,6 +427,9 @@ func stalePublicMonitor(view PublicGroupMonitor) PublicGroupMonitor {
 	// a newer projection is collected; callers must label it as historical.
 	view = clonePublicGroupMonitor(view)
 	view.Stale, view.Refreshing = true, false
+	for i := range view.Groups {
+		view.Groups[i].Stale = view.Groups[i].DataComplete
+	}
 	return view
 }
 
@@ -322,8 +438,45 @@ func publicMonitorComplete(view PublicGroupMonitor) bool {
 }
 
 func publicMonitorHasCompleteData(view PublicGroupMonitor) bool {
+	return (len(view.Groups) == 0 || view.SummaryComplete) && publicMonitorHasCoherentGroups(view)
+}
+
+// Complete historical frames remain usable for display, but independently
+// completed groups cannot establish a common summary simply by sharing a cutoff.
+func publicMonitorHasCoherentGroups(view PublicGroupMonitor) bool {
+	var asOf, collectedAt time.Time
 	for _, group := range view.Groups {
-		if !group.DataComplete {
+		if !group.DataComplete || group.UpdatedAt.IsZero() || !monitorGroupBucketsComplete(group) {
+			return false
+		}
+		if !asOf.IsZero() && !asOf.Equal(group.UpdatedAt) {
+			return false
+		}
+		capture := monitorGroupCollectionTime(group, view.UpdatedAt)
+		if capture.IsZero() || (!collectedAt.IsZero() && !capture.Equal(collectedAt)) {
+			return false
+		}
+		asOf, collectedAt = group.UpdatedAt, capture
+	}
+	return true
+}
+
+func monitorGroupCollectionTime(group PublicGroupMonitorGroup, frame time.Time) time.Time {
+	if !group.collectedAt.IsZero() {
+		return group.collectedAt
+	}
+	return frame
+}
+
+func monitorSnapshotTimesMatch(left, right time.Time) bool {
+	// PostgreSQL stores microseconds; the JSON projection retains nanoseconds.
+	delta := left.Sub(right)
+	return delta <= time.Millisecond && delta >= -time.Millisecond
+}
+
+func monitorGroupBucketsComplete(group PublicGroupMonitorGroup) bool {
+	for _, bucket := range group.Buckets {
+		if !bucket.DataComplete {
 			return false
 		}
 	}
@@ -341,7 +494,11 @@ func (s *Service) cachedPublicMonitorSnapshot(cacheKey, scope string, revision u
 		delete(s.publicMonitorCache, cacheKey)
 		return PublicGroupMonitor{}, false
 	}
-	return publicMonitorCacheProjection(entry, now), true
+	view := publicMonitorCacheProjection(entry, now)
+	if !publicMonitorViewMatchesCurrentCalendar(view, now) {
+		view = stalePublicMonitor(view)
+	}
+	return view, true
 }
 
 // Called with an owned entry or under publicMonitorMu. The returned projection
@@ -349,7 +506,12 @@ func (s *Service) cachedPublicMonitorSnapshot(cacheKey, scope string, revision u
 func publicMonitorCacheProjection(entry publicMonitorCacheEntry, now time.Time) PublicGroupMonitor {
 	known := entry.LastKnown != nil && now.Before(entry.LastKnownUntil)
 	var view PublicGroupMonitor
-	if known && now.Before(entry.LastKnownExpiresAt) {
+	if known && publicMonitorHasNewerGroups(entry.View, *entry.LastKnown) {
+		view = clonePublicGroupMonitor(entry.View)
+		if !now.Before(entry.ExpiresAt) {
+			view = stalePublicMonitor(view)
+		}
+	} else if known && now.Before(entry.LastKnownExpiresAt) {
 		view = clonePublicGroupMonitor(*entry.LastKnown)
 	} else if now.Before(entry.ExpiresAt) && (publicMonitorComplete(entry.View) || !known) {
 		view = clonePublicGroupMonitor(entry.View)
@@ -468,12 +630,16 @@ func (s *Service) persistPublicMonitorSnapshot(ctx context.Context, inputs publi
 	if err := store.SavePublicMonitorSnapshot(writeCtx, snapshot); err != nil {
 		return
 	}
+	s.prunePublicMonitorSnapshots(writeCtx)
+}
+
+func (s *Service) prunePublicMonitorSnapshots(ctx context.Context) {
 	s.publicMonitorSnapshotPruneMu.Lock()
 	defer s.publicMonitorSnapshotPruneMu.Unlock()
 	if time.Since(s.publicMonitorSnapshotPrunedAt) < time.Hour {
 		return
 	}
-	if err := store.PrunePublicMonitorSnapshots(writeCtx, time.Now().UTC()); err == nil {
+	if err := s.publicMonitorSnapshotStore.PrunePublicMonitorSnapshots(ctx, time.Now().UTC()); err == nil {
 		s.publicMonitorSnapshotPrunedAt = time.Now()
 	}
 }
@@ -532,9 +698,13 @@ func (s *Service) queuePublicMonitorRefresh(inputs publicMonitorInputs, config m
 		defer done()
 		view, err := s.loadPublicGroupMonitor(background, stationID, config, revision, &inputs, true)
 		retry := publicMonitorRefreshRetry
-		if err == nil && publicMonitorComplete(view) {
-			s.persistPublicMonitorSnapshot(background, inputs, config, revision, view)
-			retry = publicMonitorRefreshAhead
+		if err == nil {
+			if publicMonitorComplete(view) {
+				s.persistPublicMonitorSnapshot(background, inputs, config, revision, view)
+				retry = publicMonitorRefreshAhead
+			} else {
+				s.persistPublicMonitorGroups(background, inputs, config, revision, view)
+			}
 		}
 		s.publicMonitorMu.Lock()
 		if s.publicMonitorRefreshes[cacheKey] == refresh {
@@ -556,8 +726,8 @@ func (s *Service) publicMonitorNeedsWarmup(cacheKey, scope string, revision uint
 		!publicMonitorComplete(entry.View) || !now.Add(publicMonitorRefreshAhead).Before(entry.ExpiresAt)
 }
 
-// Warm only the default 90m range. Use keyset rotation so a busy station cannot
-// starve later stations when the two refresh slots are occupied.
+// Warm 90m and each visited range in per-station round-robin order. Keep keyset
+// station rotation and the existing global two-task/six-request limits.
 func (s *Service) WarmPublicMonitors(ctx context.Context) (int, error) {
 	if s.stations == nil {
 		return 0, nil
@@ -575,7 +745,6 @@ func (s *Service) WarmPublicMonitors(ctx context.Context) (int, error) {
 			return 0, err
 		}
 	}
-	config, _ := monitorWindowConfigFor(publicMonitorDefaultRange)
 	queued := 0
 	for _, stationID := range ids {
 		if err := ctx.Err(); err != nil {
@@ -585,13 +754,26 @@ func (s *Service) WarmPublicMonitors(ctx context.Context) (int, error) {
 		if err != nil {
 			return queued, err
 		}
-		cacheKey := fmt.Sprintf("%d:%s", stationID, config.key)
-		if !s.publicMonitorNeedsWarmup(cacheKey, inputs.scope, revision, time.Now()) {
-			s.monitorWarmCursor = stationID
-			continue
+		s.publicMonitorMu.Lock()
+		ranges := []string{publicMonitorDefaultRange}
+		for _, rangeKey := range []string{"yesterday", "24h", "7d", "30d"} {
+			if s.publicMonitorVisited[fmt.Sprintf("%d:%s", stationID, rangeKey)] {
+				ranges = append(ranges, rangeKey)
+			}
 		}
-		if s.queuePublicMonitorRefresh(inputs, config, revision) {
-			queued++
+		if s.publicMonitorWarmRanges == nil {
+			s.publicMonitorWarmRanges = make(map[uint]int)
+		}
+		start := s.publicMonitorWarmRanges[stationID] % len(ranges)
+		s.publicMonitorWarmRanges[stationID] = (start + 1) % len(ranges)
+		s.publicMonitorMu.Unlock()
+		for offset := 0; offset < len(ranges); offset++ {
+			config, _ := monitorWindowConfigFor(ranges[(start+offset)%len(ranges)])
+			cacheKey := fmt.Sprintf("%d:%s", stationID, config.key)
+			if s.publicMonitorNeedsWarmup(cacheKey, inputs.scope, revision, time.Now()) && s.queuePublicMonitorRefresh(inputs, config, revision) {
+				queued++
+				break // one turn per station prevents a large range monopolizing slots
+			}
 		}
 		s.publicMonitorMu.Lock()
 		active := 0

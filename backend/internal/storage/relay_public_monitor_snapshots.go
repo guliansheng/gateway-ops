@@ -14,12 +14,14 @@ import (
 
 const (
 	MaxRelayPublicMonitorSnapshotBytes = 1 << 20
-	relayPublicMonitorSnapshotMaxAge   = 30 * time.Minute
+	// Includes whole views and small per-group fallbacks. Bound storage by count,
+	// not capture age: an outage must not erase the last completed statistics.
+	relayPublicMonitorSnapshotCapacity = 1024
 )
 
 func validRelayPublicMonitorSnapshotRange(rangeKey string) bool {
 	switch rangeKey {
-	case "90m", "24h", "7d", "30d":
+	case "90m", "yesterday", "24h", "7d", "30d":
 		return true
 	default:
 		return false
@@ -31,7 +33,7 @@ func validRelayPublicMonitorSnapshotScope(scopeHash string) bool {
 	return err == nil && len(decoded) == 32
 }
 
-// LoadPublicMonitorSnapshot returns only a recent projection for the exact
+// LoadPublicMonitorSnapshot returns historical display data for the exact
 // station, range and private configuration scope. It never extends SnapshotAt.
 func (r *RelayStations) LoadPublicMonitorSnapshot(ctx context.Context, stationID uint, rangeKey, scopeHash string, now time.Time) (*RelayPublicMonitorSnapshot, error) {
 	if stationID == 0 || !validRelayPublicMonitorSnapshotRange(rangeKey) || !validRelayPublicMonitorSnapshotScope(scopeHash) || now.IsZero() {
@@ -39,7 +41,7 @@ func (r *RelayStations) LoadPublicMonitorSnapshot(ctx context.Context, stationID
 	}
 	var snapshot RelayPublicMonitorSnapshot
 	err := r.db.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).
-		Where("relay_station_id = ? AND range_key = ? AND scope_hash = ? AND snapshot_version = ? AND snapshot_at > ? AND snapshot_at <= ?", stationID, rangeKey, scopeHash, 1, now.Add(-relayPublicMonitorSnapshotMaxAge), now).
+		Where("relay_station_id = ? AND range_key = ? AND scope_hash = ? AND snapshot_version = ? AND snapshot_at <= ?", stationID, rangeKey, scopeHash, 1, now).
 		Where("octet_length(snapshot_json) BETWEEN 1 AND ?", MaxRelayPublicMonitorSnapshotBytes).
 		First(&snapshot).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -52,6 +54,21 @@ func (r *RelayStations) LoadPublicMonitorSnapshot(ctx context.Context, stationID
 		return nil, errors.New("stored public monitor snapshot exceeds size limit")
 	}
 	return &snapshot, nil
+}
+
+// PublicMonitorSnapshotCandidates is a bounded compatibility read for projections
+// created before presentation metadata was separated from source identity. The
+// relay layer must verify each candidate's private hash before using any data.
+func (r *RelayStations) PublicMonitorSnapshotCandidates(ctx context.Context, stationID uint, rangeKey string, now time.Time) ([]RelayPublicMonitorSnapshot, error) {
+	if stationID == 0 || !validRelayPublicMonitorSnapshotRange(rangeKey) || now.IsZero() {
+		return nil, errors.New("invalid public monitor snapshot key")
+	}
+	var snapshots []RelayPublicMonitorSnapshot
+	err := r.db.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).
+		Where("relay_station_id = ? AND range_key = ? AND snapshot_version = ? AND snapshot_at <= ?", stationID, rangeKey, 1, now).
+		Where("octet_length(snapshot_json) BETWEEN 1 AND ?", MaxRelayPublicMonitorSnapshotBytes).
+		Order("snapshot_at DESC, id DESC").Limit(128).Find(&snapshots).Error
+	return snapshots, err
 }
 
 // SavePublicMonitorSnapshot keeps the newest row for each station/range/scope.
@@ -67,7 +84,7 @@ func (r *RelayStations) SavePublicMonitorSnapshot(ctx context.Context, snapshot 
 	}
 	db := r.db.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
 	if err := db.Clauses(clause.OnConflict{
-		Columns: []clause.Column{{Name: "relay_station_id"}, {Name: "range_key"}, {Name: "scope_hash"}},
+		Columns:   []clause.Column{{Name: "relay_station_id"}, {Name: "range_key"}, {Name: "scope_hash"}},
 		DoUpdates: clause.AssignmentColumns([]string{"snapshot_json", "snapshot_at", "snapshot_version"}),
 		Where: clause.Where{Exprs: []clause.Expression{
 			clause.Expr{SQL: "EXCLUDED.snapshot_at > relay_public_monitor_snapshots.snapshot_at"},
@@ -78,18 +95,19 @@ func (r *RelayStations) SavePublicMonitorSnapshot(ctx context.Context, snapshot 
 	return nil
 }
 
-// PrunePublicMonitorSnapshots removes expired snapshots and obsolete source
-// scopes. The table is bounded to the most recent 128 station/range/scope rows.
-func (r *RelayStations) PrunePublicMonitorSnapshots(ctx context.Context, now time.Time) error {
+// PrunePublicMonitorSnapshots retains a bounded set of completed projections.
+// The timestamp join protects a concurrent newer upsert from a stale prune plan.
+func (r *RelayStations) PrunePublicMonitorSnapshots(ctx context.Context, _ time.Time) error {
 	db := r.db.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
-	if err := db.Where("snapshot_at <= ? OR relay_station_id NOT IN (SELECT id FROM relay_stations WHERE deleted_at IS NULL)", now.Add(-30*24*time.Hour)).Delete(&RelayPublicMonitorSnapshot{}).Error; err != nil {
+	if err := db.Where("relay_station_id NOT IN (SELECT id FROM relay_stations WHERE deleted_at IS NULL)").Delete(&RelayPublicMonitorSnapshot{}).Error; err != nil {
 		return err
 	}
 	return db.Exec(`
 		DELETE FROM relay_public_monitor_snapshots AS stale
-		WHERE stale.id IN (
-			SELECT id FROM relay_public_monitor_snapshots
+		USING (
+			SELECT id, snapshot_at FROM relay_public_monitor_snapshots
 			ORDER BY snapshot_at DESC, id DESC
-			OFFSET 128
-		)`).Error
+			OFFSET ?
+		) AS ranked
+		WHERE stale.id = ranked.id AND stale.snapshot_at = ranked.snapshot_at`, relayPublicMonitorSnapshotCapacity).Error
 }

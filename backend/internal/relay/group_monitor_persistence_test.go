@@ -97,7 +97,7 @@ func (store *publicMonitorDurableFixture) observations() ([]persistenceLoadCall,
 func persistenceCompleteView(inputs publicMonitorInputs, at time.Time) PublicGroupMonitor {
 	config, _ := monitorWindowConfigFor("90m")
 	view := coldPublicMonitor(inputs, config)
-	view.UpdatedAt, view.Refreshing = at, false
+	view.UpdatedAt, view.Refreshing, view.SummaryComplete = at, false, true
 	view.Summary = PublicGroupMonitorSummary{Total: len(inputs.groups), Available: len(inputs.groups)}
 	for index := range view.Groups {
 		group := &view.Groups[index]
@@ -105,7 +105,7 @@ func persistenceCompleteView(inputs publicMonitorInputs, at time.Time) PublicGro
 		first, duration := int64(123), int64(456)
 		latest := at.Add(-time.Second)
 		group.Status, group.DataComplete, group.CollectionIssue = "available", true, ""
-		group.UpdatedAt, group.LatestCallAt = at, &latest
+		group.UpdatedAt, group.LatestCallAt, group.collectedAt = at, &latest, at
 		group.SuccessCount, group.FailureCount = 7, 1
 		group.CacheRate, group.FirstTokenMS = &percentage, &first
 		group.CacheSampleStatus, group.CacheSampleCount = "ready", 8
@@ -141,10 +141,41 @@ func persistenceAssertHistorical(t *testing.T, got, original PublicGroupMonitor)
 	want := clonePublicGroupMonitor(original)
 	want.Stale, want.Refreshing = true, got.Refreshing
 	for index := range want.Groups {
-		want.Groups[index].FailureSummary = "" // private fields are not serialized
+		want.Groups[index].Stale = want.Groups[index].DataComplete
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("historical projection changed completed metrics or collection time:\ngot  %+v\nwant %+v", got, want)
+	// JSON is the public contract. Private capture times are reconstructed from
+	// the stored frame rather than serialized with the public group projection.
+	gotJSON, gotErr := json.Marshal(got)
+	wantJSON, wantErr := json.Marshal(want)
+	if gotErr != nil || wantErr != nil {
+		t.Fatalf("encode historical projection: got=%v want=%v", gotErr, wantErr)
+	}
+	if string(gotJSON) != string(wantJSON) {
+		t.Fatalf("historical projection changed completed metrics or collection time:\ngot  %s\nwant %s", gotJSON, wantJSON)
+	}
+	for index, group := range got.Groups {
+		if group.FailureSummary != "" || !group.collectedAt.Equal(original.UpdatedAt) {
+			t.Fatalf("group %d lost its original private capture time or restored private errors: captured=%s want=%s private=%q", index, group.collectedAt, original.UpdatedAt, group.FailureSummary)
+		}
+	}
+}
+
+func persistenceAssertLoads(t *testing.T, loads []persistenceLoadCall, inputs publicMonitorInputs, rangeKey string, rounds int) {
+	t.Helper()
+	// A restoration tries its exact coherent frame, then one independently
+	// scoped row for each configured group. This fixture has no candidate reader.
+	perRound := 1 + len(inputs.groups)
+	if len(loads) != rounds*perRound {
+		t.Fatalf("restore reads=%d, want %d exact/per-group reads", len(loads), rounds*perRound)
+	}
+	for index, call := range loads {
+		wantScope := inputs.scope
+		if group := index % perRound; group != 0 {
+			wantScope = publicMonitorGroupScope(inputs.scope, inputs.groups[group-1].ExternalID)
+		}
+		if call.stationID != inputs.station.ID || call.rangeKey != rangeKey || call.scope != wantScope || call.now.IsZero() || call.deadline.IsZero() || !call.deadline.After(call.now) || call.deadline.Sub(call.now) > time.Second+10*time.Millisecond {
+			t.Fatalf("restore lookup %d is not independently scoped and bounded: %+v want scope=%s", index, call, wantScope)
+		}
 	}
 }
 
@@ -221,13 +252,9 @@ func TestPublicMonitorPersistenceColdGETAndRestartKeepOriginalMetrics(t *testing
 		})
 	}
 	loads, writes, _ := store.observations()
-	if len(loads) != 2 || len(writes) != 0 {
-		t.Fatalf("restart loads=%d writes=%d", len(loads), len(writes))
-	}
-	for _, call := range loads {
-		if call.stationID != inputs.station.ID || call.rangeKey != "90m" || call.scope != inputs.scope || call.now.IsZero() || call.deadline.IsZero() || call.deadline.Sub(call.now) > time.Second+10*time.Millisecond {
-			t.Fatalf("restore lookup is not exactly scoped and bounded: %+v", call)
-		}
+	persistenceAssertLoads(t, loads, inputs, "90m", 2)
+	if len(writes) != 0 {
+		t.Fatalf("restart restored through a write: writes=%d", len(writes))
 	}
 }
 
@@ -238,8 +265,16 @@ func TestPublicMonitorPersistencePartialAttemptsKeepCompleteDiskAndRetention(t *
 	store := &publicMonitorDurableFixture{row: &row}
 	service := persistenceService(t, inputs, store)
 	config, _ := monitorWindowConfigFor("90m")
+	beforeRestore := time.Now()
 	if _, ok := service.restorePublicMonitorSnapshot(context.Background(), inputs, config, 0); !ok {
 		t.Fatal("initial restore")
+	}
+	first := service.publicMonitorCache["1:90m"]
+	if first.RetainUntil.Before(beforeRestore.Add(publicMonitorRetainTTL)) || first.RetainUntil.After(time.Now().Add(publicMonitorRetainTTL)) || !first.LastKnownUntil.Equal(first.RetainUntil) || !first.ExpiresAt.Equal(original.UpdatedAt) {
+		t.Fatal("restored retention must start at insertion without renewing collection freshness")
+	}
+	if restored, ok := service.cachedPublicMonitorSnapshot("1:90m", inputs.scope, 0, first.ExpiresAt); !ok || !restored.Stale {
+		t.Fatal("restored historical frame acquired fresh coverage")
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		partial := clonePublicGroupMonitor(original)
@@ -257,7 +292,7 @@ func TestPublicMonitorPersistencePartialAttemptsKeepCompleteDiskAndRetention(t *
 		}
 		persistenceAssertHistorical(t, got, original)
 		entry := service.publicMonitorCache["1:90m"]
-		if !entry.LastKnownUntil.Equal(original.UpdatedAt.Add(publicMonitorRetainTTL)) || !entry.LastKnownExpiresAt.Equal(original.UpdatedAt) {
+		if !entry.LastKnownUntil.Equal(first.LastKnownUntil) || !entry.LastKnownExpiresAt.Equal(first.LastKnownExpiresAt) {
 			t.Fatal("partial attempt renewed the restored complete result")
 		}
 	}
@@ -289,9 +324,7 @@ func TestPublicMonitorPersistencePublicGETChoosesCompleteOverNewerPartial(t *tes
 	}
 	persistenceAssertHistorical(t, got, original)
 	loads, _, _ := store.observations()
-	if len(loads) != 1 {
-		t.Fatalf("complete durable result hidden by partial memory, loads=%d", len(loads))
-	}
+	persistenceAssertLoads(t, loads, inputs, "90m", 1)
 }
 
 func TestPublicMonitorPersistenceCompleteMemoryBeatsOlderDisk(t *testing.T) {
@@ -301,7 +334,8 @@ func TestPublicMonitorPersistenceCompleteMemoryBeatsOlderDisk(t *testing.T) {
 	store := &publicMonitorDurableFixture{row: &row}
 	service := persistenceService(t, inputs, store)
 	newer := clonePublicGroupMonitor(older)
-	newer.UpdatedAt, newer.Groups[0].SuccessCount = time.Now().UTC(), 19
+	newer.UpdatedAt = time.Now().UTC()
+	newer.Groups[0].UpdatedAt, newer.Groups[0].collectedAt, newer.Groups[0].SuccessCount = newer.UpdatedAt, newer.UpdatedAt, 19
 	service.storePublicMonitorRevision(1, "90m", newer, 0, inputs.scope)
 	config, _ := monitorWindowConfigFor("90m")
 	got, ok := service.restorePublicMonitorSnapshot(context.Background(), inputs, config, 0)
@@ -321,9 +355,9 @@ func TestPublicMonitorPersistenceRestoreRechecksConcurrentPublishAndRevision(t *
 			original := persistenceCompleteView(inputs, time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond))
 			row := persistenceSnapshot(t, inputs, original)
 			entered, release := make(chan struct{}), make(chan struct{})
-			var once sync.Once
+			var once, enteredOnce sync.Once
 			store := &publicMonitorDurableFixture{row: &row, loadHook: func(ctx context.Context) error {
-				close(entered)
+				enteredOnce.Do(func() { close(entered) })
 				select {
 				case <-release:
 					return nil
@@ -341,7 +375,8 @@ func TestPublicMonitorPersistenceRestoreRechecksConcurrentPublishAndRevision(t *
 			}()
 			awaitSnapshotSignal(t, entered)
 			newer := clonePublicGroupMonitor(original)
-			newer.UpdatedAt, newer.Groups[0].SuccessCount = time.Now().UTC(), 19
+			newer.UpdatedAt = time.Now().UTC()
+			newer.Groups[0].UpdatedAt, newer.Groups[0].collectedAt, newer.Groups[0].SuccessCount = newer.UpdatedAt, newer.UpdatedAt, 19
 			switch publish {
 			case "complete":
 				service.storePublicMonitorRevision(1, "90m", newer, 0, inputs.scope)
@@ -391,8 +426,8 @@ func TestPublicMonitorPersistenceRejectsInvalidStoredProjection(t *testing.T) {
 		{name: "future version", row: func(row *storage.RelayPublicMonitorSnapshot) { row.SnapshotVersion = 2 }},
 		{name: "zero stored time", row: func(row *storage.RelayPublicMonitorSnapshot) { row.SnapshotAt = time.Time{} }},
 		{name: "future stored time", row: func(row *storage.RelayPublicMonitorSnapshot) { row.SnapshotAt = now.Add(time.Second) }},
-		{name: "expired stored time", row: func(row *storage.RelayPublicMonitorSnapshot) {
-			row.SnapshotAt = now.Add(-publicMonitorRetainTTL - time.Nanosecond)
+		{name: "historical stored time mismatches collection", row: func(row *storage.RelayPublicMonitorSnapshot) {
+			row.SnapshotAt = now.Add(-publicMonitorRetainTTL - time.Second)
 		}},
 		{name: "mismatched stored time", row: func(row *storage.RelayPublicMonitorSnapshot) { row.SnapshotAt = row.SnapshotAt.Add(time.Second) }},
 		{name: "empty JSON", row: func(row *storage.RelayPublicMonitorSnapshot) { row.SnapshotJSON = "" }},
@@ -403,22 +438,20 @@ func TestPublicMonitorPersistenceRejectsInvalidStoredProjection(t *testing.T) {
 			row.SnapshotJSON = strings.Repeat(" ", storage.MaxRelayPublicMonitorSnapshotBytes+1)
 		}},
 		{name: "station identity", view: func(view *PublicGroupMonitor) { view.StationID++ }},
-		{name: "station name", view: func(view *PublicGroupMonitor) { view.StationName += "changed" }},
 		{name: "view range", view: func(view *PublicGroupMonitor) { view.Range = "7d" }},
 		{name: "configuration identity", view: func(view *PublicGroupMonitor) { view.ConfigurationKey = "another-generation" }},
 		{name: "zero collection time", view: func(view *PublicGroupMonitor) { view.UpdatedAt = time.Time{} }},
 		{name: "future collection time", view: func(view *PublicGroupMonitor) { view.UpdatedAt = now.Add(time.Second) }},
-		{name: "expired collection time", view: func(view *PublicGroupMonitor) { view.UpdatedAt = now.Add(-publicMonitorRetainTTL - time.Nanosecond) }},
+		{name: "historical collection time mismatches stored time", row: func(row *storage.RelayPublicMonitorSnapshot) {
+			view := clonePublicGroupMonitor(original)
+			view.UpdatedAt = now.Add(-publicMonitorRetainTTL - time.Second)
+			row.SnapshotJSON = persistenceSnapshot(t, inputs, view).SnapshotJSON
+		}},
 		{name: "stale persisted view", view: func(view *PublicGroupMonitor) { view.Stale = true }},
 		{name: "refreshing persisted view", view: func(view *PublicGroupMonitor) { view.Refreshing = true }},
 		{name: "missing group", view: func(view *PublicGroupMonitor) { view.Groups = nil }},
 		{name: "extra group", view: func(view *PublicGroupMonitor) { view.Groups = append(view.Groups, view.Groups[0]) }},
 		{name: "group ID", view: func(view *PublicGroupMonitor) { view.Groups[0].ExternalID++ }},
-		{name: "group name", view: func(view *PublicGroupMonitor) { view.Groups[0].Name += "changed" }},
-		{name: "group description", view: func(view *PublicGroupMonitor) { view.Groups[0].Description += "changed" }},
-		{name: "group platform", view: func(view *PublicGroupMonitor) { view.Groups[0].Platform = "anthropic" }},
-		{name: "group status", view: func(view *PublicGroupMonitor) { view.Groups[0].GroupStatus = "disabled" }},
-		{name: "group multiplier", view: func(view *PublicGroupMonitor) { view.Groups[0].RateMultiplier++ }},
 		{name: "group enabled", view: func(view *PublicGroupMonitor) { view.Groups[0].Enabled = false }},
 		{name: "partial collection", view: func(view *PublicGroupMonitor) { view.Groups[0].DataComplete = false }},
 	}
@@ -444,8 +477,8 @@ func TestPublicMonitorPersistenceRejectsInvalidStoredProjection(t *testing.T) {
 	inputs.scope = publicMonitorScope(inputs.station, inputs.groups)
 	ordered := persistenceCompleteView(inputs, now.Add(-time.Minute))
 	ordered.Groups[0], ordered.Groups[1] = ordered.Groups[1], ordered.Groups[0]
-	if _, ok := decodePersistedPublicMonitorSnapshot(persistenceSnapshot(t, inputs, ordered), inputs, config, now); ok {
-		t.Fatal("stored group order ignored current metadata")
+	if got, ok := decodePersistedPublicMonitorSnapshot(persistenceSnapshot(t, inputs, ordered), inputs, config, now); !ok || got.Groups[0].ExternalID != inputs.groups[0].ExternalID || got.Groups[1].ExternalID != inputs.groups[1].ExternalID {
+		t.Fatal("stored groups were not projected into current display order")
 	}
 }
 
@@ -483,9 +516,9 @@ func TestPublicMonitorPersistenceRestoreSingleflightOutlivesCallerAndClonesWaite
 	original := persistenceCompleteView(inputs, time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond))
 	row := persistenceSnapshot(t, inputs, original)
 	entered, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
+	var once, enteredOnce sync.Once
 	store := &publicMonitorDurableFixture{row: &row, loadHook: func(ctx context.Context) error {
-		close(entered)
+		enteredOnce.Do(func() { close(entered) })
 		select {
 		case <-release:
 			return ctx.Err()
@@ -533,9 +566,7 @@ func TestPublicMonitorPersistenceRestoreSingleflightOutlivesCallerAndClonesWaite
 	}
 	persistenceAssertHistorical(t, cached, original)
 	loads, _, _ := store.observations()
-	if len(loads) != 1 {
-		t.Fatalf("singleflight performed %d durable reads", len(loads))
-	}
+	persistenceAssertLoads(t, loads, inputs, "90m", 1)
 }
 
 func TestPublicMonitorPersistenceStopCancelsAndJoinsRestore(t *testing.T) {
@@ -600,8 +631,15 @@ func TestPublicMonitorPersistenceRestoreMissesAreBoundedAndReadOnly(t *testing.T
 				}
 			}
 			loads, writes, prunes := store.observations()
-			if len(loads) != 1 || len(writes) != 0 || len(prunes) != 0 || len(service.publicMonitorCache) != 0 {
-				t.Fatalf("miss retried or mutated state: loads=%d writes=%d prunes=%d", len(loads), len(writes), len(prunes))
+			if kind == "error" {
+				if len(loads) != 1 || loads[0].scope != inputs.scope || loads[0].stationID != inputs.station.ID || loads[0].rangeKey != config.key {
+					t.Fatalf("database error should stop scoped restore reads: %+v", loads)
+				}
+			} else {
+				persistenceAssertLoads(t, loads, inputs, config.key, 1)
+			}
+			if len(writes) != 0 || len(prunes) != 0 || len(service.publicMonitorCache) != 0 {
+				t.Fatalf("miss mutated state: loads=%d writes=%d prunes=%d", len(loads), len(writes), len(prunes))
 			}
 		})
 	}
@@ -649,7 +687,7 @@ func TestPublicMonitorPersistenceSavesOnlyAcceptedCompleteExactScope(t *testing.
 		t.Fatal(err)
 	}
 	want := clonePublicGroupMonitor(original)
-	want.Groups[0].FailureSummary = ""
+	want.Groups[0].FailureSummary, want.Groups[0].collectedAt = "", time.Time{}
 	if saved.Stale || saved.Refreshing || !reflect.DeepEqual(saved, want) {
 		t.Fatalf("saved view lost complete metrics or kept transient state: %+v", saved)
 	}
@@ -691,6 +729,7 @@ func TestPublicMonitorPersistenceRejectsUnacceptedWrites(t *testing.T) {
 			case "superseded complete":
 				newer := clonePublicGroupMonitor(view)
 				newer.UpdatedAt = time.Now().UTC()
+				newer.Groups[0].UpdatedAt, newer.Groups[0].collectedAt = newer.UpdatedAt, newer.UpdatedAt
 				service.storePublicMonitorRevision(1, "90m", newer, 0, inputs.scope)
 			case "oversized projection":
 				view.Groups[0].Description = strings.Repeat("x", storage.MaxRelayPublicMonitorSnapshotBytes+1)

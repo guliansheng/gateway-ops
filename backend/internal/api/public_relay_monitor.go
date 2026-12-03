@@ -24,7 +24,7 @@ func publicRelayGroupMonitor(c *gin.Context, d *Deps) {
 	rawRange := c.DefaultQuery("range", "90m")
 	monitorRange, ok := relay.NormalizePublicMonitorRange(rawRange)
 	if !ok {
-		fail(c, http.StatusBadRequest, errors.New("时间范围仅支持 90m、24h、7d 或 30d"))
+		fail(c, http.StatusBadRequest, errors.New("时间范围仅支持 90m、昨天、24h、7d 或 30d"))
 		return
 	}
 	view, err := d.Relay.PublicGroupMonitorSnapshotForRange(c.Request.Context(), stationID, monitorRange)

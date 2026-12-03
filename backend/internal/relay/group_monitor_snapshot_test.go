@@ -122,7 +122,7 @@ func TestPublicMonitorSnapshotRetainsCompleteAfterFailureWithoutExtendingIt(t *t
 	service := &Service{}
 	now := time.Now().UTC()
 	percentage := 100.0
-	fresh := PublicGroupMonitor{StationID: 1, Range: "90m", UpdatedAt: now, Summary: PublicGroupMonitorSummary{Total: 1, Available: 1}, Groups: []PublicGroupMonitorGroup{{ExternalID: 42, GroupStatus: "active", Status: "available", DataComplete: true, SuccessCount: 7, CacheSampleStatus: "ready", CacheRate: &percentage, Buckets: []PublicGroupMonitorBucket{{Total: 7, DataComplete: true, Availability: &percentage}}}}}
+	fresh := PublicGroupMonitor{StationID: 1, Range: "90m", UpdatedAt: now, SummaryComplete: true, Summary: PublicGroupMonitorSummary{Total: 1, Available: 1}, Groups: []PublicGroupMonitorGroup{{ExternalID: 42, GroupStatus: "active", Status: "available", UpdatedAt: now, DataComplete: true, SuccessCount: 7, CacheSampleStatus: "ready", CacheRate: &percentage, Buckets: []PublicGroupMonitorBucket{{Total: 7, DataComplete: true, Availability: &percentage}}}}}
 	if !service.storePublicMonitorRevision(1, "90m", fresh, 0, "scope") {
 		t.Fatal("store fresh")
 	}
@@ -181,7 +181,7 @@ func TestPublicMonitorSnapshotConfigurationChangeRejectsOldPublish(t *testing.T)
 	if _, err := service.PublicGroupMonitorSnapshotForRange(context.Background(), 1, "90m"); err != nil {
 		t.Fatal(err)
 	}
-	old := PublicGroupMonitor{StationID: 1, Range: "90m", UpdatedAt: time.Now(), Groups: []PublicGroupMonitorGroup{{ExternalID: 42, DataComplete: true}}}
+	old := persistenceCompleteView(inputs, time.Now().UTC())
 	if !service.storePublicMonitorRevision(1, "90m", old, 0, inputs.scope) {
 		t.Fatal("initial publish")
 	}
@@ -311,7 +311,7 @@ func TestPublicMonitorWarmupRefreshesBeforeExpiryWithoutWaitingForViewer(t *test
 	service := NewService(repo, cipher)
 	t.Cleanup(service.StopMonitorBackgroundWork)
 	config, _ := monitorWindowConfigFor("90m")
-	old := PublicGroupMonitor{StationID: 1, Range: "90m", UpdatedAt: time.Now().Add(-10 * time.Second), Groups: []PublicGroupMonitorGroup{{ExternalID: 42, DataComplete: true}}}
+	old := persistenceCompleteView(inputs, time.Now().UTC().Add(-10*time.Second))
 	service.storePublicMonitorRevision(1, "90m", old, 0, inputs.scope)
 	entry := service.publicMonitorCache["1:90m"]
 	if service.publicMonitorNeedsWarmup("1:90m", inputs.scope, 0, entry.ExpiresAt.Add(-publicMonitorRefreshAhead-time.Nanosecond)) {
@@ -414,9 +414,9 @@ func TestPublicMonitorSnapshotEmptyGroupsStayCurrentAfterTTL(t *testing.T) {
 	}
 }
 
-func TestPublicMonitorScopeTracksSourceCredentialAndDisplayFields(t *testing.T) {
+func TestPublicMonitorScopeTracksMetricInputsNotDisplayFields(t *testing.T) {
 	_, original := snapshotFixtureInputs(t, 1)
-	for _, field := range []string{"source", "credential", "name", "description", "status", "rate", "order", "enabled"} {
+	for _, field := range []string{"source", "credential", "station id", "group id", "monitored group set", "monitor enabled"} {
 		t.Run(field, func(t *testing.T) {
 			changed := original
 			changed.groups = append([]storage.RelayGroup(nil), original.groups...)
@@ -425,21 +425,41 @@ func TestPublicMonitorScopeTracksSourceCredentialAndDisplayFields(t *testing.T) 
 				changed.station.BaseURL += "/changed"
 			case "credential":
 				changed.station.APIKeyCipher += "changed"
+			case "station id":
+				changed.station.ID++
+			case "group id":
+				changed.groups[0].ExternalID++
+			case "monitored group set":
+				changed.groups = append(changed.groups, storage.RelayGroup{ExternalID: 43, MonitorEnabled: true})
+			case "monitor enabled":
+				changed.groups[0].MonitorEnabled = false
+			}
+			if publicMonitorScope(changed.station, changed.groups) == original.scope {
+				t.Fatalf("scope ignored metric input %s", field)
+			}
+		})
+	}
+
+	for _, field := range []string{"name", "description", "platform", "status", "rate", "order"} {
+		t.Run("display "+field, func(t *testing.T) {
+			changed := original
+			changed.groups = append([]storage.RelayGroup(nil), original.groups...)
+			switch field {
 			case "name":
 				changed.groups[0].Name += "changed"
 			case "description":
 				changed.groups[0].Description += "changed"
+			case "platform":
+				changed.groups[0].Platform = "anthropic"
 			case "status":
 				changed.groups[0].Status = "disabled"
 			case "rate":
 				changed.groups[0].RateMultiplier = 2
 			case "order":
 				changed.groups[0].SortOrder++
-			case "enabled":
-				changed.groups[0].MonitorEnabled = false
 			}
-			if publicMonitorScope(changed.station, changed.groups) == original.scope {
-				t.Fatal(fmt.Sprintf("scope ignored %s", field))
+			if publicMonitorScope(changed.station, changed.groups) != original.scope {
+				t.Fatalf("scope changed for non-metric field %s", field)
 			}
 		})
 	}

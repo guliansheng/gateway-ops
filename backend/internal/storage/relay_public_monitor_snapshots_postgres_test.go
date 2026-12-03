@@ -54,25 +54,30 @@ func TestRelayPublicMonitorSnapshotsPostgres(t *testing.T) {
 		}
 		return snapshot
 	}
-	original := row(1, "90m", "source-a", now.Add(-10*time.Minute), `{"marker":"original"}`)
+	originalAt := now.Add(-45 * 24 * time.Hour)
+	original := row(1, "90m", "source-a", originalAt, fmt.Sprintf(`{"marker":"original","range_start":%q,"range_end":%q,"updated_at":%q,"groups":[{"id":9,"request_count":17}],"data_complete":true}`, originalAt.Add(-90*time.Minute).Format(time.RFC3339Nano), originalAt.Format(time.RFC3339Nano), originalAt.Format(time.RFC3339Nano)))
 	save(original)
+	var originalID uint
 	for attempt := 0; attempt < 2; attempt++ {
-		got := load(1, "90m", "source-a")
-		if got == nil || !got.SnapshotAt.Equal(original.SnapshotAt) || got.SnapshotJSON != original.SnapshotJSON {
-			t.Fatalf("read must retain original timestamp and values: %+v", got)
+		// A newly constructed repository models the persistence side of restart.
+		restarted := NewRelayStations(db)
+		got, err := restarted.LoadPublicMonitorSnapshot(ctx, 1, "90m", original.ScopeHash, now)
+		if err != nil || got == nil || !got.SnapshotAt.Equal(original.SnapshotAt) || got.SnapshotJSON != original.SnapshotJSON {
+			t.Fatalf("45-day restart read must retain original timestamp and values: got=%+v err=%v", got, err)
 		}
+		originalID = got.ID
 	}
 	save(row(1, "90m", "source-a", original.SnapshotAt.Add(-time.Second), `{"marker":"older"}`))
 	save(row(1, "90m", "source-a", original.SnapshotAt, `{"marker":"equal"}`))
-	if got := load(1, "90m", "source-a"); got == nil || got.SnapshotJSON != original.SnapshotJSON {
-		t.Fatalf("old/equal completion overwrote latest: %+v", got)
+	if got := load(1, "90m", "source-a"); got == nil || got.ID != originalID || got.SnapshotJSON != original.SnapshotJSON || !got.SnapshotAt.Equal(original.SnapshotAt) {
+		t.Fatalf("old/equal completion overwrote latest payload, time or identity: %+v", got)
 	}
 	newer := row(1, "90m", "source-a", now.Add(-5*time.Minute), `{"marker":"newer"}`)
 	save(newer)
 	save(row(2, "90m", "source-a", newer.SnapshotAt, `{"marker":"other-station"}`))
 	save(row(1, "24h", "source-a", newer.SnapshotAt, `{"marker":"other-range"}`))
 	save(row(1, "90m", "source-b", newer.SnapshotAt, `{"marker":"other-scope"}`))
-	if got := load(1, "90m", "source-a"); got == nil || got.SnapshotJSON != newer.SnapshotJSON || !got.SnapshotAt.Equal(newer.SnapshotAt) {
+	if got := load(1, "90m", "source-a"); got == nil || got.ID != originalID || got.SnapshotJSON != newer.SnapshotJSON || !got.SnapshotAt.Equal(newer.SnapshotAt) {
 		t.Fatalf("new completion or scope isolation failed: %+v", got)
 	}
 	for _, key := range []struct {
@@ -87,27 +92,70 @@ func TestRelayPublicMonitorSnapshotsPostgres(t *testing.T) {
 		t.Fatal("unknown exact scope must miss")
 	}
 
-	// Inserts bypassing repository validation model legacy/corrupt stored rows.
-	for _, invalid := range []RelayPublicMonitorSnapshot{
-		row(1, "90m", "expired", now.Add(-31*time.Minute), `{}`),
-		row(1, "90m", "future", now.Add(time.Minute), `{}`),
-		row(1, "90m", "oversize", now.Add(-time.Minute), fmt.Sprintf(`{"padding":"%s"}`, strings.Repeat("x", MaxRelayPublicMonitorSnapshotBytes))),
-	} {
+	// All supported ranges retain old completed captures until a newer result
+	// replaces them or the bounded table capacity is exceeded.
+	for _, rangeKey := range []string{"90m", "yesterday", "24h", "7d", "30d"} {
+		historical := row(1, rangeKey, "history", now.Add(-45*24*time.Hour), fmt.Sprintf(`{"marker":"history-%s"}`, rangeKey))
+		save(historical)
+		if got := load(1, rangeKey, "history"); got == nil || got.SnapshotJSON != historical.SnapshotJSON || !got.SnapshotAt.Equal(historical.SnapshotAt) {
+			t.Fatalf("range %s discarded or rewrote 45-day capture: %+v", rangeKey, got)
+		}
+	}
+
+	// Inserts bypassing repository validation model corrupt stored rows. Removal
+	// of the display-age cutoff must not relax future/version/byte filtering.
+	future := row(1, "90m", "future", now.Add(time.Minute), `{}`)
+	oversize := row(1, "90m", "oversize", now.Add(-time.Minute), fmt.Sprintf(`{"padding":"%s"}`, strings.Repeat("x", MaxRelayPublicMonitorSnapshotBytes)))
+	empty := row(1, "90m", "empty", now.Add(-time.Minute), "")
+	oldVersion := row(1, "90m", "old-version", now.Add(-time.Minute), `{}`)
+	oldVersion.SnapshotVersion = 2
+	for _, invalid := range []RelayPublicMonitorSnapshot{future, oversize, empty, oldVersion} {
 		if err := db.Create(&invalid).Error; err != nil {
 			t.Fatal(err)
 		}
 		got, err := repo.LoadPublicMonitorSnapshot(ctx, invalid.RelayStationID, invalid.RangeKey, invalid.ScopeHash, now)
 		if err != nil || got != nil {
-			t.Fatalf("query must reject expired/future/oversize row: %v %v", got != nil, err)
+			t.Fatalf("query accepted future/unsupported/oversize/empty row: got=%+v err=%v", got, err)
 		}
 	}
-	oldVersion := row(1, "90m", "old-version", now.Add(-time.Minute), `{}`)
-	oldVersion.SnapshotVersion = 2
-	if err := db.Create(&oldVersion).Error; err != nil {
+	candidates, err := repo.PublicMonitorSnapshotCandidates(ctx, 1, "90m", now)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := load(1, "90m", "old-version"); got != nil {
-		t.Fatal("unsupported stored version must miss")
+	foundHistory := false
+	for index, candidate := range candidates {
+		if candidate.RelayStationID != 1 || candidate.RangeKey != "90m" || candidate.SnapshotVersion != 1 || candidate.SnapshotAt.After(now) || len(candidate.SnapshotJSON) == 0 || len(candidate.SnapshotJSON) > MaxRelayPublicMonitorSnapshotBytes {
+			t.Fatalf("candidate read leaked wrong station/range or invalid projection: %+v", candidate)
+		}
+		if candidate.ScopeHash == scope("history") {
+			foundHistory = candidate.SnapshotAt.Equal(now.Add(-45*24*time.Hour)) && candidate.SnapshotJSON == `{"marker":"history-90m"}`
+		}
+		if index > 0 {
+			previous := candidates[index-1]
+			if previous.SnapshotAt.Before(candidate.SnapshotAt) || (previous.SnapshotAt.Equal(candidate.SnapshotAt) && previous.ID < candidate.ID) {
+				t.Fatalf("candidates not ordered newest timestamp then id: %+v then %+v", previous, candidate)
+			}
+		}
+	}
+	if !foundHistory {
+		t.Fatal("candidate compatibility read discarded or rewrote old capture")
+	}
+	// Pruning within capacity removes only orphaned/deleted sources, never age.
+	save(row(999, "90m", "orphan", now.Add(-time.Second), `{}`))
+	save(row(3, "90m", "deleted", now.Add(-time.Second), `{}`))
+	if err := repo.PrunePublicMonitorSnapshots(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"orphan", "deleted"} {
+		var count int64
+		if err := db.Model(&RelayPublicMonitorSnapshot{}).Where("scope_hash = ?", scope(label)).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("deleted/missing source %q retained: count=%d err=%v", label, count, err)
+		}
+	}
+	for _, rangeKey := range []string{"90m", "yesterday", "24h", "7d", "30d"} {
+		if got := load(1, rangeKey, "history"); got == nil || !got.SnapshotAt.Equal(now.Add(-45*24*time.Hour)) || got.SnapshotJSON != fmt.Sprintf(`{"marker":"history-%s"}`, rangeKey) {
+			t.Fatalf("age-only prune removed valid history for %s: %+v", rangeKey, got)
+		}
 	}
 
 	var workers sync.WaitGroup
@@ -133,22 +181,48 @@ func TestRelayPublicMonitorSnapshotsPostgres(t *testing.T) {
 
 	// More source generations than the retained table budget, plus rows that
 	// must disappear even when their capture timestamp would otherwise be kept.
-	for i := 0; i < 140; i++ {
-		save(row(1, "90m", fmt.Sprintf("generation-%d", i), now.Add(time.Duration(i-200)*time.Second), `{}`))
+	for i := 0; i < 1100; i++ {
+		save(row(1, "90m", fmt.Sprintf("generation-%d", i), now.Add(-2*time.Hour), fmt.Sprintf(`{"sequence":%d}`, i)))
 	}
 	save(row(999, "90m", "orphan", now.Add(-time.Second), `{}`))
 	save(row(3, "90m", "deleted", now.Add(-time.Second), `{}`))
-	save(row(1, "90m", "ancient", now.Add(-31*24*time.Hour), `{}`))
+	// Record the exact ranking before pruning, including deterministic ID ties.
+	var expected []RelayPublicMonitorSnapshot
+	if err := db.Where("relay_station_id NOT IN (?, ?)", 999, 3).Order("snapshot_at DESC, id DESC").Limit(1024).Find(&expected).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(expected) != 1024 {
+		t.Fatalf("fixture did not exceed the retained-row budget: %d", len(expected))
+	}
 	if err := repo.PrunePublicMonitorSnapshots(ctx, now); err != nil {
 		t.Fatal(err)
 	}
-	var count int64
-	if err := db.Model(&RelayPublicMonitorSnapshot{}).Count(&count).Error; err != nil || count != 128 {
-		t.Fatalf("prune count = %d, error = %v", count, err)
+	var actual []RelayPublicMonitorSnapshot
+	if err := db.Order("snapshot_at DESC, id DESC").Find(&actual).Error; err != nil {
+		t.Fatal(err)
 	}
-	for _, label := range []string{"orphan", "deleted", "ancient"} {
+	if len(actual) != 1024 {
+		t.Fatalf("prune retained %d rows, want 1024", len(actual))
+	}
+	for index, got := range actual {
+		want := expected[index]
+		if got.ID != want.ID || got.RelayStationID != want.RelayStationID || got.RangeKey != want.RangeKey || got.ScopeHash != want.ScopeHash || got.SnapshotVersion != want.SnapshotVersion || got.SnapshotJSON != want.SnapshotJSON || !got.SnapshotAt.Equal(want.SnapshotAt) {
+			t.Fatalf("capacity prune changed capture or deterministic ranking at %d: got=%+v want=%+v", index, got, want)
+		}
+	}
+	for _, label := range []string{"orphan", "deleted", "generation-0"} {
+		var count int64
 		if err := db.Model(&RelayPublicMonitorSnapshot{}).Where("scope_hash = ?", scope(label)).Count(&count).Error; err != nil || count != 0 {
-			t.Fatalf("obsolete row %q retained: %d %v", label, count, err)
+			t.Fatalf("orphan or excess oldest/tied row %q retained: count=%d err=%v", label, count, err)
+		}
+	}
+	candidates, err = repo.PublicMonitorSnapshotCandidates(ctx, 1, "90m", now)
+	if err != nil || len(candidates) != 128 {
+		t.Fatalf("candidate reader lost its bounded 128-row budget: count=%d err=%v", len(candidates), err)
+	}
+	for _, candidate := range candidates {
+		if candidate.RelayStationID != 1 || candidate.RangeKey != "90m" || candidate.SnapshotVersion != 1 || candidate.SnapshotAt.After(now) || len(candidate.SnapshotJSON) == 0 || len(candidate.SnapshotJSON) > MaxRelayPublicMonitorSnapshotBytes {
+			t.Fatalf("bounded candidate read relaxed validation: %+v", candidate)
 		}
 	}
 }

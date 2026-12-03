@@ -952,6 +952,8 @@ export interface PublicGroupMonitorGroup {
 	group_status?: string
 	status: PublicGroupMonitorStatus
 	data_complete: boolean
+	/** This group's original completed metrics are being shown as history. */
+	stale?: boolean
 	collection_issue?: "timeout" | "pagination_limit" | "upstream_error" | "invalid_response" | "rate_limited" | "collecting"
 	updated_at: string
 	latest_call_at?: string | null
@@ -983,11 +985,13 @@ export interface PublicGroupMonitorSummary {
 export interface PublicGroupMonitorView {
 	station_id: number
 	station_name: string
-	range: "90m" | "24h" | "7d" | "30d"
+	range: "90m" | "yesterday" | "24h" | "7d" | "30d"
 	configuration_key?: string
 	updated_at: string
 	stale?: boolean
 	refreshing?: boolean
+	/** False when independent group histories cannot form a single station snapshot. */
+	summary_complete?: boolean
 	groups: PublicGroupMonitorGroup[]
 	summary: PublicGroupMonitorSummary
 }

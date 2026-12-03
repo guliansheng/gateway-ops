@@ -26,7 +26,7 @@ var errMonitorMissingGroup = errors.New("monitor station row has no group attrib
 // Coverage is stored separately for each group, source, credential and range.
 func (s *Service) fetchMonitorStationDeltas(ctx context.Context, baseURL, key string, groups []storage.RelayGroup, monitored []int, now time.Time, config monitorWindowConfig) ([]monitorFetchResult, [2]bool) {
 	var done [2]bool
-	if len(monitored) < monitorStationMinGroups {
+	if len(monitored) < monitorStationMinGroups || config.key == "yesterday" {
 		return nil, done
 	}
 	since := monitorWindowStart(now, config)

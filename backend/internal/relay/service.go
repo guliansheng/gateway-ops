@@ -91,6 +91,8 @@ type Service struct {
 	publicMonitorFlights           singleflight.Group
 	publicMonitorRevisions         map[uint]uint64
 	publicMonitorScopes            map[uint]string
+	publicMonitorVisited           map[string]bool
+	publicMonitorWarmRanges        map[uint]int
 	publicMonitorRefreshes         map[string]*publicMonitorRefresh
 	monitorWarmMu                  sync.Mutex
 	monitorWarmCursor              uint

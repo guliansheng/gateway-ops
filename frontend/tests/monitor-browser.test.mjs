@@ -2,7 +2,8 @@
 // All API calls (including writes) are mocked; the backend proxy is disabled and
 // external requests are blocked. No real station data, configuration or model calls are used.
 import { createRequire } from "node:module"
-import { dirname, resolve } from "node:path"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import assert from "node:assert/strict"
 
@@ -39,8 +40,8 @@ createRoot(document.getElementById('root')).render(<StrictMode><BrowserRouter><n
 const port = Number(process.env.MONITOR_TEST_PORT || 3011)
 const unexpectedRequests = []
 const server = await createServer({
-  root, configFile: `${root}/vite.config.ts`,
-  server: { host: "127.0.0.1", port, strictPort: true, watch: null },
+  root, configFile: `${root}/vite.config.ts`, cacheDir: join(tmpdir(), `gatewayops-monitor-vite-${process.pid}`, "node_modules", ".vite"),
+  server: { host: "127.0.0.1", port, strictPort: true, watch: { ignored: ["**/*"] } },
   plugins: [{
     name: "isolated-monitor-test", enforce: "pre",
     config(config) {
@@ -145,7 +146,7 @@ function monitorView(range, stationID = 1, { configurationKey = `station-${stati
       group.buckets = group.buckets.map((bucket) => ({ ...bucket, data_complete: false }))
     }
   }
-  return { station_id: stationID, station_name: "测试站", range, configuration_key: configurationKey, updated_at: now, groups, summary: { total: groups.length, available: range === "24h" ? 0 : 4, idle: range === "24h" ? 0 : 1, degraded: 0, unavailable: 0, disabled: 0, unknown: range === "24h" ? groups.length : 6 } }
+  return { station_id: stationID, station_name: "测试站", range, configuration_key: configurationKey, summary_complete: groups.every((group) => group.data_complete === true), updated_at: now, groups, summary: { total: groups.length, available: range === "24h" ? 0 : 4, idle: range === "24h" ? 0 : 1, degraded: 0, unavailable: 0, disabled: 0, unknown: range === "24h" ? groups.length : 6 } }
 }
 function singleMonitorView(stationID, range, name, { stale = false, refreshing = false, cold = false, score = 90, cacheRate = 0.75, latency = 120, configurationKey = `station-${stationID}-config-a`, updatedAt } = {}) {
   const data = monitorView(range, stationID, { configurationKey })
@@ -169,6 +170,7 @@ function singleMonitorView(stationID, range, name, { stale = false, refreshing =
     group.first_token_ms = null
   }
   data.groups = [group]
+  data.summary_complete = !cold
   data.summary = { total: 1, available: cold ? 0 : 1, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: cold ? 1 : 0 }
   return data
 }
@@ -176,12 +178,46 @@ function partialMonitorView(stationID, range, name, options = {}) {
   const data = singleMonitorView(stationID, range, name, options)
   data.stale = false
   data.refreshing = options.refreshing ?? false
+  data.summary_complete = false
   data.groups = data.groups.map((group) => ({ ...group, status: "unknown", data_complete: false, collection_issue: "collecting", cache_sample_status: "incomplete", buckets: group.buckets.map((bucket) => ({ ...bucket, data_complete: false })) }))
   data.summary = { total: 1, available: 0, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: 1 }
   return data
 }
 function staleProjection(data, updatedAt = new Date(Date.now() - 90000).toISOString()) {
   return { ...structuredClone(data), stale: true, refreshing: true, updated_at: updatedAt }
+}
+function twoGroupMonitorView(stationID, range, {
+  configurationKey = `station-${stationID}-config-a`,
+  names = ["旧甲组", "旧乙组"],
+  scores = [90, 60],
+  cacheRates = [0.75, 0.4],
+  latencies = [120, 350],
+  updatedAt = new Date().toISOString(),
+} = {}) {
+  const data = singleMonitorView(stationID, range, names[0], { configurationKey, score: scores[0], cacheRate: cacheRates[0], latency: latencies[0], updatedAt })
+  data.groups = names.map((name, index) => {
+    const group = structuredClone(data.groups[0])
+    const score = scores[index]
+    group.external_id = 101 + index
+    group.name = name
+    group.updated_at = updatedAt
+    group.success_count = score
+    group.failure_count = 100 - score
+    group.cache_rate = cacheRates[index]
+    group.cache_rate_read_tokens = Math.round(4000000 * cacheRates[index])
+    group.first_token_ms = latencies[index]
+    group.buckets = group.buckets.map((bucket) => ({ ...bucket, start_at: updatedAt, end_at: updatedAt, success_count: score, failure_count: 100 - score, availability: score / 100, first_token_ms: latencies[index] }))
+    return group
+  })
+  data.updated_at = updatedAt
+  data.summary_complete = true
+  data.summary = { total: 2, available: 2, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: 0 }
+  return data
+}
+async function expectNoMonitorStatusUi(page) {
+  assert.equal(await page.locator("[data-public-monitor-snapshot]").count(), 0, "no monitor loading, collecting, refreshing or failure banner is rendered")
+  assert.equal(await page.getByRole("alert").count(), 0, "monitor errors do not create alert banners")
+  assert.doesNotMatch(await page.locator("[data-public-page-header]").innerText(), /后台正在采集|后台正在静默采集|更新失败|读取失败|正在刷新|加载中/)
 }
 let browser
 try {
@@ -305,24 +341,28 @@ try {
   await page.evaluate((data) => localStorage.setItem("gatewayops:group-monitor:v6:1:90m", JSON.stringify(data)), oldCache)
   monitorFailures.add("90m")
   await page.goto(`${base}/public/relay-monitor/1`)
-  await page.getByRole("alert").filter({ hasText: "模拟监控刷新失败" }).waitFor()
+  await page.getByRole("heading", { name: "渠道状态", exact: true }).waitFor()
   assert.equal(await page.getByRole("heading", { name: "旧版缓存不应展示", exact: true }).count(), 0)
-  assert.equal(await page.locator("article").count(), 0, "v6 partial samples must not be reused after the completeness fix")
+  assert.equal(await page.locator("article").count(), 0, "obsolete partial cache is ignored; a failed first read leaves the body empty")
+  assert.equal(await page.getByRole("alert").count(), 0, "read errors do not add a status banner")
+  assert.doesNotMatch(await page.locator("body").innerText(), /监控读取失败|更新失败|正在采集|加载中/)
   monitorFailures.delete("90m")
   await page.getByRole("button", { name: "刷新监控", exact: true }).click()
   await page.getByRole("heading", { name: "可用率90%", exact: true }).waitFor()
-  assert.equal(await page.locator("article").count(), 11, "fresh response replaces pending UI with current cards")
-  console.log("PASS: obsolete browser cache is ignored and only freshly fetched monitor data is rendered")
+  assert.equal(await page.locator("article").count(), 11, "fresh response displays current group cards")
+  console.log("PASS: obsolete cache is ignored; first-read errors show no banner and fresh data renders after manual retry")
   await page.getByRole("heading", { name: "降智检测", exact: true }).first().waitFor()
   assert.equal(await page.locator("article").filter({ has: page.getByRole("heading", { name: "可用率90%", exact: true }) }).getByText("倍率 1.235x", { exact: true }).count(), 1)
   assert.equal(await page.locator("article").filter({ has: page.getByRole("heading", { name: "无请求", exact: true }) }).getByText("样本不足", { exact: true }).count(), 1)
   assert.equal(await page.locator("article").filter({ has: page.getByRole("heading", { name: "可用率90%", exact: true }) }).getByText("75.0%", { exact: true }).count(), 1)
   const monitorHeader = page.locator("[data-public-header-details]").last()
   const summaryText = await monitorHeader.innerText()
-  assert.match(summaryText, /完整分组 5\/11/)
-  assert.match(summaryText, /已完整分组可用率 64\.8%/)
-  assert.match(summaryText, /缓存率 50\.0% · 有效组 5\/11（按有效样本 Token 加权）/)
-  assert.doesNotMatch(summaryText, /99\.\d%|100\.0%/, "millions of incomplete fake successes must not contaminate the complete-group availability")
+  assert.match(summaryText, /11 组 · 汇总 —/)
+  assert.match(summaryText, /可用率 —/)
+  assert.match(summaryText, /缓存率 — · 有效组 —\/11（按有效样本 Token 加权）/)
+  assert.doesNotMatch(summaryText, /64\.8%|50\.0%|99\.\d%|100\.0%/, "mixed-time groups must not be added into a seemingly coherent headline summary")
+  assert.equal(await page.locator("[data-public-monitor-snapshot]").count(), 0, "mixed completeness has no loading/collecting banner")
+  assert.equal(await page.getByRole("alert").count(), 0, "mixed completeness has no warning banner")
   assert.doesNotMatch((await page.locator("article").allInnerTexts()).join("\n"), /条流式请求|prompt tokens|缓存样本：/)
   for (const [score, colorClass] of [[90, "bg-emerald-600"], [70, "bg-emerald-300"], [50, "bg-yellow-400"], [49, "bg-red-500"]]) {
     const card = page.locator("article").filter({ has: page.getByRole("heading", { name: `可用率${score}%`, exact: true }) })
@@ -333,31 +373,22 @@ try {
     assert.ok(parseFloat(style.radius) > 12, style.radius)
     assert.doesNotMatch(await card.innerText(), /糖果题|gpt-6-astra|none|每 30 分钟|仅显示通过情况/)
   }
-  for (const [name, explanation] of [
-    ["分页上限组", "日志量超出本次采集上限，可缩短时间范围后查看。"],
-    ["超时组", "本次采集超时，稍后自动重试。"],
-    ["日志异常组", "日志源暂时异常，稍后自动重试。"],
-    ["响应异常组", "日志源响应异常，稍后自动重试。"],
-    ["后台采集组", "历史日志等待更新，页面会自动检查。"],
-    ["旧版不完整组", "本次日志采集不完整，稍后自动重试。"],
-  ]) {
+  for (const name of ["分页上限组", "超时组", "日志异常组", "响应异常组", "后台采集组", "旧版不完整组"]) {
     const card = page.locator("article").filter({ has: page.getByRole("heading", { name, exact: true }) })
-    assert.equal(await card.getByText("数据不完整", { exact: true }).count(), 1)
+    assert.equal(await card.getByText("未知", { exact: true }).count(), 1, "an incomplete group is visibly unknown rather than healthy")
     assert.equal(await card.getByText("正常", { exact: true }).count(), 0, "an incomplete group must not claim a healthy status")
-    assert.equal(await card.getByText(explanation, { exact: true }).count(), 1)
-    const metricValues = await card.locator("[data-public-monitor-metrics]").evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent))
-    assert.deepEqual(metricValues, ["—", name === "日志异常组" ? "25.0%" : "采集不完整", "—"])
+    assert.deepEqual(await card.locator("[data-public-monitor-metrics]").evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), ["—", "—", "—"], "all incomplete measurements render unknown instead of fabricated zero/current values")
     const bar = card.locator('button[role="listitem"]').first()
     assert.match(await bar.getAttribute("class"), /bg-zinc-300/)
     assert.doesNotMatch(await bar.getAttribute("class"), /bg-emerald|bg-yellow|bg-red/)
-    assert.match(await bar.getAttribute("aria-label"), /数据不完整，已采集 1000000 次，指标为部分数据/)
+    assert.match(await bar.getAttribute("aria-label"), /未知，—$/)
+    assert.doesNotMatch(await card.innerText(), /日志量超出|本次采集超时|日志源暂时异常|历史日志等待更新|数据不完整/)
   }
   const incompleteBar = page.locator("article").filter({ has: page.getByRole("heading", { name: "分页上限组", exact: true }) }).locator('button[role="listitem"]').first()
   await incompleteBar.hover()
   await page.getByRole("tooltip").waitFor()
   const partialTooltip = await page.getByRole("tooltip").innerText()
-  assert.match(partialTooltip, /已采集 1000000 次，指标为部分数据/)
-  assert.doesNotMatch(partialTooltip, /可用率|首 Token|100\.0%|1ms/)
+  assert.doesNotMatch(partialTooltip, /可用率|首 Token|已采集|数据不完整|100\.0%|1ms/)
   await page.getByRole("heading", { name: "渠道状态", exact: true }).hover()
   console.log("PASS: complete-group summary excludes fake 100% samples; ready cache groups stay token-weighted; incomplete cards and timeline are neutral with issue-specific hints")
   const candyCard = page.locator("article").filter({has:page.getByRole("heading",{name:"可用率90%",exact:true})})
@@ -434,36 +465,46 @@ try {
   console.log("PASS: three metric cards with cache sample quality, bucket tooltip without cache details, natural top-to-bottom content, same-row card heights, bottom whitespace and no degradation configuration summary")
   const writesBeforePublicRefresh = writes.length
   const mixedSnapshotTime = await page.locator('[data-public-page-header] time[datetime]').getAttribute("datetime")
-  const mixedSnapshotMetrics = await page.locator("[data-public-monitor-metrics]").first().innerText()
+  const mixedSnapshotMetrics = await page.locator("[data-public-monitor-metrics]").first().evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent))
+  assert.match(await monitorHeader.innerText(), /11 组 · 汇总 —/)
+  assert.match(await monitorHeader.innerText(), /可用率 —/)
+  assert.match(await monitorHeader.innerText(), /缓存率 — · 有效组 —\/11（按有效样本 Token 加权）/)
+  assert.doesNotMatch(await monitorHeader.innerText(), /64\.8%|50\.0%|99\.\d%|100\.0%/)
   monitorFailures.add("90m")
   await page.getByRole("button", { name: "刷新监控", exact: true }).click()
-  await page.getByRole("alert").filter({ hasText: "模拟监控刷新失败" }).waitFor()
+  await page.waitForFunction(() => !document.querySelector('button[aria-label="刷新监控"]')?.disabled)
   assert.equal(await page.locator("article").count(), 11, "a failed refresh retains the existing mixed-completeness cards")
-  assert.match(await page.locator("[data-public-monitor-snapshot]").innerText(), /监控读取失败/)
-  assert.doesNotMatch(await page.locator("[data-public-monitor-snapshot]").innerText(), /保留上次完整数据/, "a partly collected result must not be described as wholly complete")
+  await expectNoMonitorStatusUi(page)
   assert.equal(await page.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), mixedSnapshotTime)
-  assert.equal(await page.locator("[data-public-monitor-metrics]").first().innerText(), mixedSnapshotMetrics)
+  assert.deepEqual(await page.locator("[data-public-monitor-metrics]").first().evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), mixedSnapshotMetrics)
+  assert.match(await page.locator("article").first().innerText(), /上次可用率/, "completed individual groups retain their own old measurements")
   monitorFailures.delete("90m")
   const response24h = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/group-monitor") && new URL(response.url()).searchParams.get("range") === "24h")
-  await page.getByRole("tab", { name: "24h", exact: true }).click()
+  await page.getByRole("tab", { name: "24小时", exact: true }).click()
   await response24h
-  await page.waitForFunction(() => document.querySelector('[role="tab"][aria-selected="true"]')?.textContent === "24h")
+  await page.waitForFunction(() => document.querySelector('[role="tab"][aria-selected="true"]')?.textContent === "24小时")
   await page.getByRole("heading", { name: "可用率90%", exact: true }).waitFor()
   const allIncompleteSummary = await monitorHeader.innerText()
-  assert.match(allIncompleteSummary, /完整分组 0\/11/)
-  assert.match(allIncompleteSummary, /已完整分组可用率 —/)
-  assert.match(allIncompleteSummary, /缓存率 样本不足 · 有效组 0\/11/)
-  assert.doesNotMatch(allIncompleteSummary, /64\.8%|50\.0%/)
+  assert.match(allIncompleteSummary, /11 组 · 汇总 —/)
+  assert.match(allIncompleteSummary, /可用率 —/)
+  assert.match(allIncompleteSummary, /缓存率 — · 有效组 —\/11（按有效样本 Token 加权）/)
+  assert.doesNotMatch(allIncompleteSummary, /64\.8%|50\.0%|99\.\d%|100\.0%/)
+  const yesterdayResponse = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/group-monitor") && new URL(response.url()).searchParams.get("range") === "yesterday")
+  await page.getByRole("tab", { name: "昨天", exact: true }).click()
+  await yesterdayResponse
+  await page.waitForFunction(() => document.querySelector('[role="tab"][aria-selected="true"]')?.textContent === "昨天")
+  await page.getByRole("heading", { name: "可用率90%", exact: true }).waitFor()
+  assert.match(await page.locator("article").first().innerText(), /昨天 · 每格 1 小时/)
   const response90m = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/group-monitor") && new URL(response.url()).searchParams.get("range") === "90m")
   await page.getByRole("tab", { name: "90m", exact: true }).click()
   await response90m
   await page.getByRole("heading", { name: "可用率90%", exact: true }).waitFor()
-  assert.match(await monitorHeader.innerText(), /完整分组 5\/11/)
+  assert.match(await monitorHeader.innerText(), /11 组 · 汇总 —/)
   const response7d = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/group-monitor") && new URL(response.url()).searchParams.get("range") === "7d")
   await page.getByRole("tab", { name: "7d", exact: true }).click()
   await response7d
   await page.getByRole("heading", { name: "可用率90%", exact: true }).waitFor()
-  assert.match(await monitorHeader.innerText(), /完整分组 5\/11/)
+  assert.match(await monitorHeader.innerText(), /11 组 · 汇总 —/)
   assert.ok(monitorRequests.filter((range) => range === "90m").length >= 4)
   assert.ok(monitorRequests.includes("24h") && monitorRequests.includes("7d"), "range switches request their own window")
   assert.equal(writes.length, writesBeforePublicRefresh, "public monitor refreshes and range switches never send writes")
@@ -482,16 +523,16 @@ try {
   await statePage.clock.install()
   statePage.on("pageerror", (error) => errors.push(error.message))
   const stateSummary = statePage.locator("[data-public-header-details]").last()
-  const stateNotice = statePage.locator("[data-public-monitor-snapshot]")
   const stateMetrics = statePage.locator("[data-public-monitor-metrics]")
   const clickRefresh = async () => {
     await statePage.waitForFunction(() => !document.querySelector('button[aria-label="刷新监控"]')?.disabled)
     await statePage.getByRole("button", { name: "刷新监控", exact: true }).click()
   }
-  const refreshAndWait = async (stationID = 1, range = "90m") => {
-    const response = statePage.waitForResponse((item) => new URL(item.url()).pathname === `/api/public/relay-stations/${stationID}/group-monitor` && new URL(item.url()).searchParams.get("range") === range && item.status() === 200)
+  const refreshAndWait = async (stationID = 1, range = "90m", status = 200) => {
+    const response = statePage.waitForResponse((item) => new URL(item.url()).pathname === `/api/public/relay-stations/${stationID}/group-monitor` && new URL(item.url()).searchParams.get("range") === range && item.status() === status)
     await clickRefresh()
     await response
+    await statePage.waitForFunction(() => !document.querySelector('button[aria-label="刷新监控"]')?.disabled)
   }
   const expectMetrics = async (values) => {
     await statePage.waitForFunction((expected) => {
@@ -500,59 +541,74 @@ try {
     }, values)
     assert.deepEqual(await stateMetrics.first().evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), values)
   }
-  const expectNeutralSummary = async (count = 1) => {
+  const expectMetricLabels = async (values) => assert.deepEqual(await stateMetrics.first().evaluate((el) => [...el.children].map((metric) => metric.firstElementChild.textContent)), values)
+  const expectUnknownSummary = async () => {
     const text = await stateSummary.innerText()
-    assert.match(text, new RegExp(`完整分组 0/${count}`))
+    assert.match(text, /汇总 —/)
     assert.match(text, /可用率 —/)
-    assert.match(text, new RegExp(`有效组 0/${count}`))
+    assert.match(text, /缓存率 — · 有效组 —\/1（按有效样本 Token 加权）/)
     assert.doesNotMatch(text, /90\.0%|75\.0%|64\.8%|50\.0%/)
   }
-  const expectNoCurrentSummary = async () => {
+  const expectEmptySummary = async () => {
     const text = await stateSummary.innerText()
-    assert.match(text, /完整分组 0\/0/)
+    assert.match(text, /0 组 · 完整分组 0\/0/)
     assert.match(text, /可用率 —/)
     assert.match(text, /有效组 0\/0/)
-    assert.doesNotMatch(text, /90\.0%|75\.0%|64\.8%|50\.0%/)
   }
   const expectMobile = async (state) => {
     for (const width of [360, 390]) {
       await statePage.setViewportSize({ width, height: 844 })
       assert.ok(await statePage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `${state} mobile overflow at ${width}px`)
-      assert.ok(await stateNotice.isVisible(), `${state} notice stays visible on mobile`)
+      await expectNoMonitorStatusUi(statePage)
     }
   }
-  monitorReplies.set("1:90m", singleMonitorView(1, "90m", "冷启动元数据分组", { cold: true, refreshing: true }))
+  const coldView = singleMonitorView(1, "90m", "冷启动元数据分组", { cold: true, refreshing: true })
+  monitorReplies.set("1:90m", coldView)
   const coldResponse = statePage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && response.status() === 200)
   await statePage.goto(`${base}/__monitor-public-test__/1`)
-  await stateNotice.waitFor()
   const coldTiming = (await (await coldResponse).finished(), (await coldResponse).request().timing())
   assert.ok(coldTiming.responseEnd - coldTiming.requestStart < 2000, `mock cold response is quick: ${JSON.stringify(coldTiming)}`)
-  assert.match(await stateNotice.innerText(), /后台正在采集，完成后自动更新。/)
+  assert.equal(await statePage.getByRole("heading", { name: "冷启动元数据分组", exact: true }).count(), 1, "available cold metadata is rendered even though no metrics are known")
   assert.equal(await statePage.locator('[data-public-page-header] time[datetime="0001-01-01T00:00:00Z"]').count(), 0)
-  assert.equal(await statePage.locator("article").count(), 0, "collecting snapshots do not display old cards")
-  assert.equal(await statePage.getByText("当前没有开启监控的分组", { exact: true }).count(), 0)
+  await expectMetrics(["—", "—", "—"])
+  await expectUnknownSummary()
+  await expectNoMonitorStatusUi(statePage)
+  const coldCard = statePage.locator("article").filter({ has: statePage.getByRole("heading", { name: "冷启动元数据分组", exact: true }) })
+  assert.equal(await coldCard.getByText("未知", { exact: true }).count(), 1, "cold incomplete metrics are never styled as normal or represented as zeros")
+  assert.notEqual(await coldCard.getAttribute("data-monitor-group-stale"), "true")
   await expectMobile("cold")
   await statePage.setViewportSize({ width: 1760, height: 1080 })
   const baselineView = singleMonitorView(1, "90m", "冷启动完成分组")
   monitorReplies.set("1:90m", baselineView)
-  await statePage.clock.runFor(2100)
+  await refreshAndWait()
   await statePage.getByRole("heading", { name: "冷启动完成分组", exact: true }).waitFor()
-  await stateNotice.waitFor({ state: "hidden" })
   await expectMetrics(["90.0%", "75.0%", "120ms"])
+  await expectNoMonitorStatusUi(statePage)
   assert.match(await stateSummary.innerText(), /完整分组 1\/1/)
-  console.log("PASS: cold metadata responds quickly without waiting for upstream; zero timestamp stays hidden; polling transitions to fresh without manual reload")
+  assert.doesNotMatch(await statePage.locator("[data-public-header-metadata]").innerText(), /秒后刷新|正在刷新/, "background cadence does not add changing text to the header")
+  const cadenceCount = monitorRequests.length
+  await statePage.clock.runFor(29900)
+  assert.equal(monitorRequests.length, cadenceCount, "no polling before the quiet 30-second interval")
+  const cadenceRequest = statePage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && response.status() === 200)
+  await statePage.clock.runFor(200)
+  await cadenceRequest
+  await statePage.waitForFunction(() => !document.querySelector('button[aria-label="刷新监控"]')?.disabled)
+  assert.equal(monitorRequests.length, cadenceCount + 1, "one serial read after 30 seconds")
+  await expectMetrics(["90.0%", "75.0%", "120ms"])
+  await expectNoMonitorStatusUi(statePage)
+  console.log("PASS: cold metadata is unknown; completed values render with silent serial 30-second polling")
 
   const persistedPage = await context.newPage()
   await persistedPage.clock.install()
   persistedPage.on("pageerror", (error) => errors.push(error.message))
-  monitorReplies.set("1:90m", staleProjection(baselineView))
+  monitorReplies.set("1:90m", staleProjection(baselineView, baselineView.updated_at))
   const persistedResponse = persistedPage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && response.status() === 200)
   await persistedPage.goto(`${base}/__monitor-public-test__/1`)
   await persistedResponse
   await persistedPage.getByRole("heading", { name: "冷启动完成分组", exact: true }).waitFor()
   assert.equal(await persistedPage.locator("article").count(), 1, "a persisted complete stale projection is visible on first entry")
   assert.equal(await persistedPage.locator('[data-slot="skeleton"]').count(), 0, "first-entry stale projection skips the cold skeleton")
-  assert.match(await persistedPage.locator("[data-public-monitor-snapshot]").innerText(), /后台正在静默采集，页面仍显示上次完整结果/)
+  await expectNoMonitorStatusUi(persistedPage)
   assert.match(await persistedPage.locator("article").first().innerText(), /上次可用率/)
   assert.deepEqual(await persistedPage.locator("[data-public-monitor-metrics]").first().evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), ["90.0%", "75.0%", "120ms"])
   await persistedPage.close()
@@ -561,17 +617,19 @@ try {
   const baselineTimestamp = baselineView.updated_at
   const baselineGroups = baselineView.groups
   assert.equal(baselineGroups.length, 1)
-  const staleReply = staleProjection(baselineView)
+  const staleReply = staleProjection(baselineView, baselineTimestamp)
   monitorReplies.set("1:90m", staleReply)
   await clickRefresh()
-  await stateNotice.waitFor()
-  assert.match(await stateNotice.innerText(), /后台正在静默采集，页面仍显示上次完整结果/)
+  await statePage.waitForFunction(() => !document.querySelector('button[aria-label="刷新监控"]')?.disabled)
+  await expectNoMonitorStatusUi(statePage)
   assert.equal(await statePage.getByRole("heading", { name: "冷启动完成分组", exact: true }).count(), 1, "same-configuration stale reply keeps the completed group identity")
   assert.equal(await statePage.locator("article").count(), 1, "a DB stale projection must not replace completed cards with skeletons")
   assert.equal(await statePage.locator('[data-slot="skeleton"]').count(), 0, "persisted stale projections never show loading skeletons")
   assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp, "stale refresh never advances the last-complete timestamp")
   await expectMetrics(["90.0%", "75.0%", "120ms"])
-  assert.match(await stateSummary.innerText(), /上次可用率 90\.0%/)
+  assert.match(await stateSummary.innerText(), /上次可用率 90\.0%/, "a complete historical frame keeps its own coherent historical summary")
+  await expectMetricLabels(["上次可用率", "上次缓存率", "上次首 Token"])
+  assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp)
   await expectMobile("silent refresh")
 
   const partialOne = partialMonitorView(1, "90m", "冷启动完成分组", { score: 10, cacheRate: 0.1, latency: 2, configurationKey: baselineView.configuration_key, updatedAt: new Date(Date.parse(baselineTimestamp) + 10000).toISOString() })
@@ -579,7 +637,7 @@ try {
   await refreshAndWait()
   await expectMetrics(["90.0%", "75.0%", "120ms"])
   assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp, "partial reply does not advance the complete snapshot time")
-  assert.match(await stateSummary.innerText(), /上次可用率 90\.0%/)
+  await expectUnknownSummary()
 
   const partialTwo = partialMonitorView(1, "90m", "冷启动完成分组", { score: 1, cacheRate: 0.01, latency: 1, configurationKey: baselineView.configuration_key, updatedAt: new Date(Date.parse(baselineTimestamp) + 20000).toISOString() })
   monitorReplies.set("1:90m", partialTwo)
@@ -599,9 +657,8 @@ try {
   console.log("PASS: newer complete snapshot atomically replaces every metric and timestamp even with refreshing=true")
 
   monitorFailures.add("90m")
-  await clickRefresh()
-  await statePage.getByRole("alert").filter({ hasText: "模拟监控刷新失败" }).waitFor()
-  assert.match(await stateNotice.innerText(), /更新失败，保留上次完整数据/)
+  await refreshAndWait(1, "90m", 503)
+  await expectNoMonitorStatusUi(statePage)
   await expectMetrics(["80.0%", "40.0%", "250ms"])
   assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), newerTimestamp, "failed refresh retains the last complete timestamp")
   monitorFailures.delete("90m")
@@ -623,13 +680,16 @@ try {
   await statePage.getByText("当前没有开启监控的分组", { exact: true }).waitFor()
   assert.equal(await statePage.locator("article").count(), 0, "authoritative complete empty monitor set clears old cards")
   assert.equal(await statePage.locator('[data-slot="skeleton"]').count(), 0, "authoritative empty state is not treated as loading")
-  await expectNoCurrentSummary()
+  await expectEmptySummary()
   console.log("PASS: fresh complete empty configuration clears the former snapshot and displays the empty state")
 
   monitorReplies.set("1:90m", singleMonitorView(1, "90m", "切回前台后立即更新分组"))
   const requestsBeforeHidden = monitorRequests.length
-  await statePage.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }))
-  await statePage.clock.runFor(11000)
+  await statePage.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true })
+    document.dispatchEvent(new Event("visibilitychange"))
+  })
+  await statePage.clock.runFor(60000)
   assert.equal(monitorRequests.length, requestsBeforeHidden, "hidden tabs do not poll in the background")
   const resumedFetch = statePage.waitForRequest((request) => new URL(request.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(request.url()).searchParams.get("range") === "90m")
   await statePage.evaluate(() => {
@@ -656,7 +716,7 @@ try {
   await statePage.getByRole("heading", { name: "冷启动完成分组", exact: true }).waitFor()
   assert.equal(await statePage.locator("article").count(), 1, "a persisted stale projection is visible immediately when returning to its station")
   assert.equal(await statePage.locator('[data-slot="skeleton"]').count(), 0)
-  assert.match(await stateNotice.innerText(), /后台正在静默采集，页面仍显示上次完整结果/)
+  await expectNoMonitorStatusUi(statePage)
   assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp)
   await expectMetrics(["90.0%", "75.0%", "120ms"])
   for (const width of [360, 390]) {
@@ -669,7 +729,7 @@ try {
   monitorReplies.set("1:24h", async () => { await rangeGate.promise; return singleMonitorView(1, "24h", "迟到24h响应不得展示") })
   const rangeRequest = statePage.waitForRequest((request) => new URL(request.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(request.url()).searchParams.get("range") === "24h")
   const delayedRangeResponse = statePage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(response.url()).searchParams.get("range") === "24h")
-  await statePage.getByRole("tab", { name: "24h", exact: true }).click()
+  await statePage.getByRole("tab", { name: "24小时", exact: true }).click()
   await rangeRequest
   assert.equal(await statePage.getByRole("heading", { name: "冷启动完成分组", exact: true }).count(), 0, "old range never flashes under new tab")
   monitorReplies.set("1:7d", singleMonitorView(1, "7d", "七天独立分组"))
@@ -697,21 +757,20 @@ try {
   console.log("PASS: rapid range/station switches ignore late responses even when the transport ignores abort")
   monitorReplies.set("2:90m", singleMonitorView(1, "90m", "错误站点响应不得展示"))
   await refreshAndWait(2, "90m")
-  await statePage.getByRole("alert").filter({ hasText: "监控中转站响应不一致" }).waitFor()
+  await expectNoMonitorStatusUi(statePage)
   assert.equal(await statePage.getByRole("heading", { name: "隔离站二分组", exact: true }).count(), 1, "wrong-station reply cannot replace the current station's retained group")
   assert.equal(await statePage.locator("article").count(), 1, "wrong-station reply preserves same-station complete data")
   await expectMetrics(["90.0%", "75.0%", "120ms"])
   assert.equal(await statePage.getByRole("heading", { name: "错误站点响应不得展示", exact: true }).count(), 0)
   monitorReplies.set("2:90m", singleMonitorView(2, "24h", "错误区间响应不得展示"))
   await refreshAndWait(2, "90m")
-  await statePage.getByRole("alert").filter({ hasText: "监控时间范围响应不一致" }).waitFor()
+  await expectNoMonitorStatusUi(statePage)
   assert.equal(await statePage.getByRole("heading", { name: "隔离站二分组", exact: true }).count(), 1, "wrong-range reply preserves same-range complete data")
   assert.equal(await statePage.getByRole("heading", { name: "错误区间响应不得展示", exact: true }).count(), 0)
   monitorReplies.delete("2:90m")
   monitorFailures.add("90m")
-  await clickRefresh()
-  await statePage.getByRole("alert").filter({ hasText: "模拟监控刷新失败" }).waitFor()
-  assert.match(await stateNotice.innerText(), /更新失败，保留上次完整数据/)
+  await refreshAndWait(2, "90m", 503)
+  await expectNoMonitorStatusUi(statePage)
   assert.equal(await statePage.locator("article").count(), 1, "failed same-scope refresh retains the last complete monitor card")
   await expectMetrics(["90.0%", "75.0%", "120ms"])
   await expectMobile("failed refresh")
@@ -719,8 +778,7 @@ try {
   monitorReplies.set("2:90m", singleMonitorView(2, "90m", "失败恢复新分组"))
   await refreshAndWait(2, "90m")
   await statePage.getByRole("heading", { name: "失败恢复新分组", exact: true }).waitFor()
-  await statePage.getByRole("alert").waitFor({ state: "hidden" })
-  await stateNotice.waitFor({ state: "hidden" })
+  await expectNoMonitorStatusUi(statePage)
   await expectMetrics(["90.0%", "75.0%", "120ms"])
   assert.equal(writes.length, writesBeforePublicRefresh, "public cold/stale/race scenarios never write business configuration")
   console.log("PASS: station/range mismatches are rejected while same-scope complete stats survive failures and mobile notices")

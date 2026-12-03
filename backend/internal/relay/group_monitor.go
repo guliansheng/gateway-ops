@@ -22,15 +22,18 @@ const (
 // PublicGroupMonitor is deliberately a small, non-sensitive projection of the
 // relay station. It contains no users, accounts, API keys, IPs, or raw errors.
 type PublicGroupMonitor struct {
-	StationID   uint                      `json:"station_id"`
-	StationName string                    `json:"station_name"`
-	Range       string                    `json:"range"`
-	ConfigurationKey string              `json:"configuration_key"`
-	UpdatedAt   time.Time                 `json:"updated_at"`
-	Groups      []PublicGroupMonitorGroup `json:"groups"`
-	Summary     PublicGroupMonitorSummary `json:"summary"`
-	Stale       bool                      `json:"stale,omitempty"`
-	Refreshing  bool                      `json:"refreshing"`
+	StationID        uint                      `json:"station_id"`
+	StationName      string                    `json:"station_name"`
+	Range            string                    `json:"range"`
+	ConfigurationKey string                    `json:"configuration_key"`
+	UpdatedAt        time.Time                 `json:"updated_at"`
+	Groups           []PublicGroupMonitorGroup `json:"groups"`
+	Summary          PublicGroupMonitorSummary `json:"summary"`
+	// SummaryComplete is false for mixed-time per-group historical fallback;
+	// counts are then intentionally unknown instead of a fabricated aggregate.
+	SummaryComplete bool `json:"summary_complete"`
+	Stale           bool `json:"stale,omitempty"`
+	Refreshing      bool `json:"refreshing"`
 }
 
 type PublicGroupMonitorSummary struct {
@@ -53,6 +56,7 @@ type PublicGroupMonitorGroup struct {
 	GroupStatus           string                     `json:"group_status,omitempty"`
 	Status                string                     `json:"status"`
 	DataComplete          bool                       `json:"data_complete"`
+	Stale                 bool                       `json:"stale,omitempty"`
 	CollectionIssue       string                     `json:"collection_issue,omitempty"`
 	UpdatedAt             time.Time                  `json:"updated_at"`
 	LatestCallAt          *time.Time                 `json:"latest_call_at,omitempty"`
@@ -70,6 +74,9 @@ type PublicGroupMonitorGroup struct {
 	CacheRateReadTokens   int64                      `json:"cache_rate_read_tokens"`
 	CacheSampleStatus     string                     `json:"cache_sample_status"`
 	FirstTokenMS          *int64                     `json:"first_token_ms,omitempty"`
+	// Collection time is independent of UpdatedAt, which is the window cutoff
+	// (and remains fixed throughout the day for yesterday).
+	collectedAt time.Time
 }
 
 type PublicGroupMonitorCall struct {
@@ -166,8 +173,27 @@ type monitorFetchResult struct {
 
 func (s *Service) invalidatePublicMonitor(stationID uint) {
 	s.publicMonitorMu.Lock()
-	s.invalidatePublicMonitorLocked(stationID)
-	s.publicMonitorMu.Unlock()
+	defer s.publicMonitorMu.Unlock()
+	// Mutations often change only presentation or unrelated account/degradation
+	// state. Stop old workers publishing and expire freshness, but let the next
+	// authoritative MonitorInputs read decide whether data identity changed.
+	if s.publicMonitorRevisions == nil {
+		s.publicMonitorRevisions = make(map[uint]uint64)
+	}
+	s.publicMonitorRevisions[stationID]++
+	prefix := fmt.Sprintf("%d:", stationID)
+	for key, entry := range s.publicMonitorCache {
+		if strings.HasPrefix(key, prefix) {
+			entry.Revision = s.publicMonitorRevisions[stationID]
+			entry.ExpiresAt, entry.LastKnownExpiresAt = time.Time{}, time.Time{}
+			s.publicMonitorCache[key] = entry
+		}
+	}
+	for key, refresh := range s.publicMonitorRefreshes {
+		if strings.HasPrefix(key, prefix) && !refresh.running {
+			delete(s.publicMonitorRefreshes, key)
+		}
+	}
 }
 
 func (s *Service) invalidatePublicMonitorLocked(stationID uint) {
@@ -260,6 +286,8 @@ func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID
 	ctx, cancel := context.WithTimeout(ctx, groupMonitorCollectTimeout)
 	defer cancel()
 	now := time.Now().UTC()
+	config = monitorWindowConfigAt(now, config)
+	intervalEnd := monitorWindowEnd(now, config)
 	cacheKey := fmt.Sprintf("%d:%s", stationID, config.key)
 	scope := ""
 	if inputs != nil {
@@ -374,7 +402,8 @@ func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID
 		complete := perGroup[index].usageOK && perGroup[index].errorsOK
 		failures := filterRecoveredMonitorFailures(perGroup[index].usage, perGroup[index].errors)
 		events := append(append(make([]monitorEvent, 0, len(perGroup[index].usage)+len(failures)), perGroup[index].usage...), failures...)
-		item := buildPublicGroupMonitorGroupFromEvents(group, events, complete, now)
+		item := buildPublicGroupMonitorGroupFromEvents(group, events, complete, intervalEnd)
+		item.collectedAt = now
 		item.CollectionIssue = perGroup[index].issue
 		var cacheSummary cacheRateSummary
 		item.Buckets, item.CacheRate, item.FirstTokenMS, cacheSummary = buildMonitorBucketsFromEvents(events, complete, perGroup[index].usageOK, now, config)
@@ -401,6 +430,7 @@ func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID
 		}
 	}
 	view.Summary.Total = len(view.Groups)
+	view.SummaryComplete = publicMonitorHasCoherentGroups(view)
 	// A failed collection is incomplete but no longer running. Detached history
 	// tasks are the only work that can still be active after this build returns.
 	view.Refreshing = s.monitorBootstrapRunning(*station, groups, config)
@@ -428,6 +458,9 @@ func (s *Service) cachedPublicMonitorForLoad(cacheKey string, revision uint64, s
 	defer s.publicMonitorMu.Unlock()
 	entry, ok := s.publicMonitorCache[cacheKey]
 	if !ok || entry.Revision != revision || (scope != "" && entry.Scope != scope) || !now.Before(entry.ExpiresAt) {
+		return PublicGroupMonitor{}, false
+	}
+	if !publicMonitorViewMatchesCurrentCalendar(entry.View, now) {
 		return PublicGroupMonitor{}, false
 	}
 	return clonePublicGroupMonitor(entry.View), true
@@ -519,8 +552,13 @@ func (s *Service) storePublicMonitorRevision(stationID uint, rangeKey string, vi
 	if exists && previous.Revision == revision && previous.Scope == scope && previous.View.UpdatedAt.After(view.UpdatedAt) {
 		return false
 	}
+	completeAttempt := publicMonitorComplete(view)
+	if completeAttempt {
+		view.SummaryComplete = true
+	}
 	entry := publicMonitorCacheEntry{ExpiresAt: now.Add(groupMonitorCacheTTL), RetainUntil: now.Add(publicMonitorRetainTTL), Revision: revision, Scope: scope, View: view}
 	if exists && previous.Revision == revision && previous.Scope == scope && now.Before(previous.RetainUntil) {
+		entry.View = retainCompletedPublicMonitorGroups(entry.View, previous.View)
 		if publicMonitorComplete(previous.View) {
 			known := previous.View
 			entry.LastKnown, entry.LastKnownUntil = &known, previous.RetainUntil
@@ -530,7 +568,7 @@ func (s *Service) storePublicMonitorRevision(stationID uint, rangeKey string, vi
 			entry.LastKnownExpiresAt = previous.LastKnownExpiresAt
 		}
 	}
-	if publicMonitorComplete(view) {
+	if completeAttempt && publicMonitorComplete(entry.View) {
 		entry.LastKnown, entry.LastKnownUntil, entry.LastKnownExpiresAt = nil, time.Time{}, time.Time{}
 	}
 	entry.EstimatedBytes = estimatePublicMonitorBytes(entry.View)
