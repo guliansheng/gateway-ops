@@ -64,6 +64,11 @@ func (s *Service) Risks(stationID uint) ([]AccountRisk, error) {
 	if err != nil {
 		return nil, err
 	}
+	rateCache := make(map[uint][]storage.RateSnapshot)
+	overrides, err = s.validatedAccountCostOverrides(accounts, overrides, rateCache)
+	if err != nil {
+		return nil, err
+	}
 	overrideByAccount := make(map[int64]storage.RelayAccountCostOverride, len(overrides))
 	for _, item := range overrides {
 		overrideByAccount[item.RelayAccountExternalID] = item
@@ -90,9 +95,6 @@ func (s *Service) Risks(stationID uint) ([]AccountRisk, error) {
 		}
 		groupTypes[group.ID][normalizedAccountType(account.Type)] = struct{}{}
 	}
-
-	// 同一同步快照内重复使用渠道倍率，避免批量风险列表触发大量查询。
-	rateCache := make(map[uint][]storage.RateSnapshot)
 
 	risks := make([]AccountRisk, 0, len(accounts))
 	for _, account := range accounts {
@@ -140,7 +142,7 @@ func (s *Service) resolveAccountCostOverride(item storage.RelayAccountCostOverri
 			rateCache[*item.MonitorChannelID] = rates
 		}
 		for _, rate := range rates {
-			if rate.ModelName == item.UpstreamGroup && rate.Ratio >= 0 {
+			if rate.ModelName == item.UpstreamGroup && validChannelUsageAmount(rate.Ratio) && (item.Mode != "auto_link" || automaticCostOverrideRateMatches(item, rate)) {
 				value := rate.Ratio
 				return &value, true
 			}
@@ -154,11 +156,15 @@ func (s *Service) currentAccountCostMultipliers(stationID uint, accounts []stora
 	if err != nil {
 		return nil, err
 	}
+	rateCache := make(map[uint][]storage.RateSnapshot)
+	overrides, err = s.validatedAccountCostOverrides(accounts, overrides, rateCache)
+	if err != nil {
+		return nil, err
+	}
 	overrideByAccount := make(map[int64]storage.RelayAccountCostOverride, len(overrides))
 	for _, item := range overrides {
 		overrideByAccount[item.RelayAccountExternalID] = item
 	}
-	rateCache := make(map[uint][]storage.RateSnapshot)
 	multipliers := make(map[int64]float64, len(accounts))
 	for _, account := range accounts {
 		if item, ok := overrideByAccount[account.ExternalID]; ok {

@@ -139,6 +139,11 @@ func main() {
 		SendMaxAttempts:               cfg.Notifications.SendMaxAttempts,
 	})
 	relaySvc := relay.NewService(relayStations, cipher, channels, rates)
+	// Rebuild only derived local links/rates before any balance or financial
+	// refresh can consume links created by an older attribution rule.
+	if err := relaySvc.ReconcileManualChannelLinks(); err != nil {
+		log.Warn("reconcile automatic channel account links failed", "err", err)
+	}
 	relaySvc.EnablePublicMonitorSnapshotPersistence()
 	monitorSvc := monitor.NewService(channels, rates, monLogs, channelSvc, dispatcher, relaySvc, log)
 

@@ -35,7 +35,7 @@ func TestChannelProfitUsageAggregationPartialAndInvalidAmounts(t *testing.T) {
 			repo, _ := newDegradationRunSQL(t,
 				degradationRunSQLStep{contains: `FROM "relay_stations"`, columns: []string{"id"}, rows: [][]driver.Value{{int64(1)}}},
 				degradationRunSQLStep{contains: `FROM "relay_account_cost_overrides"`, columns: []string{"relay_station_id"}},
-				degradationRunSQLStep{contains: `FROM "relay_accounts"`, columns: []string{"external_id", "base_url"}, rows: [][]driver.Value{{int64(11), "https://channel.invalid"}, {int64(12), "https://channel.invalid"}}},
+				degradationRunSQLStep{contains: `FROM "relay_accounts"`, columns: []string{"relay_station_id", "external_id", "base_url"}, rows: [][]driver.Value{{int64(1), int64(11), "https://channel.invalid"}, {int64(1), int64(12), "https://channel.invalid"}}},
 			)
 			s := NewService(repo, nil)
 			s.client = &http.Client{Transport: profitNoNetworkTransport{t}}
@@ -59,7 +59,7 @@ func TestChannelProfitUsageOnlyFetchesEnabledBindingsAndPreservesPausedAmbiguity
 	repo, _ := newDegradationRunSQL(t,
 		degradationRunSQLStep{contains: `FROM "relay_stations"`, columns: []string{"id"}, rows: [][]driver.Value{{int64(1)}}},
 		degradationRunSQLStep{contains: `FROM "relay_account_cost_overrides"`, columns: []string{"relay_station_id"}},
-		degradationRunSQLStep{contains: `FROM "relay_accounts"`, columns: []string{"external_id", "base_url"}, rows: [][]driver.Value{{int64(11), "https://channel-enabled.example"}, {int64(12), "https://channel-paused.example"}, {int64(13), "https://channel-shared.example/api/v1"}}},
+		degradationRunSQLStep{contains: `FROM "relay_accounts"`, columns: []string{"relay_station_id", "external_id", "base_url"}, rows: [][]driver.Value{{int64(1), int64(11), "https://channel-enabled.example"}, {int64(1), int64(12), "https://channel-paused.example"}, {int64(1), int64(13), "https://channel-shared.example/api/v1"}}},
 	)
 	s := NewService(repo, nil)
 	s.client = &http.Client{Transport: profitNoNetworkTransport{t}}

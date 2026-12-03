@@ -84,7 +84,7 @@ func TestGroupSettingsAcceptancePricingMigrationAndSnapshot(t *testing.T) {
 	if err := db.Table("relay_groups").Select("model_pricing_enabled").Where("external_id = 1").Scan(&enabled).Error; err != nil || enabled {
 		t.Fatalf("migration reset a manual false: %v %v", enabled, err)
 	}
-	if err := db.AutoMigrate(&RelayStation{}, &RelayGroup{}, &RelayAccount{}, &RelayChannel{}, &RelayChannelGroup{}, &RelayAccountGroup{}, &RelayChannelPricingChange{}); err != nil {
+	if err := db.AutoMigrate(&RelayStation{}, &NewAccountTestsSettings{}, &SeenRelayAccount{}, &RelayGroup{}, &RelayAccount{}, &RelayChannel{}, &RelayChannelGroup{}, &RelayAccountGroup{}, &RelayChannelPricingChange{}); err != nil {
 		t.Fatal(err)
 	}
 	station := RelayStation{ID: 1, Name: "acceptance-station", BaseURL: "https://metadata.invalid"}

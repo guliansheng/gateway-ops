@@ -1974,39 +1974,38 @@ func (s *Service) MonitoredChannelUsageTotals(ctx context.Context, channels []st
 }
 
 func (s *Service) channelUsageTotals(ctx context.Context, channels []storage.Channel, rangeName string, since time.Time, monitoredOnly bool) (map[uint]ChannelUsageTotal, error) {
+	if len(channels) == 0 {
+		return map[uint]ChannelUsageTotal{}, nil
+	}
 	stations, err := s.stations.List()
 	if err != nil {
 		return nil, err
 	}
-	rateByChannel := make(map[uint][]storage.RateSnapshot, len(channels))
-	if s.rates != nil {
-		for _, channel := range channels {
-			rates, err := s.rates.ListByChannel(channel.ID)
-			if err != nil {
-				return nil, err
-			}
-			rateByChannel[channel.ID] = rates
-		}
+	candidates, err := s.channelBindingCandidates(ctx, channels)
+	if err != nil {
+		return nil, err
+	}
+	rateByChannel, err := s.channelMetricRates(candidates)
+	if err != nil {
+		return nil, err
 	}
 	totals := make(map[uint]ChannelUsageTotal, len(channels))
 	basisEntries := make(map[uint][]channelUsageCostBasisEntry, len(channels))
 	for _, channel := range channels {
 		totals[channel.ID] = ChannelUsageTotal{Complete: true}
 	}
+	accountsByStation, overridesByStation, err := s.channelMetricSnapshots(stations)
+	if err != nil {
+		return nil, err
+	}
 	for _, station := range stations {
-		overrides, err := s.stations.ListCostOverrides(station.ID)
-		if err != nil {
-			return nil, err
-		}
-		accounts, err := s.stations.ListAccounts(station.ID)
-		if err != nil {
-			return nil, err
-		}
+		accounts, overrides := accountsByStation[station.ID], overridesByStation[station.ID]
 		accountByExternalID := make(map[int64]storage.RelayAccount, len(accounts))
 		for _, account := range accounts {
 			accountByExternalID[account.ExternalID] = account
 		}
-		bindings := resolveChannelUsageCostBindings(channels, accounts, overrides, rateByChannel)
+		bindings := channelStatisticsStationBindings(candidates, channelStatisticsStation{id: station.ID, accounts: accounts, overrides: overrides}, rateByChannel)
+		bindings = requestedChannelUsageBindings(channels, bindings)
 		if monitoredOnly {
 			bindings = monitoredChannelUsageBindings(channels, bindings)
 		}
@@ -2065,33 +2064,32 @@ func (s *Service) ChannelLatencyTrends(channels []storage.Channel, limit int) (m
 		limit = latencySampleLimit
 	}
 	result := make(map[uint][]storage.RelayLatencySample, len(channels))
+	if len(channels) == 0 {
+		return result, nil
+	}
 	for _, channel := range channels {
 		result[channel.ID] = []storage.RelayLatencySample{}
 	}
-	ratesByChannel := make(map[uint][]storage.RateSnapshot, len(channels))
-	if s.rates != nil {
-		for _, channel := range channels {
-			rates, err := s.rates.ListByChannel(channel.ID)
-			if err != nil {
-				return nil, err
-			}
-			ratesByChannel[channel.ID] = rates
-		}
+	candidates, err := s.channelBindingCandidates(context.Background(), channels)
+	if err != nil {
+		return nil, err
+	}
+	ratesByChannel, err := s.channelMetricRates(candidates)
+	if err != nil {
+		return nil, err
 	}
 	stations, err := s.stations.List()
 	if err != nil {
 		return nil, err
 	}
+	accountsByStation, overridesByStation, err := s.channelMetricSnapshots(stations)
+	if err != nil {
+		return nil, err
+	}
 	for _, station := range stations {
-		overrides, err := s.stations.ListCostOverrides(station.ID)
-		if err != nil {
-			return nil, err
-		}
-		accounts, err := s.stations.ListAccounts(station.ID)
-		if err != nil {
-			return nil, err
-		}
-		bindings := resolveChannelUsageCostBindings(channels, accounts, overrides, ratesByChannel)
+		accounts, overrides := accountsByStation[station.ID], overridesByStation[station.ID]
+		bindings := channelStatisticsStationBindings(candidates, channelStatisticsStation{id: station.ID, accounts: accounts, overrides: overrides}, ratesByChannel)
+		bindings = requestedChannelUsageBindings(channels, bindings)
 		for _, account := range accounts {
 			binding, ok := bindings[account.ExternalID]
 			if !ok {
@@ -2180,11 +2178,23 @@ func resolveChannelUsageCostBindings(channels []storage.Channel, accounts []stor
 		channelByID[channel.ID] = struct{}{}
 	}
 
+	accountByID := make(map[int64]storage.RelayAccount, len(accounts))
+	for _, account := range accounts {
+		accountByID[account.ExternalID] = account
+	}
 	result := make(map[int64]channelUsageCostBinding)
 	explicitAccounts := make(map[int64]struct{})
 	for _, override := range overrides {
 		if (override.Mode != "channel_group" && override.Mode != "auto_link") || override.MonitorChannelID == nil || strings.TrimSpace(override.UpstreamGroup) == "" {
 			continue
+		}
+		if override.Mode == "auto_link" {
+			// Derived links must still match the current full endpoint. A stored
+			// parent-domain match must not bypass the current attribution rules.
+			account, exists := accountByID[override.RelayAccountExternalID]
+			if !exists || !automaticCostOverrideMatchesAccount(override, account, channels) {
+				continue
+			}
 		}
 		explicitAccounts[override.RelayAccountExternalID] = struct{}{}
 		if _, exists := channelByID[*override.MonitorChannelID]; !exists {
@@ -2192,7 +2202,7 @@ func resolveChannelUsageCostBindings(channels []storage.Channel, accounts []stor
 		}
 		binding := channelUsageCostBinding{ChannelID: *override.MonitorChannelID, Mode: override.Mode, GroupName: strings.TrimSpace(override.UpstreamGroup)}
 		for _, rate := range ratesByChannel[*override.MonitorChannelID] {
-			if rate.ModelName == override.UpstreamGroup && rate.Ratio >= 0 {
+			if rate.ModelName == override.UpstreamGroup && validChannelUsageAmount(rate.Ratio) && (override.Mode != "auto_link" || automaticCostOverrideRateMatches(override, rate)) {
 				value := rate.Ratio
 				binding.Multiplier = &value
 				break
@@ -2213,9 +2223,9 @@ func resolveChannelUsageCostBindings(channels []storage.Channel, accounts []stor
 				binding.Multiplier = &value
 			}
 			for _, rate := range ratesByChannel[channelID] {
-				if rate.Source == storage.RateSnapshotSourceRelayAccount && rate.RelayAccountExternalID != nil && *rate.RelayAccountExternalID == account.ExternalID {
+				if rate.Source == storage.RateSnapshotSourceRelayAccount && rate.RelayStationID != nil && *rate.RelayStationID == account.RelayStationID && rate.RelayAccountExternalID != nil && *rate.RelayAccountExternalID == account.ExternalID {
 					binding.GroupName = strings.TrimSpace(rate.ModelName)
-					if binding.Multiplier == nil && rate.Ratio >= 0 {
+					if binding.Multiplier == nil && validChannelUsageAmount(rate.Ratio) {
 						value := rate.Ratio
 						binding.Multiplier = &value
 					}
@@ -2224,7 +2234,7 @@ func resolveChannelUsageCostBindings(channels []storage.Channel, accounts []stor
 			}
 			if binding.GroupName == "" && binding.Multiplier != nil {
 				for _, rate := range ratesByChannel[channelID] {
-					if rate.Ratio >= 0 && math.Abs(rate.Ratio-*binding.Multiplier) < 1e-9 {
+					if rate.Source != storage.RateSnapshotSourceRelayAccount && validChannelUsageAmount(rate.Ratio) && math.Abs(rate.Ratio-*binding.Multiplier) < 1e-9 {
 						binding.GroupName = strings.TrimSpace(rate.ModelName)
 						break
 					}
@@ -2429,68 +2439,13 @@ func channelSiteMatchesAccountBaseURL(siteURL, accountBaseURL string) bool {
 	return strings.HasPrefix(site.path, account.path+"/") || strings.HasPrefix(account.path, site.path+"/")
 }
 
-// serviceHostsMatch treats a provider root and a provider-owned subdomain as
-// the same service while preserving a label boundary. This covers accounts
-// such as st.walkcoding.top belonging to the Walk AI Coding channel at
-// walkcoding.top without matching lookalike domains such as walkcoding.top.evil.
+// Automatic attribution requires the entire normalized hostname. A parent,
+// sibling, or similarly named domain is a different channel. Operators can
+// still select an explicit channel_group when endpoints intentionally differ.
 func serviceHostsMatch(left, right string) bool {
 	left = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(left)), ".")
 	right = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(right)), ".")
-	if left == "" || right == "" {
-		return false
-	}
-	if left == right || strings.HasSuffix(left, "."+right) || strings.HasSuffix(right, "."+left) {
-		return true
-	}
-	// Some providers expose a public site and an API endpoint on unrelated
-	// registrable domains (for example api.mhapi.cn and mhapi.net). As a
-	// conservative fallback, accept one unique, non-generic host label shared
-	// by both names; this keeps example/api/www labels from creating matches.
-	generic := map[string]struct{}{"www": {}, "api": {}, "app": {}, "www2": {}, "example": {}, "localhost": {}, "test": {}, "dev": {}, "staging": {}, "prod": {}}
-	leftLabels := strings.Split(left, ".")
-	rightLabels := strings.Split(right, ".")
-	// Reject lookalikes where one complete host is merely embedded inside a
-	// longer host (for example walkcoding.top.evil.test). Such names are not a
-	// provider's alternate endpoint, even if they share a distinctive label.
-	if hostLabelsEmbedded(leftLabels, rightLabels) || hostLabelsEmbedded(rightLabels, leftLabels) {
-		return false
-	}
-	rightSet := make(map[string]struct{}, len(rightLabels))
-	for _, label := range rightLabels {
-		rightSet[label] = struct{}{}
-	}
-	shared := 0
-	for _, l := range leftLabels {
-		if len(l) < 4 {
-			continue
-		}
-		if _, skip := generic[l]; skip {
-			continue
-		}
-		if _, ok := rightSet[l]; ok {
-			shared++
-		}
-	}
-	return shared == 1
-}
-
-func hostLabelsEmbedded(shorter, longer []string) bool {
-	if len(shorter) < 2 || len(shorter) >= len(longer) {
-		return false
-	}
-	for start := 0; start+len(shorter) <= len(longer); start++ {
-		match := true
-		for i := range shorter {
-			if shorter[i] != longer[start+i] {
-				match = false
-				break
-			}
-		}
-		if match && start+len(shorter) != len(longer) {
-			return true
-		}
-	}
-	return false
+	return left != "" && left == right
 }
 
 func (s *Service) RecentUsage(ctx context.Context, stationID uint, limit int) ([]RecentUsageItem, error) {
