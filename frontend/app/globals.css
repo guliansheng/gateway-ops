@@ -62,6 +62,13 @@
   background: linear-gradient(to right, rgb(0 0 0 / 40%), transparent);
 }
 
+/* Public monitor uses four columns only when its embedded region exceeds 1650px. */
+@container (width > 1650px) {
+  .public-monitor-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
 /* Relay management keeps aligned table columns at every viewport width. */
 .relay-account-table,
 .relay-account-grid {

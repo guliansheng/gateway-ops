@@ -139,6 +139,7 @@ func main() {
 		SendMaxAttempts:               cfg.Notifications.SendMaxAttempts,
 	})
 	relaySvc := relay.NewService(relayStations, cipher, channels, rates)
+	relaySvc.EnablePublicMonitorSnapshotPersistence()
 	monitorSvc := monitor.NewService(channels, rates, monLogs, channelSvc, dispatcher, relaySvc, log)
 
 	channelStats := channelstats.New(channels, rates, operations, relaySvc, dispatcher, log)

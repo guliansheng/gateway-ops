@@ -2,9 +2,9 @@ package relay
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,7 +17,7 @@ const monitorBucketCount = 18
 // Use each endpoint's limit so busy groups do not exhaust the page budget early.
 const monitorWindowPageSize = 1000
 const monitorWindowErrorPageSize = 500
-const monitorWindowMaxPages = 50
+const monitorWindowMaxPages = 100
 const minCacheSampleRequests = 50
 const minCachePromptTokens = 10_000_000
 const recentCacheSampleRequests = 20
@@ -77,6 +77,34 @@ func (s *Service) fetchMonitorWindow(ctx context.Context, baseURL, key string, g
 
 func (s *Service) fetchMonitorWindowForConfig(ctx context.Context, baseURL, key string, groupID int64, kind monitorFetchKind, now time.Time, config monitorWindowConfig) ([]monitorEvent, error) {
 	since := monitorWindowStart(now, config)
+	cacheKey := monitorWindowCacheKey(baseURL, key, groupID, kind, config.key)
+	previous, reusable := s.cachedMonitorWindow(cacheKey, since, now)
+	fetchSince := since
+	if reusable {
+		// Re-read a complete overlap to pick up late-finishing requests and errors.
+		fetchSince = previous.End.Add(-monitorWindowOverlap)
+		if fetchSince.Before(since) {
+			fetchSince = since
+		}
+	}
+	events, err := s.fetchMonitorInterval(ctx, baseURL, key, groupID, kind, fetchSince, now)
+	if reusable || (err != nil && !previous.End.IsZero()) {
+		// Preserve known rows after a failed delta or mandatory full refresh.
+		// Stale coverage is display-only: it never changes the full-read start
+		// or advances either watermark until a complete replacement succeeds.
+		events = mergeMonitorWindowEvents(previous.Events, events, since, now, fetchSince, err == nil)
+	}
+	if err == nil {
+		fullReadAt := now
+		if reusable {
+			fullReadAt = previous.FullReadAt
+		}
+		s.storeMonitorWindow(cacheKey, monitorWindowSnapshot{Start: since, End: now, FullReadAt: fullReadAt, Events: events})
+	}
+	return events, err
+}
+
+func (s *Service) fetchMonitorInterval(ctx context.Context, baseURL, key string, groupID int64, kind monitorFetchKind, since, now time.Time) ([]monitorEvent, error) {
 	events := []monitorEvent{}
 	path := "/api/v1/admin/usage"
 	pageSize := monitorWindowPageSize
@@ -92,53 +120,97 @@ func (s *Service) fetchMonitorWindowForConfig(ctx context.Context, baseURL, key 
 		query.Set("start_time", since.Format(time.RFC3339Nano))
 		query.Set("end_time", now.Format(time.RFC3339Nano))
 	} else {
-		query.Set("start_date", since.In(time.Local).Format("2006-01-02"))
-		query.Set("end_date", now.In(time.Local).Format("2006-01-02"))
+		// Date filters are interpreted in the requested timezone by Sub2API.
+		// Explicit UTC prevents a different server timezone from silently omitting
+		// part of the first or last day; exact boundaries are still clipped locally.
+		query.Set("timezone", "UTC")
+		query.Set("start_date", since.UTC().Format("2006-01-02"))
+		query.Set("end_date", now.UTC().Format("2006-01-02"))
+	}
+	if groupID == monitorAllGroups {
+		query.Del("group_id")
 	}
 	query.Set("page_size", strconv.Itoa(pageSize))
+	pages := newMonitorIntervalPages(ctx, s, baseURL, key, path, query, groupID, kind)
+	defer pages.close()
 	seen := map[string]struct{}{}
+	seenRows := map[string]struct{}{}
+	seenPages := map[[32]byte]struct{}{}
 	fetched := 0
+	var previousTimestamp time.Time
 	for pageNumber := 1; pageNumber <= monitorWindowMaxPages; pageNumber++ {
-		query.Set("page", strconv.Itoa(pageNumber))
-		endpoint := strings.TrimRight(baseURL, "/") + path + "?" + query.Encode()
-		var batch []monitorEvent
-		var timestamps []string
-		var count, total, pages int
-		if kind == monitorFetchUsage {
-			var page remoteUsagePage
-			if err := s.get(ctx, endpoint, key, &page); err != nil {
-				return events, err
-			}
-			count, total, pages = len(page.Items), page.Total, page.Pages
-			for _, item := range page.Items {
-				if item.GroupID == 0 || item.GroupID == groupID {
-					batch = append(batch, usageMonitorEvents([]remoteUsage{item})...)
-				}
-				timestamps = append(timestamps, item.CreatedAt)
-			}
-		} else {
-			var page remoteRequestErrorPage
-			if err := s.get(ctx, endpoint, key, &page); err != nil {
-				return events, err
-			}
-			count, total = len(page.Items), int(page.Total)
-			batch = errorMonitorEvents(page.Items, groupID)
-			for _, item := range page.Items {
-				timestamps = append(timestamps, item.CreatedAt)
-			}
+		page, err := pages.next(pageNumber)
+		if err != nil {
+			return events, err
+		}
+		count, total, declaredPages, actualPage, actualPageSize := len(page.rows), page.total, page.pages, page.pageNumber, page.pageSize
+		if total < 0 || declaredPages < 0 || actualPage < 0 || actualPageSize < 0 ||
+			(actualPage > 0 && actualPage != pageNumber) || (declaredPages > 0 && pageNumber > declaredPages) ||
+			(actualPageSize > 0 && count > actualPageSize) {
+			return events, errMonitorInvalidPagination
 		}
 		fetched += count
 		reachedStart := false
-		for _, stamp := range timestamps {
-			if at, ok := parseMonitorTime(stamp); ok && at.Before(since) {
+		var lastInPage time.Time
+		newRows := 0
+		var signature strings.Builder
+		for _, row := range page.rows {
+			fmt.Fprintf(&signature, "%d:%d:%q:%q:%q\n", row.id, row.groupID, row.requestID, row.clientRequestID, row.stamp)
+			at, ok := parseMonitorTime(row.stamp)
+			if !ok {
+				return events, errMonitorInvalidResponse
+			}
+			rowKey := ""
+			if row.id != 0 {
+				rowKey = strconv.FormatInt(row.id, 10)
+				if groupID == monitorAllGroups {
+					rowKey = strconv.FormatInt(row.groupID, 10) + ":" + rowKey
+				}
+			}
+			_, repeated := seenRows[rowKey]
+			if rowKey == "" || !repeated {
+				newRows++
+				if rowKey != "" {
+					seenRows[rowKey] = struct{}{}
+				}
+			}
+			if groupID == monitorAllGroups && row.groupID <= 0 {
+				return events, errMonitorMissingGroup
+			}
+			if groupID != monitorAllGroups && row.groupID != 0 && row.groupID != groupID {
+				// Compatible upstreams can include unrelated groups. Ignore them
+				// without letting an old foreign row truncate this group's window.
+				continue
+			}
+			if !lastInPage.IsZero() && at.After(lastInPage) {
+				return events, errMonitorInvalidResponse
+			}
+			lastInPage = at
+			if rowKey == "" || !repeated {
+				if !previousTimestamp.IsZero() && at.After(previousTimestamp) {
+					return events, errMonitorInvalidResponse
+				}
+				previousTimestamp = at
+			}
+			if at.Before(since) {
 				reachedStart = true
 			}
 		}
-		for _, event := range batch {
+		if count > 0 {
+			digest := sha256.Sum256([]byte(signature.String()))
+			if _, repeated := seenPages[digest]; repeated || newRows == 0 {
+				return events, errMonitorInvalidPagination
+			}
+			seenPages[digest] = struct{}{}
+		}
+		for _, event := range page.events {
 			if event.createdAt.Before(since) || event.createdAt.After(now) {
 				continue
 			}
-			id := monitorEventRequestGroupKey(monitorEventRequestKeys(event))
+			id := monitorWindowEventKey(event)
+			if groupID == monitorAllGroups && id != "" {
+				id = strconv.FormatInt(event.groupID, 10) + ":" + id
+			}
 			if id != "" {
 				if _, ok := seen[id]; ok {
 					continue
@@ -150,17 +222,35 @@ func (s *Service) fetchMonitorWindowForConfig(ctx context.Context, baseURL, key 
 		if reachedStart {
 			return events, nil
 		}
-		if count == 0 || (pages > 0 && pageNumber >= pages) {
-			if fetched < total || (pages > 0 && pageNumber < pages) {
-				return events, fmt.Errorf("monitor window pagination ended before all declared rows were collected")
+		if count == 0 || (declaredPages > 0 && pageNumber >= declaredPages) {
+			if fetched < total || (declaredPages > 0 && pageNumber < declaredPages) {
+				return events, errMonitorInvalidPagination
 			}
 			return events, nil
 		}
-		if (pages == 0 && total > 0 && fetched >= total) || (pages == 0 && total == 0 && count < pageSize) {
+		if declaredPages == 0 && total > 0 && fetched >= total {
 			return events, nil
 		}
+		if declaredPages == 0 && total == 0 && actualPageSize > 0 && count < actualPageSize {
+			return events, nil
+		}
+		lookahead := 1
+		// Usage has only date filters: live inserts can move OFFSET positions,
+		// so all usage pages remain sequential. Only the errors endpoint has a
+		// fixed RFC3339 cutoff; require two full pages before its small lookahead.
+		// Small/unknown/clamped responses stay sequential.
+		if kind == monitorFetchErrors && pageNumber >= 2 && actualPageSize == pageSize && count == pageSize {
+			lookahead = monitorPageLookahead
+			if declaredPages > 0 && total != pageNumber*actualPageSize+1 {
+				lookahead = min(lookahead, declaredPages-pageNumber)
+			}
+		}
+		pages.prefetch(pageNumber, lookahead)
+		// Without reliable pagination metadata, a non-empty short page may be
+		// server-clamped. Confirm EOF with an empty page rather than inheriting
+		// false complete coverage into subsequent incremental reads.
 	}
-	return events, fmt.Errorf("monitor window exceeds pagination limit")
+	return events, errMonitorPaginationLimit
 }
 
 type cacheRateSummary struct {
@@ -187,6 +277,12 @@ func buildMonitorBuckets(usage, failures []monitorEvent, complete bool, now time
 }
 
 func buildMonitorBucketsForConfig(usage, failures []monitorEvent, complete, cacheComplete bool, now time.Time, config monitorWindowConfig) ([]PublicGroupMonitorBucket, *float64, *int64, cacheRateSummary) {
+	failures = filterRecoveredMonitorFailures(usage, failures)
+	events := append(append(make([]monitorEvent, 0, len(usage)+len(failures)), usage...), failures...)
+	return buildMonitorBucketsFromEvents(events, complete, cacheComplete, now, config)
+}
+
+func buildMonitorBucketsFromEvents(events []monitorEvent, complete, cacheComplete bool, now time.Time, config monitorWindowConfig) ([]PublicGroupMonitorBucket, *float64, *int64, cacheRateSummary) {
 	start := monitorWindowStart(now, config)
 	buckets := make([]PublicGroupMonitorBucket, config.bucketCount)
 	for index := range buckets {
@@ -202,7 +298,6 @@ func buildMonitorBucketsForConfig(usage, failures []monitorEvent, complete, cach
 	durationCounts := make([]int64, config.bucketCount)
 	cacheSamples := make([]cacheRateSample, 0)
 	var allFirst, allFirstCount int64
-	events := append(append([]monitorEvent{}, usage...), filterRecoveredMonitorFailures(usage, failures)...)
 	for _, event := range events {
 		if event.createdAt.Before(start) || event.createdAt.After(now) {
 			continue
@@ -281,11 +376,8 @@ func summarizeCacheRateSamples(samples []cacheRateSample, complete bool) cacheRa
 	if len(samples) < recentCacheSampleRequests {
 		return summary
 	}
-	recent := append([]cacheRateSample(nil), samples...)
-	sort.SliceStable(recent, func(left, right int) bool {
-		return recent[left].createdAt.After(recent[right].createdAt)
-	})
-	for _, sample := range recent[:recentCacheSampleRequests] {
+	recent := latestMonitorItems(samples, recentCacheSampleRequests, func(sample cacheRateSample) time.Time { return sample.createdAt })
+	for _, sample := range recent {
 		summary.RecentSampleCount++
 		summary.RecentPromptTokens += sample.promptTokens
 		summary.RecentReadTokens += sample.readTokens

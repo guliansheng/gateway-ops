@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +15,8 @@ const (
 	groupMonitorLimit    = 60
 	groupMonitorCacheTTL = 15 * time.Second
 	groupMonitorWorkers  = 6
+	// Leave time for aggregation and JSON projection before the caller's 30s deadline.
+	groupMonitorCollectTimeout = 28 * time.Second
 )
 
 // PublicGroupMonitor is deliberately a small, non-sensitive projection of the
@@ -24,9 +25,12 @@ type PublicGroupMonitor struct {
 	StationID   uint                      `json:"station_id"`
 	StationName string                    `json:"station_name"`
 	Range       string                    `json:"range"`
+	ConfigurationKey string              `json:"configuration_key"`
 	UpdatedAt   time.Time                 `json:"updated_at"`
 	Groups      []PublicGroupMonitorGroup `json:"groups"`
 	Summary     PublicGroupMonitorSummary `json:"summary"`
+	Stale       bool                      `json:"stale,omitempty"`
+	Refreshing  bool                      `json:"refreshing"`
 }
 
 type PublicGroupMonitorSummary struct {
@@ -49,6 +53,7 @@ type PublicGroupMonitorGroup struct {
 	GroupStatus           string                     `json:"group_status,omitempty"`
 	Status                string                     `json:"status"`
 	DataComplete          bool                       `json:"data_complete"`
+	CollectionIssue       string                     `json:"collection_issue,omitempty"`
 	UpdatedAt             time.Time                  `json:"updated_at"`
 	LatestCallAt          *time.Time                 `json:"latest_call_at,omitempty"`
 	SuccessCount          int                        `json:"success_count"`
@@ -76,11 +81,20 @@ type PublicGroupMonitorCall struct {
 }
 
 type publicMonitorCacheEntry struct {
-	ExpiresAt time.Time
-	View      PublicGroupMonitor
+	ExpiresAt          time.Time
+	RetainUntil        time.Time
+	Revision           uint64
+	Scope              string
+	View               PublicGroupMonitor
+	LastKnown          *PublicGroupMonitor
+	LastKnownUntil     time.Time
+	LastKnownExpiresAt time.Time
+	EstimatedBytes     int64
 }
 
 type monitorEvent struct {
+	groupID             int64
+	rowID               int64
 	success             bool
 	createdAt           time.Time
 	model               string
@@ -106,6 +120,7 @@ const (
 )
 
 type remoteRequestError struct {
+	ID                 int64  `json:"id"`
 	RequestID          string `json:"request_id"`
 	ClientRequestID    string `json:"client_request_id"`
 	CreatedAt          string `json:"created_at"`
@@ -128,7 +143,10 @@ type remoteRequestError struct {
 type remoteRequestErrorPage struct {
 	Items []remoteRequestError `json:"items"`
 	// Total 是该过滤条件下的失败总数（不只是当前页），用于成功率统计。
-	Total int64 `json:"total"`
+	Total    int64 `json:"total"`
+	Page     int   `json:"page"`
+	Pages    int   `json:"pages"`
+	PageSize int   `json:"page_size"`
 }
 
 type monitorFetchKind uint8
@@ -148,13 +166,28 @@ type monitorFetchResult struct {
 
 func (s *Service) invalidatePublicMonitor(stationID uint) {
 	s.publicMonitorMu.Lock()
+	s.invalidatePublicMonitorLocked(stationID)
+	s.publicMonitorMu.Unlock()
+}
+
+func (s *Service) invalidatePublicMonitorLocked(stationID uint) {
+	if s.publicMonitorRevisions == nil {
+		s.publicMonitorRevisions = make(map[uint]uint64)
+	}
+	s.publicMonitorRevisions[stationID]++
 	prefix := fmt.Sprintf("%d:", stationID)
 	for key := range s.publicMonitorCache {
 		if strings.HasPrefix(key, prefix) {
 			delete(s.publicMonitorCache, key)
 		}
 	}
-	s.publicMonitorMu.Unlock()
+	// Leave running records in place: invalidation must not hide an active
+	// worker from the global concurrency limit. Its revision prevents publish.
+	for key, refresh := range s.publicMonitorRefreshes {
+		if strings.HasPrefix(key, prefix) && !refresh.running {
+			delete(s.publicMonitorRefreshes, key)
+		}
+	}
 }
 
 // PublicGroupMonitor keeps the original 90-minute API contract for internal callers.
@@ -169,8 +202,20 @@ func (s *Service) PublicGroupMonitorForRange(ctx context.Context, stationID uint
 	if !ok {
 		return PublicGroupMonitor{}, fmt.Errorf("unsupported monitor range %q", rawRange)
 	}
+	return s.publicGroupMonitorForRange(ctx, stationID, config, s.monitorRevision(stationID), nil)
+}
+
+func (s *Service) publicGroupMonitorForRange(ctx context.Context, stationID uint, config monitorWindowConfig, revision uint64, inputs *publicMonitorInputs) (PublicGroupMonitor, error) {
+	return s.loadPublicGroupMonitor(ctx, stationID, config, revision, inputs, false)
+}
+
+func (s *Service) loadPublicGroupMonitor(ctx context.Context, stationID uint, config monitorWindowConfig, revision uint64, inputs *publicMonitorInputs, refresh bool) (PublicGroupMonitor, error) {
 	cacheKey := fmt.Sprintf("%d:%s", stationID, config.key)
-	if cached, ok := s.cachedPublicMonitor(cacheKey, time.Now()); ok {
+	scope := ""
+	if inputs != nil {
+		scope = inputs.scope
+	}
+	if cached, ok := s.cachedPublicMonitorForLoad(cacheKey, revision, scope, time.Now()); ok && !refresh {
 		return clonePublicGroupMonitor(cached), nil
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -178,19 +223,19 @@ func (s *Service) PublicGroupMonitorForRange(ctx context.Context, stationID uint
 	if err := waitCtx.Err(); err != nil {
 		return PublicGroupMonitor{}, err
 	}
-	resultCh := s.publicMonitorFlights.DoChan(cacheKey, func() (any, error) {
-		// The cache may have been filled after this request's first lookup but
-		// before it joined the singleflight call.
-		if cached, ok := s.cachedPublicMonitor(cacheKey, time.Now()); ok {
+	flightKey := fmt.Sprintf("%s:%d:%s", cacheKey, revision, scope)
+	resultCh := s.publicMonitorFlights.DoChan(flightKey, func() (any, error) {
+		if cached, ok := s.cachedPublicMonitorForLoad(cacheKey, revision, scope, time.Now()); ok && !refresh {
 			return cached, nil
 		}
-		loadCtx, loadCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer loadCancel()
-		view, err := s.buildPublicGroupMonitor(loadCtx, stationID, config)
-		if err != nil {
-			return nil, err
+		background, done, ok := s.beginMonitorBackgroundWork()
+		if !ok {
+			return nil, context.Canceled
 		}
-		return view, nil
+		defer done()
+		loadCtx, loadCancel := context.WithTimeout(background, groupMonitorCollectTimeout)
+		defer loadCancel()
+		return s.buildPublicGroupMonitorRevision(loadCtx, stationID, config, revision, inputs, refresh)
 	})
 	select {
 	case <-waitCtx.Done():
@@ -208,23 +253,41 @@ func (s *Service) PublicGroupMonitorForRange(ctx context.Context, stationID uint
 }
 
 func (s *Service) buildPublicGroupMonitor(ctx context.Context, stationID uint, config monitorWindowConfig) (PublicGroupMonitor, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	return s.buildPublicGroupMonitorRevision(ctx, stationID, config, s.monitorRevision(stationID), nil, false)
+}
+
+func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID uint, config monitorWindowConfig, revision uint64, inputs *publicMonitorInputs, refresh bool) (PublicGroupMonitor, error) {
+	ctx, cancel := context.WithTimeout(ctx, groupMonitorCollectTimeout)
 	defer cancel()
 	now := time.Now().UTC()
 	cacheKey := fmt.Sprintf("%d:%s", stationID, config.key)
-	if cached, ok := s.cachedPublicMonitor(cacheKey, now); ok {
+	scope := ""
+	if inputs != nil {
+		scope = inputs.scope
+	}
+	if cached, ok := s.cachedPublicMonitorForLoad(cacheKey, revision, scope, now); ok && !refresh {
 		return cached, nil
 	}
-
-	station, err := s.stations.FindByID(stationID)
-	if err != nil {
-		return PublicGroupMonitor{}, err
+	if s.monitorRevision(stationID) != revision {
+		return PublicGroupMonitor{}, errMonitorConfigurationChanged
 	}
-	groups, err := s.stations.ListGroups(stationID)
-	if err != nil {
-		return PublicGroupMonitor{}, err
+	var station *storage.RelayStation
+	var groups []storage.RelayGroup
+	var err error
+	if inputs != nil {
+		station, groups = &inputs.station, inputs.groups
+	} else {
+		station, err = s.stations.FindByID(stationID)
+		if err != nil {
+			return PublicGroupMonitor{}, err
+		}
+		groups, err = s.stations.ListGroups(stationID)
+		if err != nil {
+			return PublicGroupMonitor{}, err
+		}
+		scope = publicMonitorScope(*station, groups)
 	}
-	view := PublicGroupMonitor{StationID: stationID, StationName: station.Name, Range: config.key, UpdatedAt: now, Groups: []PublicGroupMonitorGroup{}}
+	view := PublicGroupMonitor{StationID: stationID, StationName: station.Name, Range: config.key, ConfigurationKey: publicMonitorConfigurationKey(scope), UpdatedAt: now, Groups: []PublicGroupMonitorGroup{}}
 	monitored := make([]int, 0, len(groups))
 	for index := range groups {
 		if groups[index].MonitorEnabled {
@@ -233,7 +296,9 @@ func (s *Service) buildPublicGroupMonitor(ctx context.Context, stationID uint, c
 	}
 	if len(monitored) == 0 {
 		view.Summary.Total = 0
-		s.storePublicMonitor(stationID, config.key, view, now)
+		if !s.storePublicMonitorRevision(stationID, config.key, view, revision, scope) {
+			return PublicGroupMonitor{}, errMonitorConfigurationChanged
+		}
 		return view, nil
 	}
 
@@ -247,6 +312,10 @@ func (s *Service) buildPublicGroupMonitor(ctx context.Context, stationID uint, c
 		index int
 		kind  monitorFetchKind
 	}, len(monitored)*2)
+	batchResults, batchDone := s.fetchMonitorStationDeltas(ctx, station.BaseURL, apiKey, groups, monitored, now, config)
+	for _, result := range batchResults {
+		results <- result
+	}
 	workerCount := groupMonitorWorkers
 	if workerCount > len(monitored)*2 {
 		workerCount = len(monitored) * 2
@@ -269,14 +338,14 @@ func (s *Service) buildPublicGroupMonitor(ctx context.Context, stationID uint, c
 		}()
 	}
 	for index := range monitored {
-		jobs <- struct {
-			index int
-			kind  monitorFetchKind
-		}{index: index, kind: monitorFetchUsage}
-		jobs <- struct {
-			index int
-			kind  monitorFetchKind
-		}{index: index, kind: monitorFetchErrors}
+		for _, kind := range []monitorFetchKind{monitorFetchUsage, monitorFetchErrors} {
+			if !batchDone[kind] {
+				jobs <- struct {
+					index int
+					kind  monitorFetchKind
+				}{index: index, kind: kind}
+			}
+		}
 	}
 	close(jobs)
 	workers.Wait()
@@ -286,8 +355,12 @@ func (s *Service) buildPublicGroupMonitor(ctx context.Context, stationID uint, c
 		usage, errors []monitorEvent
 		usageOK       bool
 		errorsOK      bool
+		issue         string
 	}, len(monitored))
 	for result := range results {
+		if result.err != nil {
+			perGroup[result.index].issue = mergeMonitorCollectionIssue(perGroup[result.index].issue, monitorCollectionIssue(result.err))
+		}
 		if result.kind == monitorFetchUsage {
 			perGroup[result.index].usageOK = result.err == nil
 			perGroup[result.index].usage = result.usage
@@ -299,9 +372,12 @@ func (s *Service) buildPublicGroupMonitor(ctx context.Context, stationID uint, c
 	for index, groupIndex := range monitored {
 		group := groups[groupIndex]
 		complete := perGroup[index].usageOK && perGroup[index].errorsOK
-		item := buildPublicGroupMonitorGroup(group, perGroup[index].usage, perGroup[index].errors, complete, now)
+		failures := filterRecoveredMonitorFailures(perGroup[index].usage, perGroup[index].errors)
+		events := append(append(make([]monitorEvent, 0, len(perGroup[index].usage)+len(failures)), perGroup[index].usage...), failures...)
+		item := buildPublicGroupMonitorGroupFromEvents(group, events, complete, now)
+		item.CollectionIssue = perGroup[index].issue
 		var cacheSummary cacheRateSummary
-		item.Buckets, item.CacheRate, item.FirstTokenMS, cacheSummary = buildMonitorBucketsForConfig(perGroup[index].usage, perGroup[index].errors, complete, perGroup[index].usageOK, now, config)
+		item.Buckets, item.CacheRate, item.FirstTokenMS, cacheSummary = buildMonitorBucketsFromEvents(events, complete, perGroup[index].usageOK, now, config)
 		item.CacheSampleCount = cacheSummary.SampleCount
 		item.CachePromptTokens = cacheSummary.PromptTokens
 		item.CacheReadTokens = cacheSummary.ReadTokens
@@ -325,7 +401,12 @@ func (s *Service) buildPublicGroupMonitor(ctx context.Context, stationID uint, c
 		}
 	}
 	view.Summary.Total = len(view.Groups)
-	s.storePublicMonitor(stationID, config.key, view, now)
+	// A failed collection is incomplete but no longer running. Detached history
+	// tasks are the only work that can still be active after this build returns.
+	view.Refreshing = s.monitorBootstrapRunning(*station, groups, config)
+	if !s.storePublicMonitorRevision(stationID, config.key, view, revision, scope) {
+		return PublicGroupMonitor{}, errMonitorConfigurationChanged
+	}
 	return view, nil
 }
 
@@ -333,14 +414,23 @@ func (s *Service) cachedPublicMonitor(cacheKey string, now time.Time) (PublicGro
 	s.publicMonitorMu.Lock()
 	defer s.publicMonitorMu.Unlock()
 	cached, ok := s.publicMonitorCache[cacheKey]
-	if !ok {
+	if !ok || !now.Before(cached.ExpiresAt) {
+		if ok && !now.Before(cached.RetainUntil) {
+			delete(s.publicMonitorCache, cacheKey)
+		}
 		return PublicGroupMonitor{}, false
 	}
-	if !now.Before(cached.ExpiresAt) {
-		delete(s.publicMonitorCache, cacheKey)
+	return clonePublicGroupMonitor(cached.View), true
+}
+
+func (s *Service) cachedPublicMonitorForLoad(cacheKey string, revision uint64, scope string, now time.Time) (PublicGroupMonitor, bool) {
+	s.publicMonitorMu.Lock()
+	defer s.publicMonitorMu.Unlock()
+	entry, ok := s.publicMonitorCache[cacheKey]
+	if !ok || entry.Revision != revision || (scope != "" && entry.Scope != scope) || !now.Before(entry.ExpiresAt) {
 		return PublicGroupMonitor{}, false
 	}
-	return cached.View, true
+	return clonePublicGroupMonitor(entry.View), true
 }
 
 func clonePublicGroupMonitor(view PublicGroupMonitor) PublicGroupMonitor {
@@ -401,13 +491,55 @@ func cloneFloat64Pointer(value *float64) *float64 {
 	return &cloned
 }
 
-func (s *Service) storePublicMonitor(stationID uint, rangeKey string, view PublicGroupMonitor, now time.Time) {
+func (s *Service) storePublicMonitor(stationID uint, rangeKey string, view PublicGroupMonitor) {
+	s.storePublicMonitorRevision(stationID, rangeKey, view, s.monitorRevision(stationID), "")
+}
+
+func (s *Service) storePublicMonitorRevision(stationID uint, rangeKey string, view PublicGroupMonitor, revision uint64, scope string) bool {
+	// Freshness begins when collection finishes; retention is display-only and
+	// never advances the private window watermarks or full-read anchors.
+	now := time.Now()
+	view = clonePublicGroupMonitor(view)
+	if scope != "" {
+		view.ConfigurationKey = publicMonitorConfigurationKey(scope)
+	}
 	s.publicMonitorMu.Lock()
+	defer s.publicMonitorMu.Unlock()
+	if s.publicMonitorRevisions[stationID] != revision {
+		return false
+	}
+	if current, exists := s.publicMonitorScopes[stationID]; exists && scope != "" && current != scope {
+		return false
+	}
 	if s.publicMonitorCache == nil {
 		s.publicMonitorCache = make(map[string]publicMonitorCacheEntry)
 	}
-	s.publicMonitorCache[fmt.Sprintf("%d:%s", stationID, rangeKey)] = publicMonitorCacheEntry{ExpiresAt: now.Add(groupMonitorCacheTTL), View: clonePublicGroupMonitor(view)}
-	s.publicMonitorMu.Unlock()
+	cacheKey := fmt.Sprintf("%d:%s", stationID, rangeKey)
+	previous, exists := s.publicMonitorCache[cacheKey]
+	if exists && previous.Revision == revision && previous.Scope == scope && previous.View.UpdatedAt.After(view.UpdatedAt) {
+		return false
+	}
+	entry := publicMonitorCacheEntry{ExpiresAt: now.Add(groupMonitorCacheTTL), RetainUntil: now.Add(publicMonitorRetainTTL), Revision: revision, Scope: scope, View: view}
+	if exists && previous.Revision == revision && previous.Scope == scope && now.Before(previous.RetainUntil) {
+		if publicMonitorComplete(previous.View) {
+			known := previous.View
+			entry.LastKnown, entry.LastKnownUntil = &known, previous.RetainUntil
+			entry.LastKnownExpiresAt = previous.ExpiresAt
+		} else if previous.LastKnown != nil && now.Before(previous.LastKnownUntil) {
+			entry.LastKnown, entry.LastKnownUntil = previous.LastKnown, previous.LastKnownUntil
+			entry.LastKnownExpiresAt = previous.LastKnownExpiresAt
+		}
+	}
+	if publicMonitorComplete(view) {
+		entry.LastKnown, entry.LastKnownUntil, entry.LastKnownExpiresAt = nil, time.Time{}, time.Time{}
+	}
+	entry.EstimatedBytes = estimatePublicMonitorBytes(entry.View)
+	if entry.LastKnown != nil {
+		entry.EstimatedBytes += estimatePublicMonitorBytes(*entry.LastKnown)
+	}
+	s.publicMonitorCache[cacheKey] = entry
+	s.trimPublicMonitorCacheLocked(now)
+	return true
 }
 
 func usageMonitorEvents(items []remoteUsage) []monitorEvent {
@@ -426,7 +558,7 @@ func usageMonitorEvents(items []remoteUsage) []monitorEvent {
 		if cacheCreation == 0 {
 			cacheCreation = item.CacheCreation5mTokens + item.CacheCreation1hTokens
 		}
-		events = append(events, monitorEvent{success: true, createdAt: created, model: model, requestID: strings.TrimSpace(item.RequestID), clientRequestID: strings.TrimSpace(item.ClientRequestID), stream: isStreamingUsage(item), firstTokenMS: &first, durationMS: &duration, cacheReadTokens: item.CacheReadTokens, inputTokens: item.InputTokens, cacheCreationTokens: cacheCreation})
+		events = append(events, monitorEvent{groupID: item.GroupID, rowID: item.ID, success: true, createdAt: created, model: model, requestID: strings.TrimSpace(item.RequestID), clientRequestID: strings.TrimSpace(item.ClientRequestID), stream: isStreamingUsage(item), firstTokenMS: &first, durationMS: &duration, cacheReadTokens: item.CacheReadTokens, inputTokens: item.InputTokens, cacheCreationTokens: cacheCreation})
 	}
 	return events
 }
@@ -446,7 +578,7 @@ func isStreamingUsage(item remoteUsage) bool {
 func errorMonitorEvents(items []remoteRequestError, groupID int64) []monitorEvent {
 	events := make([]monitorEvent, 0, len(items))
 	for _, item := range items {
-		if item.GroupID != 0 && item.GroupID != groupID {
+		if groupID != monitorAllGroups && item.GroupID != 0 && item.GroupID != groupID {
 			continue
 		}
 		owner := strings.ToLower(strings.TrimSpace(item.ErrorOwner))
@@ -479,7 +611,7 @@ func errorMonitorEvents(items []remoteRequestError, groupID int64) []monitorEven
 		if model == "" {
 			model = strings.TrimSpace(item.UpstreamModel)
 		}
-		events = append(events, monitorEvent{createdAt: created, model: model, requestID: strings.TrimSpace(item.RequestID), clientRequestID: strings.TrimSpace(item.ClientRequestID), firstTokenMS: item.TimeToFirstTokenMS, durationMS: item.DurationMS, failureReason: monitorFailureReason(item)})
+		events = append(events, monitorEvent{groupID: item.GroupID, rowID: item.ID, createdAt: created, model: model, requestID: strings.TrimSpace(item.RequestID), clientRequestID: strings.TrimSpace(item.ClientRequestID), firstTokenMS: item.TimeToFirstTokenMS, durationMS: item.DurationMS, failureReason: monitorFailureReason(item)})
 	}
 	return events
 }
@@ -602,11 +734,12 @@ func filterRecoveredMonitorFailures(usage, failures []monitorEvent) []monitorEve
 
 func buildPublicGroupMonitorGroup(group storage.RelayGroup, usage, failures []monitorEvent, complete bool, now time.Time) PublicGroupMonitorGroup {
 	failures = filterRecoveredMonitorFailures(usage, failures)
-	events := append(append([]monitorEvent{}, usage...), failures...)
-	sort.SliceStable(events, func(i, j int) bool { return events[i].createdAt.After(events[j].createdAt) })
-	if len(events) > groupMonitorLimit {
-		events = events[:groupMonitorLimit]
-	}
+	events := append(append(make([]monitorEvent, 0, len(usage)+len(failures)), usage...), failures...)
+	return buildPublicGroupMonitorGroupFromEvents(group, events, complete, now)
+}
+
+func buildPublicGroupMonitorGroupFromEvents(group storage.RelayGroup, allEvents []monitorEvent, complete bool, now time.Time) PublicGroupMonitorGroup {
+	events := latestMonitorItems(allEvents, groupMonitorLimit, func(event monitorEvent) time.Time { return event.createdAt })
 	successCount := 0
 	failureCount := 0
 	failureReasons := make(map[string]int)

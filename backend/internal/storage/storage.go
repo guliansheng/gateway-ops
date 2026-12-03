@@ -125,6 +125,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&LocalAccount{},
 		&OperationLedgerEntry{},
 		&RelayStation{},
+		&RelayPublicMonitorSnapshot{},
 		&RelayUserAutoDisableLog{},
 		&RelayRegistrationAuditEvidence{},
 		&RelayGroup{},

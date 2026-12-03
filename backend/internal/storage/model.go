@@ -466,6 +466,21 @@ type RelayStation struct {
 
 func (RelayStation) TableName() string { return "relay_stations" }
 
+// RelayPublicMonitorSnapshot stores only a bounded, non-sensitive completed
+// public projection. ScopeHash prevents showing results from a changed source or
+// monitor-group configuration; SnapshotAt remains the original collection time.
+type RelayPublicMonitorSnapshot struct {
+	ID              uint      `gorm:"primaryKey"`
+	RelayStationID  uint      `gorm:"not null;uniqueIndex:idx_relay_public_monitor_station_range_scope,priority:1"`
+	RangeKey        string    `gorm:"size:16;not null;uniqueIndex:idx_relay_public_monitor_station_range_scope,priority:2"`
+	ScopeHash       string    `gorm:"size:64;not null;uniqueIndex:idx_relay_public_monitor_station_range_scope,priority:3"`
+	SnapshotVersion int       `gorm:"not null;default:1"`
+	SnapshotJSON    string    `gorm:"type:text;not null"`
+	SnapshotAt      time.Time `gorm:"not null;index"`
+}
+
+func (RelayPublicMonitorSnapshot) TableName() string { return "relay_public_monitor_snapshots" }
+
 // RelayUserAutoDisableLog 保存一次成功的自动禁用结果，原因字段是当时计算出的风险信号快照。
 // AssociationEvidenceJSON 是与 ReasonsJSON 相互独立的关联证据快照：即使风险项得分为 0，
 // 只要注册归属或并发关联可信就照常保存；旧记录的该列为空，读取时按只读 legacy 投影处理。

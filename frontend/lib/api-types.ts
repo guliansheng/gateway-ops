@@ -918,6 +918,7 @@ export interface PublicGroupMonitorGroup {
 	group_status?: string
 	status: PublicGroupMonitorStatus
 	data_complete: boolean
+	collection_issue?: "timeout" | "pagination_limit" | "upstream_error" | "invalid_response" | "rate_limited" | "collecting"
 	updated_at: string
 	latest_call_at?: string | null
 	success_count: number
@@ -949,7 +950,10 @@ export interface PublicGroupMonitorView {
 	station_id: number
 	station_name: string
 	range: "90m" | "24h" | "7d" | "30d"
+	configuration_key?: string
 	updated_at: string
+	stale?: boolean
+	refreshing?: boolean
 	groups: PublicGroupMonitorGroup[]
 	summary: PublicGroupMonitorSummary
 }

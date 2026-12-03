@@ -63,6 +63,9 @@ func (r *RelayStations) Create(station *RelayStation) error { return r.db.Create
 func (r *RelayStations) Update(station *RelayStation) error { return r.db.Save(station).Error }
 func (r *RelayStations) Delete(id uint) error {
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("relay_station_id = ?", id).Delete(&RelayPublicMonitorSnapshot{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Model(&OperationLedgerEntry{}).Where("relay_station_id = ?", id).Update("relay_station_id", nil).Error; err != nil {
 			return err
 		}

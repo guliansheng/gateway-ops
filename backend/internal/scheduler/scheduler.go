@@ -21,7 +21,14 @@ type channelProfitChecker interface {
 	CheckProfitAlerts(context.Context, string) (channelstats.ProfitAlertCheck, error)
 }
 
+type publicMonitorWarmer interface {
+	WarmPublicMonitors(context.Context) (int, error)
+	StopMonitorBackgroundWork()
+}
+
 const channelProfitCheckInterval = "@every 5m"
+const publicMonitorWarmInterval = "@every 5s"
+const publicMonitorWarmTimeout = 5 * time.Second
 
 type Scheduler struct {
 	cfg                       config.SchedulerConfig
@@ -35,6 +42,13 @@ type Scheduler struct {
 	relay                     *relay.Service
 	channelProfit             channelProfitChecker
 	channelProfitRunning      atomic.Bool
+	publicMonitor             publicMonitorWarmer
+	publicMonitorRunning      atomic.Bool
+	publicMonitorMu           sync.Mutex
+	publicMonitorCancel       context.CancelFunc
+	publicMonitorStopped      bool
+	publicMonitorStartupWG    sync.WaitGroup
+	publicMonitorID           cron.EntryID
 	legacyBalanceID           cron.EntryID
 	legacyRateID              cron.EntryID
 	channelSyncID             cron.EntryID
@@ -68,7 +82,7 @@ func New(
 	channelProfit channelProfitChecker,
 	log *slog.Logger,
 ) *Scheduler {
-	return &Scheduler{
+	s := &Scheduler{
 		cfg:           cfg,
 		log:           log,
 		cron:          cron.New(cron.WithSeconds()),
@@ -80,6 +94,11 @@ func New(
 		relay:         relaySvc,
 		channelProfit: channelProfit,
 	}
+	// Avoid a typed nil interface in callers that do not configure relay stations.
+	if relaySvc != nil {
+		s.publicMonitor = relaySvc
+	}
+	return s
 }
 
 func (s *Scheduler) Start() error {
@@ -150,7 +169,18 @@ func (s *Scheduler) Start() error {
 	if err := s.configureSyncJobs(); err != nil {
 		return err
 	}
+	if err := s.startPublicMonitorWarmup(); err != nil {
+		return err
+	}
+	// Serialize the final start with Stop so a concurrent shutdown cannot leave
+	// cron running after it has already joined the monitor startup worker.
+	s.publicMonitorMu.Lock()
+	if s.publicMonitorStopped {
+		s.publicMonitorMu.Unlock()
+		return nil
+	}
 	s.cron.Start()
+	s.publicMonitorMu.Unlock()
 	s.log.Info("scheduler started",
 		"balanceCron", s.cfg.BalanceCron,
 		"rateCron", s.cfg.RateCron,
@@ -248,8 +278,82 @@ func (s *Scheduler) configureSyncJobs() error {
 }
 
 func (s *Scheduler) Stop() {
+	// Block new startup workers and cancel local SQL before joining anything.
+	// Add and Wait are separated by the stopped flag under this same mutex.
+	s.publicMonitorMu.Lock()
+	s.publicMonitorStopped = true
+	if s.publicMonitorCancel != nil {
+		s.publicMonitorCancel()
+	}
+	var stopped context.Context
 	if s.cron != nil {
-		<-s.cron.Stop().Done()
+		stopped = s.cron.Stop()
+	}
+	s.publicMonitorMu.Unlock()
+	if stopped != nil {
+		<-stopped.Done()
+	}
+	// The startup candidate scan is launched outside cron, so join it explicitly
+	// after cancellation and before stopping relay-owned detached workers.
+	s.publicMonitorStartupWG.Wait()
+	if s.publicMonitor != nil {
+		s.publicMonitor.StopMonitorBackgroundWork()
+	}
+}
+
+func (s *Scheduler) startPublicMonitorWarmup() error {
+	if s.publicMonitor == nil {
+		return nil
+	}
+	s.publicMonitorMu.Lock()
+	defer s.publicMonitorMu.Unlock()
+	if s.publicMonitorStopped || s.publicMonitorID != 0 {
+		return nil
+	}
+	entryID, err := s.cron.AddFunc(publicMonitorWarmInterval, s.runPublicMonitorWarmup)
+	if err != nil {
+		return err
+	}
+	s.publicMonitorID = entryID
+	// Startup must not block on local SQL either. Register this worker while
+	// holding the stopped-state mutex so Stop cancels and joins it safely.
+	s.publicMonitorStartupWG.Add(1)
+	go func() {
+		defer s.publicMonitorStartupWG.Done()
+		s.runPublicMonitorWarmup()
+	}()
+	return nil
+}
+
+func (s *Scheduler) runPublicMonitorWarmup() {
+	if s.publicMonitor == nil || !s.publicMonitorRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.publicMonitorRunning.Store(false)
+	s.publicMonitorMu.Lock()
+	if s.publicMonitorStopped {
+		s.publicMonitorMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), publicMonitorWarmTimeout)
+	s.publicMonitorCancel = cancel
+	s.publicMonitorMu.Unlock()
+	defer func() {
+		cancel()
+		s.publicMonitorMu.Lock()
+		s.publicMonitorCancel = nil
+		s.publicMonitorMu.Unlock()
+	}()
+
+	// Keep independent of relaySyncMu: monitoring only reads existing logs.
+	queued, err := s.publicMonitor.WarmPublicMonitors(ctx)
+	if s.log != nil {
+		if err != nil {
+			// Do not log upstream errors or credentials carried by an implementation.
+			s.log.Warn("public group monitor warmup failed", "queued", queued)
+		} else if queued > 0 {
+			s.log.Debug("public group monitor warmup queued", "queued", queued)
+		}
 	}
 }
 

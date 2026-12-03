@@ -1,5 +1,6 @@
 // Run with a separately installed Playwright module via PLAYWRIGHT_MODULE_PATH.
-// All API calls are mocked. No real station data, configuration or model calls are used.
+// All API calls (including writes) are mocked; the backend proxy is disabled and
+// external requests are blocked. No real station data, configuration or model calls are used.
 import { createRequire } from "node:module"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -25,24 +26,76 @@ function Harness() {
 }
 createRoot(document.getElementById('root')).render(<StrictMode><Harness /></StrictMode>)
 `
+const publicEntryID = "\0monitor-public-test-entry.tsx"
+const publicHTML = tableHTML.replace("/__monitor-test-entry.tsx", "/__monitor-public-test-entry.tsx")
+const publicEntry = `
+import { StrictMode } from 'react'
+import { createRoot } from 'react-dom/client'
+import { BrowserRouter, Link, Route, Routes } from 'react-router-dom'
+import PublicRelayMonitorPage from '/app/public-relay-monitor-page.tsx'
+import '/app/globals.css'
+createRoot(document.getElementById('root')).render(<StrictMode><BrowserRouter><nav><Link to="/__monitor-public-test__/1">监控测试站一</Link><Link to="/__monitor-public-test__/2">监控测试站二</Link></nav><Routes><Route path="/__monitor-public-test__/:stationID" element={<PublicRelayMonitorPage />} /></Routes></BrowserRouter></StrictMode>)
+`
 const port = Number(process.env.MONITOR_TEST_PORT || 3011)
+const unexpectedRequests = []
 const server = await createServer({
   root, configFile: `${root}/vite.config.ts`,
-  server: { host: "127.0.0.1", port, strictPort: true },
+  server: { host: "127.0.0.1", port, strictPort: true, watch: null },
   plugins: [{
     name: "isolated-monitor-test", enforce: "pre",
-    resolveId(id) { if (id === "/__monitor-test-entry.tsx") return entryID },
+    config(config) {
+      config.server ??= {}
+      config.server.proxy = {}
+    },
+    resolveId(id) {
+      if (id === "/__monitor-test-entry.tsx") return entryID
+      if (id === "/__monitor-public-test-entry.tsx") return publicEntryID
+    },
     async load(id) {
       if (id === entryID) return (await transformWithEsbuild(tableEntry, "monitor-test-entry.tsx", { loader: "tsx", jsx: "automatic" })).code
+      if (id === publicEntryID) return (await transformWithEsbuild(publicEntry, "monitor-public-test-entry.tsx", { loader: "tsx", jsx: "automatic" })).code
     },
     transform(code, id) {
       if (id.split("?")[0] === `${root}/app/relay-stations-page.tsx`) return `${code}\nexport { GroupManagement as GroupManagementTest };`
     },
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
-        if (req.url === "/__monitor-test__") {
+        if (/^\/api\/public\/relay-stations\/(\d+)\/group-monitor(?:\?|$)/.test(req.url ?? "") && req.method === "GET") {
+          // Defensive local mock: a rare Vite middleware race must not let a test
+          // request reach the backend or make station-switch tests nondeterministic.
+          const parsed = new URL(req.url ?? "/", base)
+          const stationID = Number(parsed.pathname.match(/\/relay-stations\/(\d+)\//)?.[1])
+          const range = parsed.searchParams.get("range") ?? "90m"
+          monitorRequests.push(range)
+          monitorRequestDetails.push({ stationID, range, fallback: true })
+          const reply = monitorReplies.get(`${stationID}:${range}`)
+          try {
+            if (monitorFailures.has(range)) {
+              res.statusCode = 503
+              res.setHeader("Content-Type", "application/json")
+              res.end(JSON.stringify({ error: "模拟监控刷新失败" }))
+              return
+            }
+            const data = reply ? (typeof reply === "function" ? await reply() : reply) : monitorView(range, stationID)
+            res.setHeader("Content-Type", "application/json")
+            res.end(JSON.stringify({ data }))
+          } catch (error) {
+            res.statusCode = 500
+            res.setHeader("Content-Type", "application/json")
+            res.end(JSON.stringify({ error: error instanceof Error ? error.message : "模拟监控请求失败" }))
+          }
+          return
+        }
+        if (/^\/(?:api(?:\/|$)|healthz(?:[?\/]|$))/.test(req.url ?? "")) {
+          unexpectedRequests.push(`unmocked server request: ${req.method} ${req.url}`)
+          res.statusCode = 501
+          res.setHeader("Content-Type", "application/json")
+          res.end(JSON.stringify({ error: "MOCK-ONLY: backend access is disabled" }))
+          return
+        }
+        if (req.url === "/__monitor-test__" || req.url?.startsWith("/__monitor-public-test__/")) {
           res.setHeader("Content-Type", "text/html")
-          res.end(await server.transformIndexHtml(req.url, tableHTML))
+          res.end(await server.transformIndexHtml(req.url, req.url === "/__monitor-test__" ? tableHTML : publicHTML))
           return
         }
         next()
@@ -50,6 +103,7 @@ const server = await createServer({
     },
   }],
 })
+assert.deepEqual(server.config.server.proxy, {}, "isolated Vite has no API or health proxy")
 const base = `http://127.0.0.1:${port}`
 const defaultConfig = { enabled: false, method: "pelican", model: "", judge_model: "", effort: "medium", interval_minutes: 15, preview_mode: "hover", result_visibility: "show" }
 const configs = new Map([
@@ -63,15 +117,98 @@ const configs = new Map([
 const failures = new Set(["1:103"])
 const writes = []
 const errors = []
+const monitorRequests = []
+const monitorFailures = new Set()
+const monitorReplies = new Map()
+const monitorRequestDetails = []
+const monitorGates = []
+function monitorGate() {
+  let release
+  const promise = new Promise((resolve) => { release = resolve })
+  const gate = { promise, release }
+  monitorGates.push(gate)
+  return gate
+}
 const artifacts = process.env.BROWSER_ARTIFACT_DIR
+function monitorView(range, stationID = 1, { configurationKey = `station-${stationID}-config-a` } = {}) {
+  const now = new Date().toISOString()
+  const groups = [90, 70, 50, 49].map((score, index) => ({ external_id: 101 + index, name: `可用率${score}%`, description: index === 1 ? "测试分组说明，用于验证不同内容长度的卡片保持同行等高，指标按自然顺序排列。" : "", platform: "openai", rate_multiplier: index === 0 ? 1.23456 : 1, enabled: true, group_status: "active", status: "available", data_complete: true, updated_at: now, success_count: score, failure_count: 100 - score, consecutive_failures: 0, calls: [], cache_rate: index === 0 ? 0.75 : 0.5, cache_sample_count: 51, cache_prompt_tokens: index === 0 ? 12000000 : 10200000, cache_read_tokens: index === 0 ? 9000000 : 5100000, cache_rate_prompt_tokens: index === 0 ? 4000000 : 10200000, cache_rate_read_tokens: index === 0 ? 3000000 : 5100000, cache_sample_status: "ready", first_token_ms: 120, buckets: [{ start_at: now, end_at: now, total: 100, success_count: score, failure_count: 100 - score, availability: score / 100, first_token_ms: 120, data_complete: true }] }))
+  groups.push({ ...groups[0], external_id: 105, name: "无请求", success_count: 0, failure_count: 0, first_token_ms: null, cache_rate: null, cache_sample_count: 0, cache_prompt_tokens: 0, cache_read_tokens: 0, cache_rate_prompt_tokens: 0, cache_rate_read_tokens: 0, cache_sample_status: "insufficient", buckets: [{ start_at: now, end_at: now, total: 0, success_count: 0, failure_count: 0, data_complete: true }] })
+  for (const [index, [name, issue]] of [["分页上限组", "pagination_limit"], ["超时组", "timeout"], ["日志异常组", "upstream_error"], ["响应异常组", "invalid_response"], ["后台采集组", "collecting"], ["旧版不完整组", undefined]].entries()) {
+    const ready = issue === "upstream_error"
+    groups.push({ ...groups[0], external_id: 106 + index, name, description: "", platform: "openai", rate_multiplier: 1, enabled: true, group_status: "active", status: "available", data_complete: false, collection_issue: issue, success_count: 1000000, failure_count: 0, first_token_ms: 1, cache_rate: ready ? 0.25 : 1, cache_sample_count: 1000000, cache_prompt_tokens: 1000000000000, cache_read_tokens: 1000000000000, cache_rate_prompt_tokens: ready ? 4000000 : 1000000000000, cache_rate_read_tokens: ready ? 1000000 : 1000000000000, cache_sample_status: ready ? "ready" : "incomplete", buckets: [{ start_at: now, end_at: now, total: 1000000, success_count: 1000000, failure_count: 0, availability: 1, first_token_ms: 1, data_complete: false }] })
+  }
+  if (range === "24h") {
+    for (const group of groups) {
+      group.data_complete = false
+      group.cache_sample_status = "incomplete"
+      group.buckets = group.buckets.map((bucket) => ({ ...bucket, data_complete: false }))
+    }
+  }
+  return { station_id: stationID, station_name: "测试站", range, configuration_key: configurationKey, updated_at: now, groups, summary: { total: groups.length, available: range === "24h" ? 0 : 4, idle: range === "24h" ? 0 : 1, degraded: 0, unavailable: 0, disabled: 0, unknown: range === "24h" ? groups.length : 6 } }
+}
+function singleMonitorView(stationID, range, name, { stale = false, refreshing = false, cold = false, score = 90, cacheRate = 0.75, latency = 120, configurationKey = `station-${stationID}-config-a`, updatedAt } = {}) {
+  const data = monitorView(range, stationID, { configurationKey })
+  const at = cold ? "0001-01-01T00:00:00Z" : updatedAt ?? (stale ? new Date(Date.now() - 90000).toISOString() : data.updated_at)
+  data.updated_at = at
+  data.stale = stale
+  data.refreshing = refreshing
+  const group = { ...data.groups[0], name, updated_at: at, success_count: score, failure_count: 100 - score, cache_rate: cacheRate, cache_rate_prompt_tokens: 4000000, cache_rate_read_tokens: Math.round(4000000 * cacheRate), first_token_ms: latency, buckets: [{ ...data.groups[0].buckets[0], start_at: at, end_at: at, success_count: score, failure_count: 100 - score, availability: score / 100, first_token_ms: latency }] }
+  if (cold) {
+    group.status = "unknown"
+    group.data_complete = false
+    group.collection_issue = "collecting"
+    group.cache_sample_status = "incomplete"
+    group.buckets = []
+    group.success_count = 0
+    group.failure_count = 0
+    group.cache_rate = null
+    group.cache_sample_count = 0
+    group.cache_rate_prompt_tokens = 0
+    group.cache_rate_read_tokens = 0
+    group.first_token_ms = null
+  }
+  data.groups = [group]
+  data.summary = { total: 1, available: cold ? 0 : 1, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: cold ? 1 : 0 }
+  return data
+}
+function partialMonitorView(stationID, range, name, options = {}) {
+  const data = singleMonitorView(stationID, range, name, options)
+  data.stale = false
+  data.refreshing = options.refreshing ?? false
+  data.groups = data.groups.map((group) => ({ ...group, status: "unknown", data_complete: false, collection_issue: "collecting", cache_sample_status: "incomplete", buckets: group.buckets.map((bucket) => ({ ...bucket, data_complete: false })) }))
+  data.summary = { total: 1, available: 0, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: 1 }
+  return data
+}
+function staleProjection(data, updatedAt = new Date(Date.now() - 90000).toISOString()) {
+  return { ...structuredClone(data), stale: true, refreshing: true, updated_at: updatedAt }
+}
 let browser
 try {
   await server.listen()
   browser = await chromium.launch({ headless: true })
-  const context = await browser.newContext({ viewport: { width: 1760, height: 1080 } })
-  await context.route("**/api/**", async (route) => {
+  const context = await browser.newContext({ viewport: { width: 1760, height: 1080 }, serviceWorkers: "block" })
+  await context.routeWebSocket("**/*", (socket) => {
+    const url = new URL(socket.url())
+    if (url.protocol === "ws:" && url.host === new URL(base).host) return socket.connectToServer()
+    unexpectedRequests.push(`blocked external websocket: ${socket.url()}`)
+    socket.close()
+  })
+  await context.route("**/*", async (route) => {
     const request = route.request()
     const url = new URL(request.url())
+    if (url.origin !== base) {
+      unexpectedRequests.push(`blocked external request: ${request.method()} ${request.url()}`)
+      return route.abort("blockedbyclient")
+    }
+    if (!url.pathname.startsWith("/api/") && url.pathname !== "/healthz") {
+      if (request.method() === "GET") return route.continue()
+      unexpectedRequests.push(`blocked non-API write: ${request.method()} ${request.url()}`)
+      return route.abort("blockedbyclient")
+    }
+    if (url.pathname === "/api/public/access-events" && request.method() === "POST") {
+      return route.fulfill({ status: 204, body: "" })
+    }
     const match = url.pathname.match(/^\/api\/relay-stations\/(\d+)\/groups\/(\d+)\/(degradation|models)$/)
     if (match) {
       const key = `${match[1]}:${match[2]}`
@@ -87,11 +224,19 @@ try {
 		return route.fulfill({ json: { data: { config: body, results: [] } } })
       }
     }
-    if (url.pathname.endsWith("/group-monitor")) {
-      const now = new Date().toISOString()
-      const groups = [90, 70, 50, 49].map((score, index) => ({ external_id: 101 + index, name: `可用率${score}%`, description: index === 1 ? "测试分组说明，用于验证不同内容长度的卡片保持同行等高，指标按自然顺序排列。" : "", platform: "openai", rate_multiplier: index === 0 ? 1.23456 : 1, enabled: true, group_status: "active", status: "available", data_complete: true, updated_at: now, success_count: score, failure_count: 100 - score, consecutive_failures: 0, calls: [], cache_rate: index === 0 ? 0.75 : 0.5, cache_sample_count: 51, cache_prompt_tokens: index === 0 ? 12000000 : 10200000, cache_read_tokens: index === 0 ? 9000000 : 5100000, cache_rate_prompt_tokens: index === 0 ? 4000000 : 10200000, cache_rate_read_tokens: index === 0 ? 3000000 : 5100000, cache_sample_status: "ready", first_token_ms: 120, buckets: [{ start_at: now, end_at: now, total: 100, success_count: score, failure_count: 100 - score, availability: score / 100, first_token_ms: 120, data_complete: true }] }))
-      groups.push({ ...groups[0], external_id: 105, name: "无请求", success_count: 0, failure_count: 0, cache_rate: null, cache_sample_count: 0, cache_prompt_tokens: 0, cache_read_tokens: 0, cache_rate_prompt_tokens: 0, cache_rate_read_tokens: 0, cache_sample_status: "insufficient", buckets: [{ start_at: now, end_at: now, total: 0, success_count: 0, failure_count: 0, data_complete: true }] })
-      return route.fulfill({ json: { data: { station_id: 1, station_name: "测试站", range: url.searchParams.get("range") ?? "90m", updated_at: now, groups, summary: { total: 5, available: 4, idle: 1, degraded: 0, unavailable: 0, disabled: 0, unknown: 0 } } } })
+    const monitorMatch = url.pathname.match(/^\/api\/public\/relay-stations\/(\d+)\/group-monitor$/)
+    if (monitorMatch && request.method() === "GET") {
+      const range = url.searchParams.get("range") ?? "90m"
+      const stationID = Number(monitorMatch[1])
+      monitorRequests.push(range)
+      monitorRequestDetails.push({ stationID, range })
+      const reply = monitorReplies.get(`${stationID}:${range}`)
+      if (monitorFailures.has(range)) return route.fulfill({ status: 503, json: { error: "模拟监控刷新失败" } })
+      if (reply) {
+        const data = typeof reply === "function" ? await reply() : reply
+        return route.fulfill({ json: { data } })
+      }
+      return route.fulfill({ json: { data: monitorView(range, stationID) } })
     }
     if (/^\/api\/public\/relay-stations\/\d+\/groups\/\d+\/degradation$/.test(url.pathname)) {
       const groupID = Number(url.pathname.match(/\/groups\/(\d+)\//)?.[1])
@@ -99,6 +244,7 @@ try {
       const pelican = {id:2,method:"pelican",model:"pelican-model",judge_model:"judge",effort:"none",status:"degraded",reason:"必须隐藏的评审理由",html:"<!doctype html><html><body><p>鹈鹕 HTML 内容</p></body></html>",created_at:"2026-01-01T12:35:00Z"}
       return route.fulfill({json:{data:{config:{...defaultConfig,enabled:groupID>=101&&groupID<=103,method:"both",model:"gpt-6-astra",effort:"none",interval_minutes:30,result_visibility:groupID===103?"hide":"show"},results:groupID===101?[candy]:groupID===102?[pelican]:groupID===103?[candy]:[]}}})
     }
+    unexpectedRequests.push(`unmocked API: ${request.method()} ${url.pathname}`)
     return route.fulfill({ status: 501, json: { error: `Unexpected mocked endpoint: ${request.method()} ${url.pathname}` } })
   })
   const page = await context.newPage()
@@ -154,13 +300,29 @@ try {
   assert.equal(writes.at(-1).body.model, "station-two-a")
   if (artifacts) await page.screenshot({ path: `${artifacts}/group-management.png`, fullPage: true })
   console.log("PASS: column order, per-group toggle, config-save sync, independent methods/models, failed load retry, station scope")
+  const oldCache = monitorView("90m")
+  oldCache.groups = [{ ...oldCache.groups[0], name: "旧版缓存不应展示" }]
+  await page.evaluate((data) => localStorage.setItem("gatewayops:group-monitor:v6:1:90m", JSON.stringify(data)), oldCache)
+  monitorFailures.add("90m")
   await page.goto(`${base}/public/relay-monitor/1`)
+  await page.getByRole("alert").filter({ hasText: "模拟监控刷新失败" }).waitFor()
+  assert.equal(await page.getByRole("heading", { name: "旧版缓存不应展示", exact: true }).count(), 0)
+  assert.equal(await page.locator("article").count(), 0, "v6 partial samples must not be reused after the completeness fix")
+  monitorFailures.delete("90m")
+  await page.getByRole("button", { name: "刷新监控", exact: true }).click()
   await page.getByRole("heading", { name: "可用率90%", exact: true }).waitFor()
+  assert.equal(await page.locator("article").count(), 11, "fresh response replaces pending UI with current cards")
+  console.log("PASS: obsolete browser cache is ignored and only freshly fetched monitor data is rendered")
   await page.getByRole("heading", { name: "降智检测", exact: true }).first().waitFor()
   assert.equal(await page.locator("article").filter({ has: page.getByRole("heading", { name: "可用率90%", exact: true }) }).getByText("倍率 1.235x", { exact: true }).count(), 1)
   assert.equal(await page.locator("article").filter({ has: page.getByRole("heading", { name: "无请求", exact: true }) }).getByText("样本不足", { exact: true }).count(), 1)
   assert.equal(await page.locator("article").filter({ has: page.getByRole("heading", { name: "可用率90%", exact: true }) }).getByText("75.0%", { exact: true }).count(), 1)
-  assert.match(await page.locator("[data-public-header-details]").last().innerText(), /缓存率 52\.9% · 有效组 4\/5/)
+  const monitorHeader = page.locator("[data-public-header-details]").last()
+  const summaryText = await monitorHeader.innerText()
+  assert.match(summaryText, /完整分组 5\/11/)
+  assert.match(summaryText, /已完整分组可用率 64\.8%/)
+  assert.match(summaryText, /缓存率 50\.0% · 有效组 5\/11（按有效样本 Token 加权）/)
+  assert.doesNotMatch(summaryText, /99\.\d%|100\.0%/, "millions of incomplete fake successes must not contaminate the complete-group availability")
   assert.doesNotMatch((await page.locator("article").allInnerTexts()).join("\n"), /条流式请求|prompt tokens|缓存样本：/)
   for (const [score, colorClass] of [[90, "bg-emerald-600"], [70, "bg-emerald-300"], [50, "bg-yellow-400"], [49, "bg-red-500"]]) {
     const card = page.locator("article").filter({ has: page.getByRole("heading", { name: `可用率${score}%`, exact: true }) })
@@ -171,15 +333,33 @@ try {
     assert.ok(parseFloat(style.radius) > 12, style.radius)
     assert.doesNotMatch(await card.innerText(), /糖果题|gpt-6-astra|none|每 30 分钟|仅显示通过情况/)
   }
-  for (const [score, colorClass] of [[90, "bg-emerald-600"], [70, "bg-emerald-300"], [50, "bg-yellow-400"], [49, "bg-red-500"]]) {
-    const card = page.locator("article").filter({ has: page.getByRole("heading", { name: `可用率${score}%`, exact: true }) })
+  for (const [name, explanation] of [
+    ["分页上限组", "日志量超出本次采集上限，可缩短时间范围后查看。"],
+    ["超时组", "本次采集超时，稍后自动重试。"],
+    ["日志异常组", "日志源暂时异常，稍后自动重试。"],
+    ["响应异常组", "日志源响应异常，稍后自动重试。"],
+    ["后台采集组", "历史日志等待更新，页面会自动检查。"],
+    ["旧版不完整组", "本次日志采集不完整，稍后自动重试。"],
+  ]) {
+    const card = page.locator("article").filter({ has: page.getByRole("heading", { name, exact: true }) })
+    assert.equal(await card.getByText("数据不完整", { exact: true }).count(), 1)
+    assert.equal(await card.getByText("正常", { exact: true }).count(), 0, "an incomplete group must not claim a healthy status")
+    assert.equal(await card.getByText(explanation, { exact: true }).count(), 1)
+    const metricValues = await card.locator("[data-public-monitor-metrics]").evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent))
+    assert.deepEqual(metricValues, ["—", name === "日志异常组" ? "25.0%" : "采集不完整", "—"])
     const bar = card.locator('button[role="listitem"]').first()
-    assert.match(await bar.getAttribute("class"), new RegExp(colorClass))
-    const style = await card.evaluate((el) => ({ shadow: getComputedStyle(el).boxShadow, radius: getComputedStyle(el).borderRadius }))
-    assert.notEqual(style.shadow, "none")
-    assert.ok(parseFloat(style.radius) > 12, style.radius)
-    assert.doesNotMatch(await card.innerText(), /糖果题|gpt-6-astra|none|每 30 分钟|仅显示通过情况/)
+    assert.match(await bar.getAttribute("class"), /bg-zinc-300/)
+    assert.doesNotMatch(await bar.getAttribute("class"), /bg-emerald|bg-yellow|bg-red/)
+    assert.match(await bar.getAttribute("aria-label"), /数据不完整，已采集 1000000 次，指标为部分数据/)
   }
+  const incompleteBar = page.locator("article").filter({ has: page.getByRole("heading", { name: "分页上限组", exact: true }) }).locator('button[role="listitem"]').first()
+  await incompleteBar.hover()
+  await page.getByRole("tooltip").waitFor()
+  const partialTooltip = await page.getByRole("tooltip").innerText()
+  assert.match(partialTooltip, /已采集 1000000 次，指标为部分数据/)
+  assert.doesNotMatch(partialTooltip, /可用率|首 Token|100\.0%|1ms/)
+  await page.getByRole("heading", { name: "渠道状态", exact: true }).hover()
+  console.log("PASS: complete-group summary excludes fake 100% samples; ready cache groups stay token-weighted; incomplete cards and timeline are neutral with issue-specific hints")
   const candyCard = page.locator("article").filter({has:page.getByRole("heading",{name:"可用率90%",exact:true})})
   const candyLabel = /2026\/1\/1 12:34.*candy-model/
   const candyBar = candyCard.getByLabel("降智检测", { exact: true }).getByLabel(candyLabel)
@@ -220,12 +400,27 @@ try {
     const last = card.lastElementChild.getBoundingClientRect()
     return { y: bounds.y, height: bounds.height, metricsY: metrics.getBoundingClientRect().y, headerBottom: header.bottom, marginTop: getComputedStyle(metrics).marginTop, trailingSpace: bounds.bottom - last.bottom, labels }
   }))
-  assert.ok(cardLayout.every((card) => card.y === cardLayout[0].y && card.height === cardLayout[0].height), "same-row monitor cards are equally tall")
+  const rowHeights = new Map()
+  for (const card of cardLayout) {
+    if (rowHeights.has(card.y)) assert.equal(card.height, rowHeights.get(card.y), "cards in the same responsive grid row have equal height")
+    else rowHeights.set(card.y, card.height)
+  }
   assert.ok(cardLayout.every((card) => card.marginTop === "0px"), "metrics are not pushed down with auto margins")
   for (const card of cardLayout) assert.deepEqual(card.labels, ["可用率", "缓存率", "首 Token"], "cache rate includes sample quality on the card")
-  assert.equal(cardLayout[2].metricsY, cardLayout[2].headerBottom)
-  assert.ok(cardLayout[1].metricsY > cardLayout[2].metricsY, "longer description stays above its metrics in natural flow")
-  assert.ok(cardLayout[2].trailingSpace > 30, "short cards leave unused space at the bottom")
+  assert.ok(cardLayout[1].metricsY > cardLayout[1].headerBottom, "longer description stays above its metrics in natural flow")
+  assert.equal(cardLayout[2].metricsY, cardLayout[2].headerBottom, "short description keeps metrics immediately after header")
+  assert.ok(cardLayout[0].trailingSpace > 30, "short card in a row leaves unused space at the bottom")
+  const monitorSection = page.locator('[aria-label="openai分组"]').first()
+  for (const [width, expectedColumns] of [[320, 1], [383, 1], [384, 2], [1099, 2], [1100, 3], [1200, 3], [1650, 3], [1651, 4]]) {
+    await monitorSection.evaluate((section, containerWidth) => { section.style.width = `${containerWidth}px`; section.style.maxWidth = "none" }, width)
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const actualWidth = await monitorSection.evaluate((section) => section.getBoundingClientRect().width)
+    const columns = await monitorSection.locator("[data-public-monitor-grid]").evaluate((grid) => getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length)
+    assert.equal(actualWidth, width, `monitor section reaches ${width}px for the container-query check`)
+    assert.equal(columns, expectedColumns, `${width}px monitor container uses ${expectedColumns} columns`)
+  }
+  await monitorSection.evaluate((section) => { section.style.width = "" })
+  console.log("PASS: monitor container is three columns at 1650px and four columns above 1650px")
   const firstTrendBar = page.locator("article").first().locator('button[role="listitem"]').first()
   await firstTrendBar.hover()
   const trendTooltip = page.getByRole("tooltip")
@@ -237,18 +432,312 @@ try {
   assert.doesNotMatch(trendTooltipText, /缓存率|条流式请求|prompt tokens|缓存样本：/)
   await page.getByRole("heading", { name: "渠道状态", exact: true }).hover()
   console.log("PASS: three metric cards with cache sample quality, bucket tooltip without cache details, natural top-to-bottom content, same-row card heights, bottom whitespace and no degradation configuration summary")
+  const writesBeforePublicRefresh = writes.length
+  const mixedSnapshotTime = await page.locator('[data-public-page-header] time[datetime]').getAttribute("datetime")
+  const mixedSnapshotMetrics = await page.locator("[data-public-monitor-metrics]").first().innerText()
+  monitorFailures.add("90m")
+  await page.getByRole("button", { name: "刷新监控", exact: true }).click()
+  await page.getByRole("alert").filter({ hasText: "模拟监控刷新失败" }).waitFor()
+  assert.equal(await page.locator("article").count(), 11, "a failed refresh retains the existing mixed-completeness cards")
+  assert.match(await page.locator("[data-public-monitor-snapshot]").innerText(), /监控读取失败/)
+  assert.doesNotMatch(await page.locator("[data-public-monitor-snapshot]").innerText(), /保留上次完整数据/, "a partly collected result must not be described as wholly complete")
+  assert.equal(await page.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), mixedSnapshotTime)
+  assert.equal(await page.locator("[data-public-monitor-metrics]").first().innerText(), mixedSnapshotMetrics)
+  monitorFailures.delete("90m")
+  const response24h = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/group-monitor") && new URL(response.url()).searchParams.get("range") === "24h")
+  await page.getByRole("tab", { name: "24h", exact: true }).click()
+  await response24h
+  await page.waitForFunction(() => document.querySelector('[role="tab"][aria-selected="true"]')?.textContent === "24h")
+  await page.getByRole("heading", { name: "可用率90%", exact: true }).waitFor()
+  const allIncompleteSummary = await monitorHeader.innerText()
+  assert.match(allIncompleteSummary, /完整分组 0\/11/)
+  assert.match(allIncompleteSummary, /已完整分组可用率 —/)
+  assert.match(allIncompleteSummary, /缓存率 样本不足 · 有效组 0\/11/)
+  assert.doesNotMatch(allIncompleteSummary, /64\.8%|50\.0%/)
+  const response90m = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/group-monitor") && new URL(response.url()).searchParams.get("range") === "90m")
+  await page.getByRole("tab", { name: "90m", exact: true }).click()
+  await response90m
+  await page.getByRole("heading", { name: "可用率90%", exact: true }).waitFor()
+  assert.match(await monitorHeader.innerText(), /完整分组 5\/11/)
+  const response7d = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/group-monitor") && new URL(response.url()).searchParams.get("range") === "7d")
   await page.getByRole("tab", { name: "7d", exact: true }).click()
-  await page.waitForFunction(() => document.querySelector('[aria-selected="true"]').textContent === "7d")
+  await response7d
+  await page.getByRole("heading", { name: "可用率90%", exact: true }).waitFor()
+  assert.match(await monitorHeader.innerText(), /完整分组 5\/11/)
+  assert.ok(monitorRequests.filter((range) => range === "90m").length >= 4)
+  assert.ok(monitorRequests.includes("24h") && monitorRequests.includes("7d"), "range switches request their own window")
+  assert.equal(writes.length, writesBeforePublicRefresh, "public monitor refreshes and range switches never send writes")
+  console.log("PASS: failed refresh retains completed stats; all-incomplete summary stays unknown; range switches fetch and render their own window")
   if (artifacts) await page.screenshot({ path: `${artifacts}/group-monitor-desktop.png`, fullPage: true })
   await page.setViewportSize({ width: 390, height: 844 })
   if (artifacts) await page.screenshot({ path: `${artifacts}/group-monitor-mobile.png`, fullPage: true })
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "monitor mobile overflow")
+
+  await page.evaluate(() => localStorage.clear())
+  await page.close()
+
+  // The remaining public-monitor scenarios use a tiny router harness so station
+  // switches are client-side and keep StrictMode/abort races observable.
+  const statePage = await context.newPage()
+  await statePage.clock.install()
+  statePage.on("pageerror", (error) => errors.push(error.message))
+  const stateSummary = statePage.locator("[data-public-header-details]").last()
+  const stateNotice = statePage.locator("[data-public-monitor-snapshot]")
+  const stateMetrics = statePage.locator("[data-public-monitor-metrics]")
+  const clickRefresh = async () => {
+    await statePage.waitForFunction(() => !document.querySelector('button[aria-label="刷新监控"]')?.disabled)
+    await statePage.getByRole("button", { name: "刷新监控", exact: true }).click()
+  }
+  const refreshAndWait = async (stationID = 1, range = "90m") => {
+    const response = statePage.waitForResponse((item) => new URL(item.url()).pathname === `/api/public/relay-stations/${stationID}/group-monitor` && new URL(item.url()).searchParams.get("range") === range && item.status() === 200)
+    await clickRefresh()
+    await response
+  }
+  const expectMetrics = async (values) => {
+    await statePage.waitForFunction((expected) => {
+      const element = document.querySelector("[data-public-monitor-metrics]")
+      return element && [...element.children].map((metric) => metric.lastElementChild.textContent).join("\n") === expected.join("\n")
+    }, values)
+    assert.deepEqual(await stateMetrics.first().evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), values)
+  }
+  const expectNeutralSummary = async (count = 1) => {
+    const text = await stateSummary.innerText()
+    assert.match(text, new RegExp(`完整分组 0/${count}`))
+    assert.match(text, /可用率 —/)
+    assert.match(text, new RegExp(`有效组 0/${count}`))
+    assert.doesNotMatch(text, /90\.0%|75\.0%|64\.8%|50\.0%/)
+  }
+  const expectNoCurrentSummary = async () => {
+    const text = await stateSummary.innerText()
+    assert.match(text, /完整分组 0\/0/)
+    assert.match(text, /可用率 —/)
+    assert.match(text, /有效组 0\/0/)
+    assert.doesNotMatch(text, /90\.0%|75\.0%|64\.8%|50\.0%/)
+  }
+  const expectMobile = async (state) => {
+    for (const width of [360, 390]) {
+      await statePage.setViewportSize({ width, height: 844 })
+      assert.ok(await statePage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `${state} mobile overflow at ${width}px`)
+      assert.ok(await stateNotice.isVisible(), `${state} notice stays visible on mobile`)
+    }
+  }
+  monitorReplies.set("1:90m", singleMonitorView(1, "90m", "冷启动元数据分组", { cold: true, refreshing: true }))
+  const coldResponse = statePage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && response.status() === 200)
+  await statePage.goto(`${base}/__monitor-public-test__/1`)
+  await stateNotice.waitFor()
+  const coldTiming = (await (await coldResponse).finished(), (await coldResponse).request().timing())
+  assert.ok(coldTiming.responseEnd - coldTiming.requestStart < 2000, `mock cold response is quick: ${JSON.stringify(coldTiming)}`)
+  assert.match(await stateNotice.innerText(), /后台正在采集，完成后自动更新。/)
+  assert.equal(await statePage.locator('[data-public-page-header] time[datetime="0001-01-01T00:00:00Z"]').count(), 0)
+  assert.equal(await statePage.locator("article").count(), 0, "collecting snapshots do not display old cards")
+  assert.equal(await statePage.getByText("当前没有开启监控的分组", { exact: true }).count(), 0)
+  await expectMobile("cold")
+  await statePage.setViewportSize({ width: 1760, height: 1080 })
+  const baselineView = singleMonitorView(1, "90m", "冷启动完成分组")
+  monitorReplies.set("1:90m", baselineView)
+  await statePage.clock.runFor(2100)
+  await statePage.getByRole("heading", { name: "冷启动完成分组", exact: true }).waitFor()
+  await stateNotice.waitFor({ state: "hidden" })
+  await expectMetrics(["90.0%", "75.0%", "120ms"])
+  assert.match(await stateSummary.innerText(), /完整分组 1\/1/)
+  console.log("PASS: cold metadata responds quickly without waiting for upstream; zero timestamp stays hidden; polling transitions to fresh without manual reload")
+
+  const persistedPage = await context.newPage()
+  await persistedPage.clock.install()
+  persistedPage.on("pageerror", (error) => errors.push(error.message))
+  monitorReplies.set("1:90m", staleProjection(baselineView))
+  const persistedResponse = persistedPage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && response.status() === 200)
+  await persistedPage.goto(`${base}/__monitor-public-test__/1`)
+  await persistedResponse
+  await persistedPage.getByRole("heading", { name: "冷启动完成分组", exact: true }).waitFor()
+  assert.equal(await persistedPage.locator("article").count(), 1, "a persisted complete stale projection is visible on first entry")
+  assert.equal(await persistedPage.locator('[data-slot="skeleton"]').count(), 0, "first-entry stale projection skips the cold skeleton")
+  assert.match(await persistedPage.locator("[data-public-monitor-snapshot]").innerText(), /后台正在静默采集，页面仍显示上次完整结果/)
+  assert.match(await persistedPage.locator("article").first().innerText(), /上次可用率/)
+  assert.deepEqual(await persistedPage.locator("[data-public-monitor-metrics]").first().evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), ["90.0%", "75.0%", "120ms"])
+  await persistedPage.close()
+  console.log("PASS: persisted stale complete projection renders immediately on first entry without skeleton")
+
+  const baselineTimestamp = baselineView.updated_at
+  const baselineGroups = baselineView.groups
+  assert.equal(baselineGroups.length, 1)
+  const staleReply = staleProjection(baselineView)
+  monitorReplies.set("1:90m", staleReply)
+  await clickRefresh()
+  await stateNotice.waitFor()
+  assert.match(await stateNotice.innerText(), /后台正在静默采集，页面仍显示上次完整结果/)
+  assert.equal(await statePage.getByRole("heading", { name: "冷启动完成分组", exact: true }).count(), 1, "same-configuration stale reply keeps the completed group identity")
+  assert.equal(await statePage.locator("article").count(), 1, "a DB stale projection must not replace completed cards with skeletons")
+  assert.equal(await statePage.locator('[data-slot="skeleton"]').count(), 0, "persisted stale projections never show loading skeletons")
+  assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp, "stale refresh never advances the last-complete timestamp")
+  await expectMetrics(["90.0%", "75.0%", "120ms"])
+  assert.match(await stateSummary.innerText(), /上次可用率 90\.0%/)
+  await expectMobile("silent refresh")
+
+  const partialOne = partialMonitorView(1, "90m", "冷启动完成分组", { score: 10, cacheRate: 0.1, latency: 2, configurationKey: baselineView.configuration_key, updatedAt: new Date(Date.parse(baselineTimestamp) + 10000).toISOString() })
+  monitorReplies.set("1:90m", partialOne)
+  await refreshAndWait()
+  await expectMetrics(["90.0%", "75.0%", "120ms"])
+  assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp, "partial reply does not advance the complete snapshot time")
+  assert.match(await stateSummary.innerText(), /上次可用率 90\.0%/)
+
+  const partialTwo = partialMonitorView(1, "90m", "冷启动完成分组", { score: 1, cacheRate: 0.01, latency: 1, configurationKey: baselineView.configuration_key, updatedAt: new Date(Date.parse(baselineTimestamp) + 20000).toISOString() })
+  monitorReplies.set("1:90m", partialTwo)
+  await refreshAndWait()
+  await expectMetrics(["90.0%", "75.0%", "120ms"])
+  assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp, "repeated partial replies still preserve original completion time")
+  console.log("PASS: DB stale projection renders immediately; repeated partial replies retain last complete metrics and timestamp")
+
+  const newerTimestamp = new Date(Date.parse(baselineTimestamp) + 60000).toISOString()
+  const newerComplete = singleMonitorView(1, "90m", "冷启动完成分组", { score: 80, cacheRate: 0.4, latency: 250, configurationKey: baselineView.configuration_key, updatedAt: newerTimestamp, refreshing: true })
+  monitorReplies.set("1:90m", newerComplete)
+  await refreshAndWait()
+  await expectMetrics(["80.0%", "40.0%", "250ms"])
+  assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), newerTimestamp, "a newer complete response advances the snapshot atomically even while refreshing")
+  assert.equal(await statePage.locator("[data-public-monitor-metrics]").innerText().then((text) => text.includes("上次")), false, "the new complete snapshot is no longer labeled historical")
+  assert.match(await stateSummary.innerText(), /完整分组 1\/1/)
+  console.log("PASS: newer complete snapshot atomically replaces every metric and timestamp even with refreshing=true")
+
+  monitorFailures.add("90m")
+  await clickRefresh()
+  await statePage.getByRole("alert").filter({ hasText: "模拟监控刷新失败" }).waitFor()
+  assert.match(await stateNotice.innerText(), /更新失败，保留上次完整数据/)
+  await expectMetrics(["80.0%", "40.0%", "250ms"])
+  assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), newerTimestamp, "failed refresh retains the last complete timestamp")
+  monitorFailures.delete("90m")
+  console.log("PASS: failed manual refresh leaves the newest complete cards, metrics and timestamp visible")
+
+  const changedConfiguration = singleMonitorView(1, "90m", "冷启动完成分组", { configurationKey: "station-1-config-b", score: 60, cacheRate: 0.2, latency: 400, updatedAt: new Date(Date.parse(newerTimestamp) - 30000).toISOString(), refreshing: true })
+  monitorReplies.set("1:90m", staleProjection(changedConfiguration))
+  await refreshAndWait()
+  assert.equal(await statePage.getByRole("heading", { name: "冷启动完成分组", exact: true }).count(), 1)
+  assert.equal(await statePage.locator("article").count(), 1, "configuration-key change invalidates prior metrics despite matching station/range/group metadata")
+  assert.equal(await statePage.locator("article").count(), 1, "new configuration metadata is displayed immediately without skeleton")
+  await expectMetrics(["60.0%", "20.0%", "400ms"])
+  assert.notEqual(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), newerTimestamp, "changed key is not mistaken for same-config timestamp continuity")
+  console.log("PASS: configuration-key-only change prevents prior configuration metrics from leaking into new scope")
+
+  const authoritativeEmpty = { ...singleMonitorView(1, "90m", "unused", { configurationKey: "station-1-config-c", updatedAt: new Date(Date.parse(newerTimestamp) + 30000).toISOString() }), groups: [], summary: { total: 0, available: 0, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: 0 }, stale: false, refreshing: false }
+  monitorReplies.set("1:90m", authoritativeEmpty)
+  await clickRefresh()
+  await statePage.getByText("当前没有开启监控的分组", { exact: true }).waitFor()
+  assert.equal(await statePage.locator("article").count(), 0, "authoritative complete empty monitor set clears old cards")
+  assert.equal(await statePage.locator('[data-slot="skeleton"]').count(), 0, "authoritative empty state is not treated as loading")
+  await expectNoCurrentSummary()
+  console.log("PASS: fresh complete empty configuration clears the former snapshot and displays the empty state")
+
+  monitorReplies.set("1:90m", singleMonitorView(1, "90m", "切回前台后立即更新分组"))
+  const requestsBeforeHidden = monitorRequests.length
+  await statePage.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, value: true }))
+  await statePage.clock.runFor(11000)
+  assert.equal(monitorRequests.length, requestsBeforeHidden, "hidden tabs do not poll in the background")
+  const resumedFetch = statePage.waitForRequest((request) => new URL(request.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(request.url()).searchParams.get("range") === "90m")
+  await statePage.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: false })
+    document.dispatchEvent(new Event("visibilitychange"))
+  })
+  await resumedFetch
+  await statePage.getByRole("heading", { name: "切回前台后立即更新分组", exact: true }).waitFor()
+  console.log("PASS: hidden tabs pause polling and visibility return immediately fetches current monitor data")
+
+  // Ignore AbortSignal in the browser fixture on purpose. Correctness must also
+  // come from response identity checks, not only transport cancellation.
+  await statePage.evaluate(() => {
+    const originalFetch = window.fetch.bind(window)
+    window.fetch = (input, init) => String(input).includes("/group-monitor") ? originalFetch(input, { ...init, signal: undefined }) : originalFetch(input, init)
+  })
+  monitorReplies.set("1:90m", staleProjection(baselineView, baselineTimestamp))
+  monitorReplies.set("2:90m", singleMonitorView(2, "90m", "隔离站二分组"))
+  await statePage.getByRole("link", { name: "监控测试站二", exact: true }).click()
+  await statePage.getByRole("heading", { name: "隔离站二分组", exact: true }).waitFor()
+  const stationReturnResponse = statePage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(response.url()).searchParams.get("range") === "90m")
+  await statePage.getByRole("link", { name: "监控测试站一", exact: true }).click()
+  await stationReturnResponse
+  await statePage.getByRole("heading", { name: "冷启动完成分组", exact: true }).waitFor()
+  assert.equal(await statePage.locator("article").count(), 1, "a persisted stale projection is visible immediately when returning to its station")
+  assert.equal(await statePage.locator('[data-slot="skeleton"]').count(), 0)
+  assert.match(await stateNotice.innerText(), /后台正在静默采集，页面仍显示上次完整结果/)
+  assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp)
+  await expectMetrics(["90.0%", "75.0%", "120ms"])
+  for (const width of [360, 390]) {
+    await statePage.setViewportSize({ width, height: 844 })
+    assert.ok(await statePage.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), `return refresh mobile overflow at ${width}px`)
+  }
+  console.log("PASS: station switch isolates stats and returning station immediately shows its persisted stale complete snapshot")
+
+  const rangeGate = monitorGate()
+  monitorReplies.set("1:24h", async () => { await rangeGate.promise; return singleMonitorView(1, "24h", "迟到24h响应不得展示") })
+  const rangeRequest = statePage.waitForRequest((request) => new URL(request.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(request.url()).searchParams.get("range") === "24h")
+  const delayedRangeResponse = statePage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(response.url()).searchParams.get("range") === "24h")
+  await statePage.getByRole("tab", { name: "24h", exact: true }).click()
+  await rangeRequest
+  assert.equal(await statePage.getByRole("heading", { name: "冷启动完成分组", exact: true }).count(), 0, "old range never flashes under new tab")
+  monitorReplies.set("1:7d", singleMonitorView(1, "7d", "七天独立分组"))
+  await statePage.getByRole("tab", { name: "7d", exact: true }).click()
+  await statePage.getByRole("heading", { name: "七天独立分组", exact: true }).waitFor()
+  rangeGate.release()
+  await delayedRangeResponse
+  await statePage.clock.runFor(50)
+  assert.equal(await statePage.getByRole("heading", { name: "迟到24h响应不得展示", exact: true }).count(), 0, "completed late old-range response never replaces selected-range result")
+
+  const stationGate = monitorGate()
+  monitorReplies.set("1:7d", async () => { await stationGate.promise; return singleMonitorView(1, "7d", "迟到站一响应不得展示") })
+  const stationRequest = statePage.waitForRequest((request) => new URL(request.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(request.url()).searchParams.get("range") === "7d")
+  const lateStationResponse = statePage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(response.url()).searchParams.get("range") === "7d")
+  await clickRefresh()
+  await stationRequest
+  await statePage.getByRole("link", { name: "监控测试站二", exact: true }).click()
+  await statePage.getByRole("heading", { name: "隔离站二分组", exact: true }).waitFor()
+  stationGate.release()
+  await lateStationResponse
+  await statePage.clock.runFor(50)
+  assert.equal(await statePage.getByRole("heading", { name: "迟到站一响应不得展示", exact: true }).count(), 0)
+  assert.equal(await statePage.getByRole("heading", { name: "七天独立分组", exact: true }).count(), 0, "late station response never replaces the new station")
+  assert.equal(await statePage.getByRole("heading", { name: "隔离站二分组", exact: true }).count(), 1)
+  console.log("PASS: rapid range/station switches ignore late responses even when the transport ignores abort")
+  monitorReplies.set("2:90m", singleMonitorView(1, "90m", "错误站点响应不得展示"))
+  await refreshAndWait(2, "90m")
+  await statePage.getByRole("alert").filter({ hasText: "监控中转站响应不一致" }).waitFor()
+  assert.equal(await statePage.getByRole("heading", { name: "隔离站二分组", exact: true }).count(), 1, "wrong-station reply cannot replace the current station's retained group")
+  assert.equal(await statePage.locator("article").count(), 1, "wrong-station reply preserves same-station complete data")
+  await expectMetrics(["90.0%", "75.0%", "120ms"])
+  assert.equal(await statePage.getByRole("heading", { name: "错误站点响应不得展示", exact: true }).count(), 0)
+  monitorReplies.set("2:90m", singleMonitorView(2, "24h", "错误区间响应不得展示"))
+  await refreshAndWait(2, "90m")
+  await statePage.getByRole("alert").filter({ hasText: "监控时间范围响应不一致" }).waitFor()
+  assert.equal(await statePage.getByRole("heading", { name: "隔离站二分组", exact: true }).count(), 1, "wrong-range reply preserves same-range complete data")
+  assert.equal(await statePage.getByRole("heading", { name: "错误区间响应不得展示", exact: true }).count(), 0)
+  monitorReplies.delete("2:90m")
+  monitorFailures.add("90m")
+  await clickRefresh()
+  await statePage.getByRole("alert").filter({ hasText: "模拟监控刷新失败" }).waitFor()
+  assert.match(await stateNotice.innerText(), /更新失败，保留上次完整数据/)
+  assert.equal(await statePage.locator("article").count(), 1, "failed same-scope refresh retains the last complete monitor card")
+  await expectMetrics(["90.0%", "75.0%", "120ms"])
+  await expectMobile("failed refresh")
+  monitorFailures.delete("90m")
+  monitorReplies.set("2:90m", singleMonitorView(2, "90m", "失败恢复新分组"))
+  await refreshAndWait(2, "90m")
+  await statePage.getByRole("heading", { name: "失败恢复新分组", exact: true }).waitFor()
+  await statePage.getByRole("alert").waitFor({ state: "hidden" })
+  await stateNotice.waitFor({ state: "hidden" })
+  await expectMetrics(["90.0%", "75.0%", "120ms"])
+  assert.equal(writes.length, writesBeforePublicRefresh, "public cold/stale/race scenarios never write business configuration")
+  console.log("PASS: station/range mismatches are rejected while same-scope complete stats survive failures and mobile notices")
+  await statePage.close()
   assert.deepEqual(errors, [])
-  console.log("PASS: four colors, larger card radius, shadows, time-range switch, mobile overflow, no browser runtime errors")
+  assert.deepEqual(unexpectedRequests, [], "no external request, backend proxy access or unmocked API/write is allowed")
+  console.log("PASS: four colors, larger card radius, shadows, time-range switch, mobile overflow, no browser runtime errors or external/backend access")
 } catch (error) {
   if (errors.length) console.error("Browser runtime errors:", errors)
+  if (unexpectedRequests.length) console.error("Unexpected mocked requests:", unexpectedRequests)
+  console.error("Monitor request details:", monitorRequestDetails)
+  console.error("Monitor ranges requested:", monitorRequests)
+  const activePage = browser?.contexts()[0]?.pages()[0]
+  if (activePage) console.error("Monitor failure page:", await activePage.locator("body").innerText())
   throw error
 } finally {
+  for (const gate of monitorGates) gate.release()
   if (browser) await browser.close()
   await server.close()
 }

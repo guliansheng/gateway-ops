@@ -27,7 +27,7 @@ func publicRelayGroupMonitor(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, errors.New("时间范围仅支持 90m、24h、7d 或 30d"))
 		return
 	}
-	view, err := d.Relay.PublicGroupMonitorForRange(c.Request.Context(), stationID, monitorRange)
+	view, err := d.Relay.PublicGroupMonitorSnapshotForRange(c.Request.Context(), stationID, monitorRange)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			fail(c, http.StatusNotFound, errors.New("中转站不存在"))

@@ -60,33 +60,56 @@ const (
 var ErrGroupAdminAPIKeyMissing = errors.New("管理员未在 API 密钥中创建并启用当前分组的管理员密钥，请创建并绑定该分组；也可使用未绑定分组的全局管理员密钥")
 
 type Service struct {
-	stations                  *storage.RelayStations
-	cipher                    *crypto.Cipher
-	channels                  *storage.Channels
-	rates                     *storage.Rates
-	client                    *http.Client
-	usageMu                   sync.Mutex
-	usageCache                map[string]usageCacheEntry
-	userUsageCache            map[string]userUsageCacheEntry
-	ipLocationMu              sync.Mutex
-	ipLocationCache           map[string]ipLocationCacheEntry
-	latencyMu                 sync.Mutex
-	latencyCache              map[string]latencyCacheEntry
-	dynamicMonitorMu          sync.Mutex
-	groupDegradationDueMu     sync.Mutex
-	newAccountCacheMu         sync.Mutex
-	newAccountDegradationMu   sync.Mutex
-	manualDegradationSlots    [3]sync.Mutex
-	scheduledDegradationSlots [2]sync.Mutex
-	publicMonitorMu           sync.Mutex
-	publicMonitorCache        map[string]publicMonitorCacheEntry
-	publicMonitorFlights      singleflight.Group
-	publicPricingMu           sync.Mutex
-	publicPricingCache        map[uint]publicModelPricingCacheEntry
-	userEmailMu               sync.Mutex
-	userEmailCache            map[string]userEmailCacheEntry
-	userRiskMu                sync.Mutex
-	userRiskCache             map[string]userRiskCacheEntry
+	stations                       *storage.RelayStations
+	cipher                         *crypto.Cipher
+	channels                       *storage.Channels
+	rates                          *storage.Rates
+	client                         *http.Client
+	usageMu                        sync.Mutex
+	usageCache                     map[string]usageCacheEntry
+	userUsageCache                 map[string]userUsageCacheEntry
+	ipLocationMu                   sync.Mutex
+	ipLocationCache                map[string]ipLocationCacheEntry
+	latencyMu                      sync.Mutex
+	latencyCache                   map[string]latencyCacheEntry
+	dynamicMonitorMu               sync.Mutex
+	groupDegradationDueMu          sync.Mutex
+	newAccountCacheMu              sync.Mutex
+	newAccountDegradationMu        sync.Mutex
+	manualDegradationSlots         [3]sync.Mutex
+	scheduledDegradationSlots      [2]sync.Mutex
+	publicMonitorMu                sync.Mutex
+	publicMonitorCache             map[string]publicMonitorCacheEntry
+	publicMonitorSnapshotStore     publicMonitorSnapshotStore
+	publicMonitorSnapshotMissUntil map[string]time.Time
+	publicMonitorSnapshotFlights   singleflight.Group
+	publicMonitorSnapshotPruneMu   sync.Mutex
+	publicMonitorSnapshotPrunedAt  time.Time
+	publicMonitorFlights           singleflight.Group
+	publicMonitorRevisions         map[uint]uint64
+	publicMonitorScopes            map[uint]string
+	publicMonitorRefreshes         map[string]*publicMonitorRefresh
+	monitorWarmMu                  sync.Mutex
+	monitorWarmCursor              uint
+	monitorBackgroundMu            sync.Mutex
+	monitorBackgroundContext       context.Context
+	monitorBackgroundCancel        context.CancelFunc
+	monitorBackgroundStopped       bool
+	monitorBackgroundWorkers       sync.WaitGroup
+	monitorWindowMu                sync.Mutex
+	monitorWindows                 map[string]monitorWindowSnapshot
+	monitorPageOnce                sync.Once
+	monitorPageSlots               chan struct{}
+	monitorSourceMu                sync.Mutex
+	monitorSourceCooldowns         map[string]time.Time
+	monitorBootstrapMu             sync.Mutex
+	monitorBootstraps              map[string]*monitorBootstrap
+	publicPricingMu                sync.Mutex
+	publicPricingCache             map[uint]publicModelPricingCacheEntry
+	userEmailMu                    sync.Mutex
+	userEmailCache                 map[string]userEmailCacheEntry
+	userRiskMu                     sync.Mutex
+	userRiskCache                  map[string]userRiskCacheEntry
 	// usageSync records the Sub2API charge of a finished detection run. It is
 	// wired by NewService so unit tests that build a bare Service never issue
 	// background SQL against a scripted driver.
@@ -417,6 +440,7 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error)
 		return nil, err
 	}
 	s.invalidatePublicModelPricing(id)
+	s.invalidatePublicMonitor(id)
 	return station, nil
 }
 
@@ -425,6 +449,7 @@ func (s *Service) Delete(id uint) error {
 		return err
 	}
 	s.invalidatePublicModelPricing(id)
+	s.invalidatePublicMonitor(id)
 	return nil
 }
 
@@ -838,9 +863,7 @@ func (s *Service) UpdateGroup(ctx context.Context, stationID uint, externalID in
 	} else if err := s.stations.UpdateGroup(group); err != nil {
 		return nil, err
 	}
-	if in.MonitorEnabled != nil || in.IsExclusive != nil {
-		s.invalidatePublicMonitor(stationID)
-	}
+	s.invalidatePublicMonitor(stationID)
 	s.invalidatePublicModelPricing(stationID)
 	return group, nil
 }
@@ -869,7 +892,11 @@ func (s *Service) UpdateGroupSortOrders(ctx context.Context, stationID uint, upd
 	if err := s.put(ctx, station.BaseURL+"/api/v1/admin/groups/sort-order", apiKey, map[string]any{"updates": updates}); err != nil {
 		return fmt.Errorf("更新中转站分组排序失败: %w", err)
 	}
-	return s.stations.UpdateGroupSortOrders(stationID, local)
+	if err := s.stations.UpdateGroupSortOrders(stationID, local); err != nil {
+		return err
+	}
+	s.invalidatePublicMonitor(stationID)
+	return nil
 }
 
 func validateGroupSortOrderUpdates(groups []storage.RelayGroup, updates []GroupSortOrderUpdate) (map[int64]int, error) {
@@ -5187,7 +5214,18 @@ func (s *Service) fetchAccountTrafficMetrics(ctx context.Context, baseURL, apiKe
 	return metrics
 }
 
+type remoteHTTPStatusError int
+
+func (e remoteHTTPStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d", int(e))
+}
+
 func (s *Service) get(ctx context.Context, endpoint, apiKey string, out any) error {
+	release, err := s.acquireAdminRead(ctx, endpoint, apiKey)
+	if err != nil {
+		return err
+	}
+	defer release()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
@@ -5199,8 +5237,12 @@ func (s *Service) get(ctx context.Context, endpoint, apiKey string, out any) err
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		s.coolDownMonitorSource(endpoint, apiKey, resp.Header.Get("Retry-After"))
+		return &UpstreamRateLimitError{RetryAfter: max(time.Second, s.monitorSourceCooldownRemaining(endpoint, apiKey))}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
+		return remoteHTTPStatusError(resp.StatusCode)
 	}
 	var envelope remoteEnvelope
 	if err := decodeRemoteEnvelope(resp.Body, &envelope); err != nil {
@@ -5212,23 +5254,41 @@ func (s *Service) get(ctx context.Context, endpoint, apiKey string, out any) err
 	return json.Unmarshal(envelope.Data, out)
 }
 
-// getRetry smooths over a transient Cloudflare/upstream stall. The caller's
-// context remains the hard upper bound, so this cannot extend a cancelled
-// request indefinitely.
+// Only transport/server failures may retry once. Quota retries first observe
+// the shared Retry-After cooldown and must fit the original caller deadline.
+// Authentication, other client errors and malformed JSON never retry.
 func (s *Service) getRetry(ctx context.Context, endpoint, apiKey string, out any) error {
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		err = s.get(ctx, endpoint, apiKey, out)
-		if err == nil || ctx.Err() != nil || attempt == 1 {
-			break
+	for attempt := 0; ; attempt++ {
+		err := s.get(ctx, endpoint, apiKey, out)
+		if err == nil {
+			return nil
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempt == 1 {
+			return err
+		}
+		if monitorCollectionIssue(err) == "rate_limited" {
+			if !s.waitMonitorSourceCooldown(ctx, endpoint, apiKey) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return err
+			}
+			continue
+		}
+		if !retryableMonitorError(err) {
+			return err
+		}
+		timer := time.NewTimer(500 * time.Millisecond)
 		select {
-		case <-time.After(500 * time.Millisecond):
+		case <-timer.C:
 		case <-ctx.Done():
+			timer.Stop()
 			return ctx.Err()
 		}
 	}
-	return err
 }
 
 func (s *Service) put(ctx context.Context, endpoint, apiKey string, body any) error {

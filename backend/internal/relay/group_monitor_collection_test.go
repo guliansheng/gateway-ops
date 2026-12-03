@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -15,9 +16,9 @@ import (
 func TestFetchMonitorWindowHighTrafficRemainsComplete(t *testing.T) {
 	const total = 10_684 // More than the former 200 rows x 50 pages ceiling.
 	now := time.Date(2026, 10, 21, 12, 3, 0, 0, time.UTC)
-	requests := 0
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
+		requests.Add(1)
 		query := r.URL.Query()
 		pageNumber, _ := strconv.Atoi(query.Get("page"))
 		pageSize, _ := strconv.Atoi(query.Get("page_size"))
@@ -48,10 +49,10 @@ func TestFetchMonitorWindowHighTrafficRemainsComplete(t *testing.T) {
 	service := &Service{client: server.Client()}
 	events, err := service.fetchMonitorWindow(context.Background(), server.URL, "local-test-key", 6, monitorFetchUsage, now)
 	if err != nil {
-		t.Fatalf("high-traffic window was incomplete after %d requests: %v", requests, err)
+		t.Fatalf("high-traffic window was incomplete after %d requests: %v", requests.Load(), err)
 	}
-	if len(events) != total || requests != 11 {
-		t.Fatalf("events=%d requests=%d, want %d events in 11 requests", len(events), requests, total)
+	if len(events) != total || requests.Load() < 11 || requests.Load() > 11+monitorPageLookahead-1 {
+		t.Fatalf("events=%d requests=%d, want %d events with bounded lookahead", len(events), requests.Load(), total)
 	}
 	buckets, cacheRate, firstToken, cacheSummary := buildMonitorBuckets(events, nil, true, now)
 	collected := 0
@@ -121,7 +122,7 @@ func TestFetchMonitorWindowErrorsContinueAfterFullPageWithoutTotal(t *testing.T)
 
 	service := &Service{client: server.Client()}
 	events, err := service.fetchMonitorWindow(context.Background(), server.URL, "local-test-key", 6, monitorFetchErrors, now)
-	if err != nil || requests != 2 || len(events) != 501 {
+	if err != nil || requests != 3 || len(events) != 501 {
 		t.Fatalf("requests=%d events=%d error=%v", requests, len(events), err)
 	}
 }
@@ -185,7 +186,7 @@ func TestFetchMonitorWindowPaginationLimitRemainsIncomplete(t *testing.T) {
 
 	service := &Service{client: server.Client()}
 	events, err := service.fetchMonitorWindow(context.Background(), server.URL, "local-test-key", 6, monitorFetchUsage, now)
-	if err == nil || !strings.Contains(err.Error(), "pagination limit") || requests != 50 || len(events) != requests {
+	if err == nil || !strings.Contains(err.Error(), "pagination limit") || requests != monitorWindowMaxPages || len(events) != requests {
 		t.Fatalf("pagination guard: requests=%d events=%d error=%v", requests, len(events), err)
 	}
 	if status := cacheSampleStatus(1000, 100_000_000, err == nil); status != cacheSampleStatusIncomplete {
