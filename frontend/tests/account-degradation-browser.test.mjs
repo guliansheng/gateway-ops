@@ -29,6 +29,7 @@ const writes = []
 const cacheWrites = []
 const cacheReplies = []
 const apiRequests = []
+const modelRequests = []
 const errors = []
 const unexpected = []
 const screenshots = []
@@ -112,6 +113,7 @@ try {
     if (match) {
       const accountID = Number(match[2])
       if (match[3] === "models") {
+        modelRequests.push({stationID:Number(match[1]),accountID,method:request.method()})
         if (failModels) return route.fulfill({status:503,json:{error:"模拟模型列表不可用"}})
         return respond(emptyModels ? [] : accountID === 12 ? ["backup"] : ["candidate","backup"])
       }
@@ -158,6 +160,11 @@ try {
     assert.equal(await tabs.getByRole("tab",{name:"降智测试",exact:true}).getAttribute("aria-selected"),"true")
     assert.equal(await tabs.getByRole("tab",{name:/^缓存测试/}).getAttribute("aria-selected"),"false")
     assert.equal(await dialog.getByRole("tabpanel",{name:"降智测试",exact:true}).isVisible(),true)
+  }
+  async function waitForAccountModels(dialog) {
+    for (const label of ["调用模型","备选模型","评审模型","测试模型"]) {
+      await dialog.locator(`button[role="combobox"][aria-label="${label}"]:not([disabled])`).first().waitFor()
+    }
   }
   async function selectRadix(control, option) {
     await control.click()
@@ -304,8 +311,11 @@ try {
   assert.equal(await otherCell.innerText(),previousResult)
   console.log("PASS: failed account requests remove loading without discarding the previous result")
 
+	const modelReadsBeforeSettings = modelRequests.filter(({stationID,accountID}) => stationID === 1 && accountID === 11).length
 	await page.getByRole("button",{name:"配置正常账号降智与缓存测试",exact:true}).click()
 	let dialog = page.getByRole("dialog",{name:"账号降智与缓存测试配置",exact:true})
+	await dialog.getByRole("combobox",{name:"调用模型",exact:true}).first().waitFor()
+	assert.equal(modelRequests.filter(({stationID,accountID}) => stationID === 1 && accountID === 11).length - modelReadsBeforeSettings,1,"settings, quality and force-mounted cache form must share one in-flight model GET")
 	const methodPelican = dialog.getByRole("checkbox",{name:"启用鹈鹕测试",exact:true})
 	const methodCandy = dialog.getByRole("checkbox",{name:"启用糖果测试",exact:true})
 	if (!(await methodPelican.isChecked())) await methodPelican.check()

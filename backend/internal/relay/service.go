@@ -72,6 +72,9 @@ type Service struct {
 	ipLocationCache                map[string]ipLocationCacheEntry
 	latencyMu                      sync.Mutex
 	latencyCache                   map[string]latencyCacheEntry
+	accountTrafficMu               sync.Mutex
+	accountTrafficNextRead         map[string]time.Time
+	accountModelFlights            singleflight.Group
 	dynamicMonitorMu               sync.Mutex
 	groupDegradationDueMu          sync.Mutex
 	newAccountCacheMu              sync.Mutex
@@ -1478,16 +1481,38 @@ func (s *Service) AccountModels(ctx context.Context, stationID uint, accountID i
 	if err != nil {
 		return nil, fmt.Errorf("decrypt admin API key: %w", err)
 	}
-	var raw json.RawMessage
-	endpoint := fmt.Sprintf("%s/api/v1/admin/accounts/%d/models", station.BaseURL, accountID)
-	if err := s.get(ctx, endpoint, apiKey, &raw); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	models := extractAccountModelIDs(raw)
-	if len(models) == 0 {
-		return nil, ErrAccountModelsUnavailable
+	endpoint := fmt.Sprintf("%s/api/v1/admin/accounts/%d/models", strings.TrimRight(station.BaseURL, "/"), accountID)
+	flightKey := fmt.Sprintf("%x", sha256.Sum256([]byte(endpoint+"\x00"+apiKey)))
+	result := s.accountModelFlights.DoChan(flightKey, func() (any, error) {
+		lifecycle, done, ok := s.beginMonitorBackgroundWork()
+		if !ok {
+			return nil, context.Canceled
+		}
+		defer done()
+		workCtx, cancel := context.WithTimeout(lifecycle, requestTimeout)
+		defer cancel()
+		var raw json.RawMessage
+		if err := s.getRetry(workCtx, endpoint, apiKey, &raw); err != nil {
+			return nil, err
+		}
+		models := extractAccountModelIDs(raw)
+		if len(models) == 0 {
+			return nil, ErrAccountModelsUnavailable
+		}
+		return models, nil
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case loaded := <-result:
+		if loaded.Err != nil {
+			return nil, loaded.Err
+		}
+		return append([]string(nil), loaded.Val.([]string)...), nil
 	}
-	return models, nil
 }
 
 func extractAccountModelIDs(raw json.RawMessage) []string {
@@ -4892,25 +4917,18 @@ func (s *Service) fetchAccounts(ctx context.Context, baseURL, apiKey string) ([]
 }
 
 func (s *Service) fetchAccount(ctx context.Context, baseURL, apiKey string, accountID int64) (*remoteAccount, error) {
-	for page := 1; ; page++ {
-		var data remoteAccountPage
-		endpoint := fmt.Sprintf("%s/api/v1/admin/accounts?page=%d&page_size=100", baseURL, page)
-		if err := s.getRetry(ctx, endpoint, apiKey, &data); err != nil {
-			return nil, fmt.Errorf("读取中转站账号失败: %w", err)
-		}
-		for i := range data.Items {
-			if data.Items[i].ID == accountID {
-				return &data.Items[i], nil
-			}
-		}
-		if data.Pages <= page || len(data.Items) == 0 {
-			break
-		}
-		if page >= 1000 {
-			return nil, errors.New("中转站账号分页异常")
-		}
+	if accountID <= 0 {
+		return nil, errors.New("远端账号不存在或已被删除")
 	}
-	return nil, errors.New("远端账号不存在或已被删除")
+	var account remoteAccount
+	endpoint := fmt.Sprintf("%s/api/v1/admin/accounts/%d", strings.TrimRight(baseURL, "/"), accountID)
+	if err := s.getRetry(ctx, endpoint, apiKey, &account); err != nil {
+		return nil, fmt.Errorf("读取中转站账号失败: %w", err)
+	}
+	if account.ID != accountID {
+		return nil, errors.New("中转站账号响应与请求不匹配")
+	}
+	return &account, nil
 }
 
 func (s *Service) probeAPIKeyAccounts(ctx context.Context, baseURL, apiKey string, accounts []remoteAccount) error {
@@ -5103,7 +5121,7 @@ func (s *Service) fetchAccountTrafficMetrics(ctx context.Context, baseURL, apiKe
 			targets = append(targets, account)
 		}
 	}
-	if len(targets) == 0 {
+	if len(targets) == 0 || !s.beginAccountTrafficRead(ctx, baseURL, apiKey) {
 		return nil
 	}
 	until := time.Now().UTC()
@@ -5135,11 +5153,6 @@ func (s *Service) fetchAccountTrafficMetrics(ctx context.Context, baseURL, apiKe
 					successRate = nil
 				}
 				// 即使两项都为空也要写入：让“近 1 小时无数据”如实清空，而不是留着过期值。
-				select {
-				case results <- storage.AccountTrafficMetrics{AccountExternalID: account.ID, CacheHitRate: cacheHitRate, SuccessRate: successRate}:
-				case <-ctx.Done():
-					return
-				}
 				select {
 				case results <- storage.AccountTrafficMetrics{AccountExternalID: account.ID, CacheHitRate: cacheHitRate, SuccessRate: successRate}:
 				case <-ctx.Done():

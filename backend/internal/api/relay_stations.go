@@ -893,7 +893,7 @@ func syncRelayStation(c *gin.Context, d *Deps) {
 		return
 	}
 	if err := d.Relay.Sync(c.Request.Context(), id); err != nil {
-		fail(c, http.StatusBadGateway, err)
+		failRelayAdminRead(c, err)
 		return
 	}
 	relayStationOverview(c, d)
@@ -1753,7 +1753,7 @@ func relayStationAccountModels(c *gin.Context, d *Deps) {
 	}
 	models, err := d.Relay.AccountModels(c.Request.Context(), stationID, accountID)
 	if err != nil {
-		fail(c, http.StatusBadGateway, err)
+		failRelayAdminRead(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": models})
@@ -1800,7 +1800,7 @@ func relayStationAccountModelWhitelist(c *gin.Context, d *Deps) {
 	}
 	models, err := d.Relay.AccountModelWhitelist(c.Request.Context(), stationID, accountID)
 	if err != nil {
-		fail(c, http.StatusBadGateway, err)
+		failRelayAdminRead(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": models})

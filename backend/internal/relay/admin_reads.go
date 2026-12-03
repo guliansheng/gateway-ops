@@ -52,3 +52,41 @@ func (s *Service) acquireAdminRead(ctx context.Context, endpoint, key string) (f
 	}
 	return release, nil
 }
+
+const accountTrafficRefreshInterval = 5 * time.Minute
+
+// A skipped optional collection returns no rows, so persisted metric timestamps
+// retain their real sampling time. Failed attempts are throttled too. This map
+// contains only hashed source/credential keys and is bounded independently.
+func (s *Service) beginAccountTrafficRead(ctx context.Context, baseURL, key string) bool {
+	if ctx.Err() != nil || s.monitorSourceCoolingDown(baseURL, key) != nil {
+		return false
+	}
+	now := time.Now()
+	source := monitorSourceKey(baseURL, key)
+	s.accountTrafficMu.Lock()
+	defer s.accountTrafficMu.Unlock()
+	if now.Before(s.accountTrafficNextRead[source]) {
+		return false
+	}
+	if s.accountTrafficNextRead == nil {
+		s.accountTrafficNextRead = make(map[string]time.Time)
+	}
+	for cacheKey, until := range s.accountTrafficNextRead {
+		if !now.Before(until) {
+			delete(s.accountTrafficNextRead, cacheKey)
+		}
+	}
+	if len(s.accountTrafficNextRead) >= monitorWindowCacheEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for cacheKey, until := range s.accountTrafficNextRead {
+			if oldestKey == "" || until.Before(oldest) {
+				oldestKey, oldest = cacheKey, until
+			}
+		}
+		delete(s.accountTrafficNextRead, oldestKey)
+	}
+	s.accountTrafficNextRead[source] = now.Add(accountTrafficRefreshInterval)
+	return true
+}

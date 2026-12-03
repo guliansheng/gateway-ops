@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useId, useRef, useState } from "react"
-import { Loader2, Save, Settings2 } from "lucide-react"
+import { Loader2, RefreshCw, Save, Settings2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -11,6 +11,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { degradationControlClassName, DegradationModelSelect, DegradationProtocolSelect } from "@/components/monitor/degradation-model-select"
 import { AccountDegradationTestForm } from "@/components/monitor/account-degradation-test"
 import { apiFetch } from "@/lib/api"
+import { accountModelsEndpoint, accountModelsQuery } from "@/lib/account-models-query"
 
 export interface AccountDegradationConfig {
   enabled: boolean
@@ -38,6 +39,8 @@ export function AccountDegradationSettings({ stationID, accountID, accountName }
   const [models, setModels] = useState<string[]>([])
   const [loading, setLoading] = useState(true)
   const [modelsLoading, setModelsLoading] = useState(true)
+  const [modelsError, setModelsError] = useState("")
+  const [modelVersion, setModelVersion] = useState(0)
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
@@ -47,17 +50,28 @@ export function AccountDegradationSettings({ stationID, accountID, accountName }
   useEffect(() => {
     const abort = new AbortController()
     controller.current = abort
-    setLoading(true); setModelsLoading(true); setError(""); setDirty(false)
+    setLoading(true); setError(""); setDirty(false)
     void apiFetch<AccountDegradationConfig>(endpoint, { signal: abort.signal }).then((value) => {
       if (!abort.signal.aborted) setConfig({ ...defaults, ...value })
     }).catch((requestError: unknown) => {
       if (!abort.signal.aborted) setError(requestError instanceof Error ? requestError.message : "配置读取失败")
     }).finally(() => { if (!abort.signal.aborted) setLoading(false) })
-    void apiFetch<string[]>(`/relay-stations/${stationID}/accounts/${accountID}/models`, { signal: abort.signal }).then((value) => {
-      if (!abort.signal.aborted) { setModels(value); setConfig((current) => ({ ...current, model: current.model || value[0] || "" })) }
-    }).catch(() => undefined).finally(() => { if (!abort.signal.aborted) setModelsLoading(false) })
     return () => abort.abort()
   }, [endpoint, stationID, accountID])
+
+  useEffect(() => {
+    const abort = new AbortController()
+    setModelsLoading(true); setModelsError("")
+    void accountModelsQuery.load(stationID, accountID, () => apiFetch<string[]>(accountModelsEndpoint(stationID, accountID)), abort.signal, modelVersion > 0).then((value) => {
+      if (!abort.signal.aborted) {
+        setModels(value)
+        setConfig((current) => ({ ...current, model: current.model || value[0] || "" }))
+      }
+    }).catch((requestError: unknown) => {
+      if (!abort.signal.aborted) setModelsError(requestError instanceof Error ? requestError.message : "模型读取失败")
+    }).finally(() => { if (!abort.signal.aborted) setModelsLoading(false) })
+    return () => abort.abort()
+  }, [stationID, accountID, modelVersion])
 
   const update = (patch: Partial<AccountDegradationConfig>) => { setConfig((current) => ({ ...current, ...patch })); setDirty(true); setMessage("") }
   const methodSelection = { pelican: config.method !== "candy", candy: config.method !== "pelican" }
@@ -114,6 +128,7 @@ export function AccountDegradationSettings({ stationID, accountID, accountName }
         <div className="flex min-h-11 items-center justify-between gap-3 rounded-md border border-border px-3"><div><p className="text-xs font-medium">发现降智后关闭账号</p><p className="mt-1 text-[11px] text-muted-foreground">仅明确判定为降智时关闭上游调度；失败和待确认不会关闭。</p></div><Switch checked={config.disable_on_degraded} onCheckedChange={(disable_on_degraded) => update({ disable_on_degraded })} aria-label="发现降智后关闭账号" /></div>
       </section>
     </fieldset>
+    {modelsError ? <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-danger">模型读取失败：{modelsError}<Button type="button" variant="ghost" size="sm" disabled={modelsLoading || saving} onClick={() => setModelVersion((value) => value + 1)}>重试读取模型</Button></div> : null}
     <p className="border-l-2 border-brand pl-3 text-xs leading-5 text-muted-foreground">两种测试按各自间隔运行；同一分钟同时到期时先运行鹈鹕，糖果顺延，不会并行。</p>
     <p className="rounded-md border border-warning/30 bg-warning/5 px-3 py-2 text-xs leading-5 text-muted-foreground">定时测试会产生真实模型调用和费用；账号最多保留 {config.history_limit} 条历史。</p>
     {error ? <p role="alert" className="text-sm text-danger">{error}</p> : null}{message ? <p role="status" className="text-sm text-success">{message}</p> : null}

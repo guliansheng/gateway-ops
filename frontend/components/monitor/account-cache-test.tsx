@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button"
 import { degradationControlClassName, DegradationModelSelect } from "@/components/monitor/degradation-model-select"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { apiFetch } from "@/lib/api"
+import { accountModelsQuery, accountModelsEndpoint } from "@/lib/account-models-query"
 import { cacheCallMetrics, aggregateCacheUsage, formatCacheRate } from "@/lib/cache-test-metrics"
 import { startDegradationRun, useDegradationRun } from "@/lib/degradation-runs"
 import { cn } from "@/lib/utils"
@@ -103,7 +104,7 @@ export function AccountCacheTest({ stationID, accountID, accountName, initialMod
   useEffect(() => {
     const abort = new AbortController()
     setModelsLoading(true); setModelsError("")
-    void apiFetch<string[]>(`/relay-stations/${stationID}/accounts/${accountID}/models`, { signal: abort.signal }).then((data) => {
+    void accountModelsQuery.load(stationID, accountID, () => apiFetch<string[]>(accountModelsEndpoint(stationID, accountID)), abort.signal, version > 0).then((data) => {
       if (abort.signal.aborted) return
       setModels(data)
       setModel((current) => data.includes(current) ? current : data.includes(initialModel) ? initialModel : data[0] ?? "")

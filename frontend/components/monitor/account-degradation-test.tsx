@@ -11,6 +11,7 @@ import { degradationControlClassName, DegradationModelSelect, DegradationProtoco
 import { AccountCacheTest, accountCacheRunKey } from "@/components/monitor/account-cache-test"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { apiFetch } from "@/lib/api"
+import { accountModelsQuery, accountModelsEndpoint } from "@/lib/account-models-query"
 import { defaultDegradationConfig, degradationStatusMeta, type GroupDegradationResult, type GroupDegradationView } from "@/lib/group-degradation"
 import type { RelayGroupView, RelayOverview } from "@/lib/api-types"
 import { degradationRunKey, startDegradationRun, useDegradationRun } from "@/lib/degradation-runs"
@@ -111,7 +112,7 @@ function AccountQualityTestForm({ stationID, accountID, onResult, onClear, onDel
     setError(""); setMessage(""); setSelected(null); setModels([]); setDeleting(false); setDeleteTarget(null)
     setShareTarget(null); setSharing(false); setShareError(""); setShareGroup("")
     setModelsLoading(true); setModelsError("")
-    void apiFetch<string[]>(`/relay-stations/${stationID}/accounts/${accountID}/models`, { signal: abort.signal }).then((data) => {
+    void accountModelsQuery.load(stationID, accountID, () => apiFetch<string[]>(accountModelsEndpoint(stationID, accountID)), abort.signal, version > 0).then((data) => {
       if (!abort.signal.aborted) { setModels(data); setConfig((current) => ({ ...current, model: current.model || data[0] || "" })) }
     }).catch((requestError: unknown) => { if (!abort.signal.aborted) setModelsError(requestError instanceof Error ? requestError.message : "模型读取失败") }).finally(() => { if (!abort.signal.aborted) setModelsLoading(false) })
     return () => abort.abort()
