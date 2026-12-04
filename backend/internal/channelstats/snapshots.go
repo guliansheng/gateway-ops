@@ -33,6 +33,7 @@ type Snapshot struct {
 	CollectionStartedAt     *time.Time        `json:"collection_started_at,omitempty"`
 	IntervalKind            string            `json:"interval_kind,omitempty"`
 	Complete                bool              `json:"complete"`
+	DisplayComplete         bool              `json:"display_complete"`
 	Stale                   bool              `json:"stale"`
 	Refreshing              bool              `json:"refreshing"`
 	CollectionIssue         string            `json:"collection_issue,omitempty"`
@@ -64,6 +65,31 @@ type SnapshotStore interface {
 
 type statisticsHistoryStore interface {
 	LoadHistory(context.Context, string, string, time.Time, int) ([]storage.ChannelStatisticsSnapshot, error)
+}
+
+type statisticsDisplayHistoryStore interface {
+	LoadDisplayHistory(context.Context, string, time.Time, int) ([]storage.ChannelStatisticsSnapshot, error)
+}
+
+// Display identity belongs to this instance and selected range, rather than the
+// mutable account/rate generation used to validate new collections and alerts.
+func statisticsDisplayKey(inputs statisticsInputs) string {
+	hash := sha256.Sum256([]byte("channel-statistics-display-v1:" + inputs.rangeName + ":" + inputs.until.Location().String()))
+	return hex.EncodeToString(hash[:])
+}
+
+func statisticsDisplayable(view Snapshot) bool {
+	return (view.Complete || view.DisplayComplete) && view.UpdatedAt != nil
+}
+
+func statisticsForDisplay(view Snapshot, inputs statisticsInputs) Snapshot {
+	view = cloneStatistics(view)
+	view.DisplayComplete = true
+	view.DisplayConfigurationKey = statisticsDisplayKey(inputs)
+	if view.ConfigurationKey != statisticsConfigurationKey(inputs.scope) {
+		view.Stale = true
+	}
+	return view
 }
 
 type statisticsUsageSource interface {
@@ -243,7 +269,7 @@ func statisticsIntervalKind(rangeName string) string {
 }
 
 func coldStatistics(inputs statisticsInputs) Snapshot {
-	view := Snapshot{Range: inputs.rangeName, ConfigurationKey: statisticsConfigurationKey(inputs.scope), DisplayConfigurationKey: inputs.configurationHash,
+	view := Snapshot{Range: inputs.rangeName, ConfigurationKey: statisticsConfigurationKey(inputs.scope), DisplayConfigurationKey: statisticsDisplayKey(inputs),
 		RangeEnd: &inputs.until, IntervalKind: statisticsIntervalKind(inputs.rangeName),
 		CollectionIssue: "collecting", Metrics: []Metric{}}
 	if !inputs.since.IsZero() {
@@ -286,6 +312,13 @@ func (s *Service) statisticsSnapshot(ctx context.Context, rawRange string, reque
 	inputs, err := s.prepareStatistics(localCtx, rawRange)
 	cancel()
 	if err != nil {
+		// Failed local preparation must not hide a capture that was already
+		// completed. This key is display-only and never queues collection.
+		inputs.scope, inputs.configurationHash = "", ""
+		inputs.key = "display:" + statisticsDisplayKey(inputs)
+		if view, found := s.previousStatisticsDisplay(ctx, inputs); found {
+			return view, nil
+		}
 		return Snapshot{}, err
 	}
 	state := s.snapshots
@@ -295,13 +328,14 @@ func (s *Service) statisticsSnapshot(ctx context.Context, rawRange string, reque
 		state.active[inputs.rangeName] = now
 	}
 	entry := state.entries[inputs.key]
-	if entry == nil || !entry.view.Complete {
-		// A new logical window may immediately display the last complete capture
-		// from this configuration, without changing any captured metadata.
+	{
+		// Account/rate synchronization may invalidate the current collection, but
+		// it must not erase the last real capture for this selected range. Always
+		// consider newer captures from another completed generation as well.
 		for _, previous := range state.entries {
-			if previous.view.Complete && previous.view.Range == inputs.rangeName && previous.view.DisplayConfigurationKey == inputs.configurationHash && previous.view.UpdatedAt != nil && (entry == nil || entry.view.UpdatedAt == nil || entry.view.UpdatedAt.Before(*previous.view.UpdatedAt)) {
+			if statisticsDisplayable(previous.view) && previous.view.Range == inputs.rangeName && (entry == nil || entry.view.UpdatedAt == nil || entry.view.UpdatedAt.Before(*previous.view.UpdatedAt)) {
 				next := *previous
-				next.view = cloneStatistics(previous.view)
+				next.view = statisticsForDisplay(previous.view, inputs)
 				next.expiresAt = *previous.view.UpdatedAt
 				next.lastUsed = now
 				if entry != nil {
@@ -310,11 +344,12 @@ func (s *Service) statisticsSnapshot(ctx context.Context, rawRange string, reque
 				entry = &next
 			}
 		}
-		if entry != nil && entry.view.Complete {
+		if entry != nil && statisticsDisplayable(entry.view) {
 			state.entries[inputs.key] = entry
 		}
 	}
-	hasView := entry != nil && entry.view.Complete && entry.view.UpdatedAt != nil
+	hasView := entry != nil && statisticsDisplayable(entry.view)
+	s.pruneStatisticsMemoryLocked()
 	state.mu.Unlock()
 	if !hasView {
 		s.restoreStatistics(ctx, inputs)
@@ -326,9 +361,9 @@ func (s *Service) statisticsSnapshot(ctx context.Context, rawRange string, reque
 	view := coldStatistics(inputs)
 	if entry != nil {
 		entry.lastUsed = now
-		if entry.view.Complete && entry.view.UpdatedAt != nil {
-			view = cloneStatistics(entry.view)
-			view.Stale = view.ConfigurationKey != statisticsConfigurationKey(inputs.scope) || !now.Before(entry.expiresAt)
+		if statisticsDisplayable(entry.view) {
+			view = statisticsForDisplay(entry.view, inputs)
+			view.Stale = view.Stale || !now.Before(entry.expiresAt)
 		}
 		if entry.issue != "" && (!view.Complete || view.Stale) {
 			view.CollectionIssue = entry.issue
@@ -370,9 +405,13 @@ func (s *Service) restoreStatistics(ctx context.Context, inputs statisticsInputs
 		go func() {
 			defer state.wg.Done()
 			readCtx, cancel := context.WithTimeout(state.ctx, time.Second)
-			row, err := state.store.Load(readCtx, inputs.rangeName, inputs.scope, s.now())
+			var row *storage.ChannelStatisticsSnapshot
+			var err error
+			if inputs.scope != "" {
+				row, err = state.store.Load(readCtx, inputs.rangeName, inputs.scope, s.now())
+			}
 			view, valid := decodeStatisticsDisplaySnapshot(row, inputs, s.now())
-			if err == nil && !valid {
+			if inputs.scope != "" && err == nil && !valid {
 				if historyStore, ok := state.store.(statisticsHistoryStore); ok {
 					var rows []storage.ChannelStatisticsSnapshot
 					rows, err = historyStore.LoadHistory(readCtx, inputs.rangeName, inputs.configurationHash, s.now(), 64)
@@ -382,12 +421,28 @@ func (s *Service) restoreStatistics(ctx context.Context, inputs statisticsInputs
 					}
 				}
 			}
+			if err == nil {
+				if historyStore, ok := state.store.(statisticsDisplayHistoryStore); ok {
+					rows, displayErr := historyStore.LoadDisplayHistory(readCtx, inputs.rangeName, s.now(), 64)
+					if displayErr != nil && !valid {
+						err = displayErr
+					}
+					if displayErr == nil {
+						for index := range rows {
+							candidate, accepted := decodeStatisticsPreviousCapture(&rows[index], inputs, s.now())
+							if accepted && (!valid || view.UpdatedAt.Before(*candidate.UpdatedAt)) {
+								view, valid, row = candidate, true, &rows[index]
+							}
+						}
+					}
+				}
+			}
 			cancel()
 			state.mu.Lock()
 			defer state.mu.Unlock()
 			if err == nil && valid && !state.stopped {
 				current := state.entries[inputs.key]
-				if current == nil || !current.view.Complete || current.view.UpdatedAt == nil || current.view.UpdatedAt.Before(*view.UpdatedAt) {
+				if current == nil || !statisticsDisplayable(current.view) || current.view.UpdatedAt.Before(*view.UpdatedAt) {
 					next := &statisticsEntry{view: view, expiresAt: *view.UpdatedAt, lastUsed: s.now(), bytes: len(row.SnapshotJSON)}
 					if current != nil {
 						next.nextAttempt = current.nextAttempt

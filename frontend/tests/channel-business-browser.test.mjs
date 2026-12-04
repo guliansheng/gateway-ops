@@ -546,6 +546,133 @@ try {
   await server.listen()
   await server.watcher.close()
   browser = await chromium.launch({ headless: true })
+
+  // No earlier successful GET exists in this page: these are explicitly
+  // backend-validated historical projections, not arbitrary partial amounts.
+  const historyToday = {
+    complete: false, display_complete: true, stale: true, refreshing: true, collection_issue: "collecting",
+    configuration_key: "original-real-private-configuration", display_configuration_key: "this-instance-today-zone",
+    range_start: new Date(now - 2 * 86400000).toISOString(), range_end: new Date(now - 86460000).toISOString(),
+    collection_started_at: new Date(now - 86450000).toISOString(), updated_at: new Date(now - 86400000).toISOString(),
+    summary: { consumption_amount: 100, cumulative_recharge_amount: 500, user_charge_amount: 111, excluded_user_charge_amount: 0, matched_account_count: 1, user_charge_complete: true, user_charge_breakdown: { channel_amount: 80, channel_complete: true, unlinked_amount: 31 } },
+  }
+  const historySeven = {
+    ...historyToday, configuration_key: "original-real-seven-day-configuration", display_configuration_key: "this-instance-seven-day-zone",
+    summary: { ...historyToday.summary, consumption_amount: 20, user_charge_amount: 22, user_charge_breakdown: { channel_amount: 16, channel_complete: true, unlinked_amount: 6 } },
+  }
+  const displayHistoryState = makeScenario([channel(1, "已保存历史渠道")], { today: [metric(1, 80, 100)], "7d": [metric(1, 16, 20)] }, {
+    snapshotOverrides: { today: historyToday, "7d": historySeven },
+  })
+  const displayHistory = await openScenario(displayHistoryState)
+  const historyProvenance = () => displayHistory.page.evaluate(() => {
+    const snapshot = window.__channelStatisticsState("today").data
+    return Object.fromEntries(["range", "configuration_key", "display_configuration_key", "range_start", "range_end", "collection_started_at", "updated_at", "metrics", "summary"].map((key) => [key, snapshot[key]]))
+  })
+  await displayHistory.business.getByTestId("channel-profit-1").waitFor()
+  await amount(profit(displayHistory.business, 1), -20)
+  assert.match(await kpi(displayHistory.page, "今日用户扣费").innerText(), /\$111/)
+  assert.match(await kpi(displayHistory.page, "今日渠道消耗").innerText(), /¥100/)
+  assert.match(await channelCard(displayHistory.page, "已保存历史渠道").innerText(), /区间用户扣费\s*\$80/)
+  assert.match(await channelCard(displayHistory.page, "已保存历史渠道").innerText(), /区间消耗\s*¥100/)
+  const realHistory = await historyProvenance()
+  assert.equal(countRequest(displayHistoryState, "GET", "/api/channels/statistics", "today"), 1)
+  assert.equal(countPosts(displayHistoryState), 0, "complete=false historical loss displays on cold mount but never notifies")
+
+  // Name/multiplier/account-set changes and a newly collecting channel cannot
+  // turn the already real prior snapshot into blanks or a fabricated new total.
+  displayHistoryState.channels[0].name = "历史已更名渠道"
+  displayHistoryState.channels[0].recharge_multiplier = 2 // a valid current ratio change must not recalculate historical snapshot profit
+  displayHistoryState.channels.push(channel(2, "首次采集新渠道"))
+  displayHistoryState.configurationKeys.today = "current-config-after-multiplier-account-and-channel-change"
+  displayHistoryState.metrics.today = [metric(1, 0, 0), metric(2, 0, 0)]
+  displayHistoryState.snapshotOverrides.today = { display_configuration_key: "this-instance-today-zone", complete: false, display_complete: false, stale: false, refreshing: false, collection_issue: "upstream_error", updated_at: undefined, summary: { ...historyToday.summary, consumption_amount: 0, cumulative_recharge_amount: 0, user_charge_amount: 0 } }
+  await refreshScenario(displayHistory.page)
+  assert.deepEqual(await historyProvenance(), realHistory, "partial collection and mild configuration changes retain the entire prior real amount/time/source projection")
+  await amount(profit(displayHistory.business, 1), -20)
+  assert.match(await kpi(displayHistory.page, "今日用户扣费").innerText(), /\$111/, "the old real overview is not recomputed as a pretend total for the new channel set")
+  assert.match(await channelCard(displayHistory.page, "历史已更名渠道").innerText(), /区间用户扣费\s*\$80/)
+  assert.equal((await profit(displayHistory.business, 2).innerText()).trim(), "暂不可核算", "the new cold channel receives no invented profit")
+  assert.match(await channelCard(displayHistory.page, "首次采集新渠道").innerText(), /区间用户扣费\s*—/)
+  assert.match(await channelCard(displayHistory.page, "首次采集新渠道").innerText(), /区间消耗\s*—/)
+  assert.equal(countPosts(displayHistoryState), 0)
+
+  displayHistoryState.metricErrors.today = "MOCK-ONLY: 整体统计读取失败"
+  await refreshScenario(displayHistory.page)
+  assert.deepEqual(await historyProvenance(), realHistory, "HTTP failure preserves the original collection time and source")
+  await amount(profit(displayHistory.business, 1), -20)
+  assert.match(await kpi(displayHistory.page, "今日用户扣费").innerText(), /\$111/)
+  assert.equal(countPosts(displayHistoryState), 0)
+
+  await selectRange(displayHistory.page, "7 天")
+  await settleStatistics(displayHistory.page)
+  await amount(profit(displayHistory.business, 1), -4)
+  assert.match(await kpi(displayHistory.page, "7 天用户扣费").innerText(), /\$22/)
+  await selectRange(displayHistory.page, "今天")
+  await settleStatistics(displayHistory.page)
+  await amount(profit(displayHistory.business, 1), -20)
+  assert.match(await kpi(displayHistory.page, "今日用户扣费").innerText(), /\$111/, "returning to a range immediately restores that range's real history after a failed GET")
+  assert.deepEqual(await historyProvenance(), realHistory)
+  assert.equal(countPosts(displayHistoryState), 0, "range remount and failed re-read never notify historical losses")
+
+  delete displayHistoryState.metricErrors.today
+  displayHistoryState.metrics.today = [metric(1, 80, 100)]
+  displayHistoryState.snapshotOverrides.today = historyToday
+  await displayHistory.page.reload()
+  await displayHistory.page.getByRole("heading", { name: "渠道管理", exact: true }).waitFor()
+  await settleStatistics(displayHistory.page)
+  await amount(profit(displayHistory.business, 1), -20)
+  assert.deepEqual(await historyProvenance(), realHistory, "a true page reload restores verified history even without the previous in-memory query")
+  assert.match(await channelCard(displayHistory.page, "历史已更名渠道").innerText(), /区间用户扣费\s*\$80/)
+  assert.match(await channelCard(displayHistory.page, "首次采集新渠道").innerText(), /区间用户扣费\s*—/)
+  assert.equal(countPosts(displayHistoryState), 0)
+  await closeScenario(displayHistory.context)
+
+  // A channel-list outage is independent of the retained finance store. Once
+  // the metadata error recovers, range switches still reuse the mounted query's
+  // true snapshot and must not need a new collection to restore its amounts.
+  const metadataRecoveryState = makeScenario([channel(1, "元数据恢复渠道")], { today: [metric(1, 80, 100)], "7d": [metric(1, 20, 30)] }, {
+    snapshotOverrides: {
+      today: { complete: false, display_complete: true, stale: true, configuration_key: "original-today", display_configuration_key: "this-instance-today-zone", updated_at: new Date(now - 86400000).toISOString() },
+      "7d": { complete: false, display_complete: true, stale: true, configuration_key: "original-seven-day", display_configuration_key: "this-instance-seven-day-zone", updated_at: new Date(now - 86400000).toISOString() },
+    },
+  })
+  const metadataRecovery = await openScenario(metadataRecoveryState)
+  await amount(profit(metadataRecovery.business, 1), -20)
+  const retainedMetadataScope = await metadataRecovery.page.evaluate(() => window.__channelStatisticsState("today").data)
+  metadataRecoveryState.channelsError = "MOCK-ONLY: channel metadata GET failed"
+  metadataRecoveryState.metricErrors.today = "MOCK-ONLY: same-range statistics GET failed"
+  await refreshScenario(metadataRecovery.page)
+  assert.match(await metadataRecovery.business.innerText(), /元数据恢复渠道/)
+  await amount(profit(metadataRecovery.business, 1), -20)
+  assert.equal(countPosts(metadataRecoveryState), 0, "metadata and finance GET failures do not trigger a historical notification")
+  await selectRange(metadataRecovery.page, "7 天")
+  await settleStatistics(metadataRecovery.page)
+  await amount(profit(metadataRecovery.business, 1), -10)
+  metadataRecoveryState.channelsError = "MOCK-ONLY: metadata fails during range transition"
+  await selectRange(metadataRecovery.page, "今天")
+  await settleStatistics(metadataRecovery.page)
+  assert.match(await metadataRecovery.business.innerText(), /元数据恢复渠道/, "the unkeyed channel query keeps previously loaded row labels across range remount")
+  await amount(profit(metadataRecovery.business, 1), -20)
+  const recoveredMetadataScope = await metadataRecovery.page.evaluate(() => window.__channelStatisticsState("today").data)
+  assert.equal(recoveredMetadataScope.updated_at, retainedMetadataScope.updated_at)
+  assert.deepEqual(recoveredMetadataScope.metrics, retainedMetadataScope.metrics)
+  assert.deepEqual(recoveredMetadataScope.summary, retainedMetadataScope.summary)
+  assert.equal(countPosts(metadataRecoveryState), 0, "returning to a range after metadata failure restores its original amounts without checking history")
+  await closeScenario(metadataRecovery.context)
+
+  const neverCompletedState = makeScenario([channel(1, "从无历史渠道")], { today: [metric(1, 0, 0)] }, {
+    snapshotOverrides: { today: { complete: false, stale: true, refreshing: true, collection_issue: "collecting", updated_at: undefined, summary: { ...historyToday.summary, consumption_amount: 0, cumulative_recharge_amount: 0, user_charge_amount: 0 } } },
+  })
+  const neverCompleted = await openScenario(neverCompletedState)
+  assert.equal(await neverCompleted.business.locator("li[data-channel-id]").count(), 0)
+  assert.match(await kpi(neverCompleted.page, "今日用户扣费").innerText(), /—/)
+  assert.doesNotMatch(await kpi(neverCompleted.page, "今日用户扣费").innerText(), /[¥$]/)
+  assert.match(await channelCard(neverCompleted.page, "从无历史渠道").innerText(), /区间用户扣费\s*—/)
+  assert.match(await channelCard(neverCompleted.page, "从无历史渠道").innerText(), /区间消耗\s*—/)
+  assert.equal(countPosts(neverCompletedState), 0, "unvalidated partial zero on first load remains unavailable")
+  await closeScenario(neverCompleted.context)
+  console.log("PASS: display-only history on cold mount/reload, mild configuration and channel-set changes, partial/HTTP failures, range-return retention, original provenance and no historical POST; no-history remains —")
+
   const state = makeScenario(baseChannels, {
     today: todayMetrics,
     "7d": [metric(1, 10, 130), metric(2, 45, 10)],
@@ -1006,14 +1133,12 @@ try {
   snapshotState.configurationKeys.today = "changed-site-or-configuration"
   snapshotState.snapshotOverrides.today = { complete: false, refreshing: true, collection_issue: "collecting", metrics: [metric(1, 0, 0)], updated_at: undefined, summary: { consumption_amount: 0, cumulative_recharge_amount: 0, user_charge_amount: 0, excluded_user_charge_amount: 0, matched_account_count: 0, user_charge_complete: false, user_charge_breakdown: { channel_amount: 0, channel_complete: false, unlinked_amount: null } } }
   await saved.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
-  await saved.page.waitForFunction(() => window.__channelStatisticsState("today").data?.configuration_key === "changed-site-or-configuration" && window.__channelStatisticsState("today").data?.complete === false)
-  assert.equal(await saved.page.getByRole("status").count(), 0, "changed-configuration cold state does not insert a banner")
-  assert.equal(await saved.business.locator("li[data-channel-id]").count(), 0, "a changed site/configuration cannot retain previous financial rows")
-  const coldKpi = kpi(saved.page, "今日用户扣费")
-  assert.match(await coldKpi.innerText(), /—/)
-  assert.doesNotMatch(await coldKpi.innerText(), /[¥$]/, "cold summary zero is not displayed as a completed monetary value")
-  const coldCard = channelCard(saved.page, "快照验收渠道")
-  assert.match(await coldCard.innerText(), /区间用户扣费\s*—/)
+  await settleStatistics(saved.page)
+  assert.deepEqual(await displayedProvenance(), originalProvenance, "a collecting new scope must not erase the same-range prior true snapshot or relabel it")
+  assert.equal(await saved.page.getByRole("status").count(), 0, "changed-configuration pending state does not insert a banner")
+  await amount(profit(saved.business, 1), -20)
+  assert.match(await kpi(saved.page, "今日用户扣费").innerText(), /\$111/)
+  assert.match(await channelCard(saved.page, "快照验收渠道").innerText(), /区间用户扣费\s*\$80/)
   assert.equal(countPosts(snapshotState), 0)
 
   snapshotState.snapshotOverrides.today = {}
@@ -1035,16 +1160,18 @@ try {
   assert.deepEqual(failedLayout.row, retainedLayout.row, "KPI row keeps the same height and position while status changes")
   assert.equal(countPosts(snapshotState), 1)
 
+  const lastTrueProjection = await displayedProvenance()
   delete snapshotState.metricErrors.today
   snapshotState.configurationKeys.today = "next-calendar-day-token"
   snapshotState.snapshotOverrides.today = { complete: false, metrics: [], updated_at: undefined, range_start: new Date(now + 86400000).toISOString(), range_end: new Date(now + 86400000).toISOString(), refreshing: false, collection_issue: "collecting" }
   await saved.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
-  await saved.page.waitForFunction(() => window.__channelStatisticsState("today").data?.configuration_key === "next-calendar-day-token" && window.__channelStatisticsState("today").data?.complete === false)
-  assert.equal(await saved.page.getByRole("status").count(), 0, "cold changed-scope state stays silent")
-  assert.equal(await saved.business.locator("li[data-channel-id]").count(), 0, "new calendar-window token clears the previous day's snapshot")
+  await settleStatistics(saved.page)
+  assert.deepEqual(await displayedProvenance(), lastTrueProjection, "new calendar-window collection preserves the prior original real snapshot")
+  assert.equal(await saved.page.getByRole("status").count(), 0, "historical changed-scope state stays silent")
+  await amount(profit(saved.business, 1), -20)
   assert.equal(countPosts(snapshotState), 1)
   await closeScenario(saved.context)
-  console.log("PASS: shared snapshot request, restored historical loss safety, partial/error amount-and-time retention, cold unknown values, site/configuration/calendar isolation and fresh-only POST")
+  console.log("PASS: shared snapshot request, restored historical loss safety, partial/error amount-and-time retention across site/configuration/calendar changes and fresh-only POST")
 
   // The production page, shared store and all three real consumers run under a
   // deterministic browser clock. Advancing layout/effects does not wait 15s.

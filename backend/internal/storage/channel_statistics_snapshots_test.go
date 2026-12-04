@@ -196,6 +196,119 @@ func TestChannelStatisticsSnapshotLoadDefendsScannedByteSize(t *testing.T) {
 	}
 }
 
+func TestChannelStatisticsSnapshotDisplayHistoryIsSameRangeVersionedNonfutureAndBounded(t *testing.T) {
+	for _, rangeName := range []string{"today", "yesterday", "24h", "7d", "30d", "all"} {
+		for _, limit := range []int{1, 64} {
+			t.Run(fmt.Sprintf("%s/limit=%d", rangeName, limit), func(t *testing.T) {
+				want := channelStatisticsSnapshotFixture()
+				want.ID, want.RangeKey, want.ConfigurationHash = 17, rangeName, strings.Repeat("cd", 32)
+				now := want.SnapshotAt.Add(40 * 24 * time.Hour)
+				step := channelStatisticsSnapshotRow(want)
+				step.check = func(query string, args []driver.NamedValue) {
+					sql := channelStatisticsSnapshotSQL(query)
+					if !strings.HasPrefix(sql, "select ") || strings.Contains(sql, " join ") || strings.Contains(sql, " for update") || strings.Contains(sql, " offset ") {
+						t.Fatalf("display history is not a single bounded local read: %s", query)
+					}
+					where := strings.SplitN(sql, " where ", 2)
+					if len(where) != 2 || strings.Contains(where[1], "configuration_hash") || strings.Contains(where[1], "scope_hash") || regexp.MustCompile(`\bsnapshot_at\s*(>|>=|between)`).MatchString(where[1]) {
+						t.Fatalf("display history filtered old configuration/scope/age: %s", query)
+					}
+					channelStatisticsSnapshotCheckBound(t, query, args, `range_key\s*=`, rangeName)
+					channelStatisticsSnapshotCheckBound(t, query, args, `snapshot_at\s*<=`, now)
+					channelStatisticsSnapshotCheckBound(t, query, args, `octet_length\(snapshot_json\)\s+between\s+1\s+and`, int64(MaxChannelStatisticsSnapshotBytes))
+					channelStatisticsSnapshotCheckBound(t, query, args, `limit`, int64(limit))
+					if !regexp.MustCompile(`\bsnapshot_version\s*=\s*1\b`).MatchString(sql) {
+						channelStatisticsSnapshotCheckBound(t, query, args, `snapshot_version\s*=`, int64(1))
+					}
+					if !regexp.MustCompile(`order by snapshot_at desc\s*,\s*id desc`).MatchString(sql) {
+						t.Fatalf("display history lost deterministic newest-first ordering: %s", query)
+					}
+				}
+				repo, state := newDegradationSQL(t, step)
+				got, err := NewChannelStatisticsSnapshots(repo.db).LoadDisplayHistory(context.Background(), rangeName, now, limit)
+				if err != nil || !reflect.DeepEqual(got, []ChannelStatisticsSnapshot{want}) {
+					t.Fatalf("display history changed payload, original timestamp, or stored scope: %+v %v", got, err)
+				}
+				if state.commits != 0 || state.rollbacks != 0 {
+					t.Fatal("display history opened a transaction")
+				}
+			})
+		}
+	}
+}
+
+func TestChannelStatisticsSnapshotDisplayHistoryRejectsInvalidRangeClockAndBudgetBeforeSQL(t *testing.T) {
+	key := channelStatisticsSnapshotFixture()
+	for _, tc := range []struct {
+		name, rangeName string
+		now             time.Time
+		limit           int
+	}{
+		{"empty range", "", key.SnapshotAt, 64},
+		{"unsupported range", "90d", key.SnapshotAt, 64},
+		{"range whitespace", "24h ", key.SnapshotAt, 64},
+		{"range case", "Today", key.SnapshotAt, 64},
+		{"zero clock", "today", time.Time{}, 64},
+		{"negative limit", "today", key.SnapshotAt, -1},
+		{"zero limit", "today", key.SnapshotAt, 0},
+		{"over budget", "today", key.SnapshotAt, 65},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, _ := newDegradationSQL(t)
+			got, err := NewChannelStatisticsSnapshots(repo.db).LoadDisplayHistory(context.Background(), tc.rangeName, tc.now, tc.limit)
+			if got != nil || err == nil {
+				t.Fatalf("invalid display history key was accepted: %+v %v", got, err)
+			}
+		})
+	}
+}
+
+func TestChannelStatisticsSnapshotDisplayHistoryDefendsScannedBytesMissingAndDatabaseErrors(t *testing.T) {
+	for _, size := range []int{0, MaxChannelStatisticsSnapshotBytes, MaxChannelStatisticsSnapshotBytes + 1} {
+		t.Run(fmt.Sprintf("bytes=%d", size), func(t *testing.T) {
+			row := channelStatisticsSnapshotFixture()
+			row.SnapshotJSON = strings.Repeat("x", size)
+			repo, _ := newDegradationSQL(t, channelStatisticsSnapshotRow(row))
+			got, err := NewChannelStatisticsSnapshots(repo.db).LoadDisplayHistory(context.Background(), row.RangeKey, row.SnapshotAt, 64)
+			if size == MaxChannelStatisticsSnapshotBytes {
+				if err != nil || len(got) != 1 || len(got[0].SnapshotJSON) != size {
+					t.Fatalf("exact byte cap was rejected: rows=%d err=%v", len(got), err)
+				}
+			} else if err == nil || got != nil {
+				t.Fatalf("invalid scanned byte size escaped guard: rows=%d err=%v", len(got), err)
+			}
+		})
+	}
+	for _, name := range []string{"missing", "database error"} {
+		t.Run(name, func(t *testing.T) {
+			step := degradationSQLStep{contains: `FROM "channel_statistics_snapshots"`, columns: []string{"id"}}
+			var want error
+			if name == "database error" {
+				want = errors.New("isolated display history database failure")
+				step.err = want
+			}
+			repo, _ := newDegradationSQL(t, step)
+			key := channelStatisticsSnapshotFixture()
+			got, err := NewChannelStatisticsSnapshots(repo.db).LoadDisplayHistory(context.Background(), key.RangeKey, key.SnapshotAt, 64)
+			if len(got) != 0 || !errors.Is(err, want) {
+				t.Fatalf("display history missing/error handling: %+v %v want=%v", got, err, want)
+			}
+		})
+	}
+	t.Run("invalid later row rejects entire result", func(t *testing.T) {
+		valid := channelStatisticsSnapshotFixture()
+		step := channelStatisticsSnapshotRow(valid)
+		invalid := valid
+		invalid.SnapshotJSON = strings.Repeat("x", MaxChannelStatisticsSnapshotBytes+1)
+		step.rows = append(step.rows, channelStatisticsSnapshotRow(invalid).rows...)
+		repo, _ := newDegradationSQL(t, step)
+		got, err := NewChannelStatisticsSnapshots(repo.db).LoadDisplayHistory(context.Background(), valid.RangeKey, valid.SnapshotAt, 64)
+		if got != nil || err == nil {
+			t.Fatalf("display history leaked a partial result before oversized row: %+v %v", got, err)
+		}
+	})
+}
+
 func TestChannelStatisticsSnapshotSaveValidationBeforeSQL(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -355,16 +468,17 @@ func TestChannelStatisticsSnapshotSaveJSONBoundariesAndErrors(t *testing.T) {
 	})
 }
 
-func TestChannelStatisticsSnapshotPruneKeepsLatestPerConfigurationBefore64RowCap(t *testing.T) {
+func TestChannelStatisticsSnapshotPruneReservesEachRangeBeforeConfiguration64RowCap(t *testing.T) {
 	repo, _ := newDegradationSQL(t, degradationSQLStep{contains: `DELETE FROM channel_statistics_snapshots`, check: func(query string, args []driver.NamedValue) {
 		sql := channelStatisticsSnapshotSQL(query)
 		if strings.Contains(sql, "snapshot_at <=") || len(args) != 0 {
 			t.Fatalf("capacity prune added an age cutoff or unexpected args: %s %v", query, args)
 		}
 		for _, required := range []string{
-			"row_number() over (partition by range_key, configuration_hash order by snapshot_at desc,id desc)",
+			"row_number() over (partition by range_key, configuration_hash order by snapshot_at desc,id desc) as configuration_rank",
+			"row_number() over (partition by range_key order by snapshot_at desc,id desc) as range_rank",
 			"configuration_hash = '' or configuration_rank = 1",
-			"order by snapshot_at desc,id desc limit 64",
+			"order by (range_rank = 1) desc,snapshot_at desc,id desc limit 64",
 			"snapshots.id = ranked.id and snapshots.snapshot_at = ranked.snapshot_at",
 			"ranked.id not in (select id from retained)",
 		} {
@@ -375,6 +489,114 @@ func TestChannelStatisticsSnapshotPruneKeepsLatestPerConfigurationBefore64RowCap
 	}})
 	if err := NewChannelStatisticsSnapshots(repo.db).Prune(context.Background(), channelStatisticsSnapshotFixture().SnapshotAt); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// This test uses the shared explicit disposable-database fixture. It never reads
+// the application's database settings or creates a database on its own.
+func TestChannelStatisticsDisplayHistoryPostgres(t *testing.T) {
+	db := groupSettingsAcceptanceDB(t)
+	if err := db.AutoMigrate(&ChannelStatisticsSnapshot{}); err != nil {
+		t.Fatal(err)
+	}
+	store := NewChannelStatisticsSnapshots(db)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	row := func(id int, rangeName string, at time.Time) ChannelStatisticsSnapshot {
+		return ChannelStatisticsSnapshot{RangeKey: rangeName, ScopeHash: fmt.Sprintf("%064x", id), ConfigurationHash: fmt.Sprintf("%064x", id+1000), SnapshotVersion: 1, SnapshotJSON: fmt.Sprintf(`{"captured":%d}`, id), SnapshotAt: at}
+	}
+	old := row(1, "7d", now.Add(-40*24*time.Hour))
+	old.SnapshotJSON = channelStatisticsPaddingJSON(MaxChannelStatisticsSnapshotBytes)
+	firstTie := row(2, "7d", now.Add(-time.Hour))
+	lastTie := row(3, "7d", firstTie.SnapshotAt)
+	for _, valid := range []ChannelStatisticsSnapshot{old, firstTie, lastTie, row(4, "today", now)} {
+		if err := store.Save(ctx, valid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, mutation := range []string{"future", "unsupported version", "empty bytes", "oversized bytes"} {
+		invalid := row(10+len(mutation), "7d", now.Add(-time.Minute))
+		switch mutation {
+		case "future":
+			invalid.SnapshotAt = now.Add(time.Second)
+		case "unsupported version":
+			invalid.SnapshotVersion = 2
+		case "empty bytes":
+			invalid.SnapshotJSON = ""
+		case "oversized bytes":
+			invalid.SnapshotJSON = channelStatisticsPaddingJSON(MaxChannelStatisticsSnapshotBytes + 1)
+		}
+		if err := db.Create(&invalid).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := store.LoadDisplayHistory(ctx, "7d", now, 64)
+	if err != nil || len(got) != 3 {
+		t.Fatalf("display history SQL did not enforce range/version/nonfuture/byte guards: rows=%d err=%v", len(got), err)
+	}
+	for index, want := range []ChannelStatisticsSnapshot{lastTie, firstTie, old} {
+		if got[index].ScopeHash != want.ScopeHash || got[index].ConfigurationHash != want.ConfigurationHash || got[index].SnapshotJSON != want.SnapshotJSON || !got[index].SnapshotAt.Equal(want.SnapshotAt) {
+			t.Fatalf("display history order or original capture changed at %d: scope=%s at=%s", index, got[index].ScopeHash, got[index].SnapshotAt)
+		}
+	}
+	latest, err := store.LoadDisplayHistory(ctx, "7d", now, 1)
+	if err != nil || len(latest) != 1 || latest[0].ScopeHash != lastTie.ScopeHash {
+		t.Fatalf("display history SQL limit/tiebreak failed: %+v %v", latest, err)
+	}
+}
+
+func TestChannelStatisticsSnapshotPrunePostgresReservesEveryColdRangeDuringConfigurationChurn(t *testing.T) {
+	db := groupSettingsAcceptanceDB(t)
+	if err := db.AutoMigrate(&ChannelStatisticsSnapshot{}); err != nil {
+		t.Fatal(err)
+	}
+	store := NewChannelStatisticsSnapshots(db)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	row := func(sequence int, rangeName string, at time.Time) ChannelStatisticsSnapshot {
+		return ChannelStatisticsSnapshot{RangeKey: rangeName, ScopeHash: fmt.Sprintf("%064x", sequence), ConfigurationHash: fmt.Sprintf("%064x", sequence+1000), SnapshotVersion: 1, SnapshotJSON: fmt.Sprintf(`{"sequence":%d}`, sequence), SnapshotAt: at}
+	}
+	lastCaptures := make(map[string]ChannelStatisticsSnapshot)
+	for index, rangeName := range []string{"yesterday", "24h", "7d", "30d", "all"} {
+		capture := row(index+1, rangeName, now.Add(-40*24*time.Hour))
+		if err := store.Save(ctx, capture); err != nil {
+			t.Fatal(err)
+		}
+		lastCaptures[rangeName] = capture
+	}
+	for sequence := 100; sequence < 196; sequence++ {
+		capture := row(sequence, "today", now.Add(time.Duration(sequence-200)*time.Minute))
+		if err := store.Save(ctx, capture); err != nil {
+			t.Fatal(err)
+		}
+		lastCaptures["today"] = capture
+	}
+	// Two windows from an identical stable configuration still collapse to the
+	// latest one before extra capacity is filled from other configurations.
+	olderWindow := row(999, "today", now.Add(-time.Minute))
+	latest := lastCaptures["today"]
+	olderWindow.ConfigurationHash = latest.ConfigurationHash
+	olderWindow.SnapshotAt = latest.SnapshotAt.Add(-time.Second)
+	if err := store.Save(ctx, olderWindow); err != nil {
+		t.Fatal(err)
+	}
+	for repeat := 0; repeat < 2; repeat++ {
+		if err := store.Prune(ctx, now); err != nil {
+			t.Fatal(err)
+		}
+		var count int64
+		if err := db.Model(&ChannelStatisticsSnapshot{}).Count(&count).Error; err != nil || count != 64 {
+			t.Fatalf("range reservation exceeded/lost the global capacity: count=%d err=%v", count, err)
+		}
+		for rangeName, want := range lastCaptures {
+			got, err := store.LoadDisplayHistory(ctx, rangeName, now, 64)
+			if err != nil || len(got) == 0 || got[0].ScopeHash != want.ScopeHash || got[0].SnapshotJSON != want.SnapshotJSON || !got[0].SnapshotAt.Equal(want.SnapshotAt) {
+				t.Fatalf("configuration churn erased %s's last real capture: rows=%d err=%v", rangeName, len(got), err)
+			}
+		}
+	}
+	if got, err := store.Load(ctx, olderWindow.RangeKey, olderWindow.ScopeHash, now); err != nil || got != nil {
+		t.Fatalf("prune kept an older window of the same stable configuration: %+v %v", got, err)
 	}
 }
 
@@ -564,6 +786,9 @@ func TestChannelStatisticsSnapshotCanceledContext(t *testing.T) {
 	key := channelStatisticsSnapshotFixture()
 	if got, err := NewChannelStatisticsSnapshots(repo.db).Load(ctx, key.RangeKey, key.ScopeHash, key.SnapshotAt); got != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled load=%+v err=%v", got, err)
+	}
+	if got, err := NewChannelStatisticsSnapshots(repo.db).LoadDisplayHistory(ctx, key.RangeKey, key.SnapshotAt, 64); got != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled display history=%+v err=%v", got, err)
 	}
 	if err := NewChannelStatisticsSnapshots(repo.db).Save(ctx, key); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled save err=%v", err)

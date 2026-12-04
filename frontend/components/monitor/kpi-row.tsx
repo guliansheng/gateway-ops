@@ -10,7 +10,7 @@ import { cn } from "@/lib/utils"
 import { useDashboardSummary, useUnlinkedAccounts, useChannelStatistics } from "@/lib/queries"
 import type { ChannelStatisticsSnapshot, RelayUsageRange } from "@/lib/api-types"
 import { cny, money } from "@/lib/format"
-import { channelStatisticsStatus } from "@/lib/channel-statistics"
+import { channelStatisticsHasDisplay, channelStatisticsStatus } from "@/lib/channel-statistics"
 import type { LucideIcon } from "lucide-react"
 import type { ReactNode } from "react"
 
@@ -24,7 +24,7 @@ interface Kpi {
 }
 
 function UserChargeDetails({ snapshot, rangeLabel, onOpenUnlinked }: { snapshot: ChannelStatisticsSnapshot | null; rangeLabel: string; onOpenUnlinked: () => void }) {
-  const summary = snapshot?.complete ? snapshot.summary : null
+  const summary = channelStatisticsHasDisplay(snapshot) ? snapshot.summary : null
   const breakdown = summary?.user_charge_breakdown
 
   return (
@@ -155,7 +155,7 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
 
   const data = dashboard.data
   const snapshot = statistics.data
-  const financial = snapshot?.complete ? snapshot.summary : null
+  const financial = channelStatisticsHasDisplay(snapshot) ? snapshot.summary : null
   const total = data?.total_channels ?? 0
   const active = data?.active_channels ?? 0
   const failed = data?.failed_channels ?? 0

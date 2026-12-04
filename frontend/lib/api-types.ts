@@ -103,8 +103,10 @@ export type ChannelStatisticsCollectionIssue = "collecting" | "upstream_error" |
 export interface ChannelStatisticsSnapshot {
   range: RelayUsageRange
   configuration_key: string
-  /** Stable configuration identity for historical display across calendar/hour windows. */
+  /** Stable range identity for showing the last verified capture during collection. */
   display_configuration_key?: string
+  /** Backend has validated the stored amounts for historical display only. */
+  display_complete?: boolean
   range_start?: string
   range_end?: string
   updated_at?: string

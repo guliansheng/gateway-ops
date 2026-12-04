@@ -15,19 +15,23 @@ export function channelStatisticsScopeIdentity(snapshot: ChannelStatisticsSnapsh
 }
 
 export function sameChannelStatisticsScope(a: ChannelStatisticsSnapshot, b: ChannelStatisticsSnapshot): boolean {
-  // The optional display token intentionally omits window boundaries but still
-  // includes the true source and configuration. Never fall back across ranges.
+  // The display token identifies historical presentation for this range.
+  // The original exact token remains on the capture for freshness checks.
   return channelStatisticsScopeIdentity(a) === channelStatisticsScopeIdentity(b)
 }
 
-/** A partial response can update live collection flags but never replace completed values. */
+export function channelStatisticsHasDisplay(snapshot: ChannelStatisticsSnapshot | null): snapshot is ChannelStatisticsSnapshot & ({ complete: true } | { display_complete: true }) {
+  return Boolean(snapshot && (snapshot.complete || snapshot.display_complete === true))
+}
+
+/** A partial response can update live collection flags but never replace captured values. */
 export function selectChannelStatisticsSnapshot(
   previous: ChannelStatisticsSnapshot | null,
   next: ChannelStatisticsSnapshot,
 ): ChannelStatisticsSnapshot {
-  if (!previous || !sameChannelStatisticsScope(previous, next)) return next
-  const previousComplete = previous.complete
-  const nextComplete = next.complete
+  if (!previous || previous.range !== next.range) return next
+  const previousComplete = channelStatisticsHasDisplay(previous)
+  const nextComplete = channelStatisticsHasDisplay(next)
   if (previousComplete && !nextComplete) {
     return {
       ...previous,
@@ -49,7 +53,7 @@ export function selectChannelStatisticsSnapshot(
 export function channelStatisticsDisplayMetrics(snapshot: ChannelStatisticsSnapshot | null): ChannelMetric[] {
   if (!snapshot) return []
   // Never render synthetic zero amounts from a cold/partial snapshot as completed values.
-  return snapshot.complete ? snapshot.metrics : []
+  return channelStatisticsHasDisplay(snapshot) ? snapshot.metrics : []
 }
 
 export function channelStatisticsIsFresh(snapshot: ChannelStatisticsSnapshot | null): boolean {

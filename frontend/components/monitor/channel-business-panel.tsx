@@ -10,7 +10,7 @@ import { cny } from "@/lib/format"
 import { channelBusinessReport, formatChannelProfit, type ChannelBusinessSort } from "@/lib/channel-business"
 import type { ChannelProfitCheckResult, RelayUsageRange } from "@/lib/api-types"
 import { cn } from "@/lib/utils"
-import { channelStatisticsIsFresh } from "@/lib/channel-statistics"
+import { channelStatisticsHasDisplay, channelStatisticsIsFresh } from "@/lib/channel-statistics"
 import { statisticsRangeLabels } from "@/lib/time-ranges"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 
@@ -26,12 +26,12 @@ const sortOptions: { value: ChannelBusinessSort; label: string }[] = [
 
 // 切换区间时重置通知检查状态，但保留用户选择的排序方式。
 export function ChannelBusinessPanel({ range }: { range: RelayUsageRange }) {
+  const channels = useChannels()
   const [sort, setSort] = useState<ChannelBusinessSort>("profit_desc")
-  return <ChannelBusinessContent key={range} range={range} sort={sort} onSortChange={setSort} />
+  return <ChannelBusinessContent key={range} channels={channels} range={range} sort={sort} onSortChange={setSort} />
 }
 
-function ChannelBusinessContent({ range, sort, onSortChange }: { range: RelayUsageRange; sort: ChannelBusinessSort; onSortChange: (sort: ChannelBusinessSort) => void }) {
-  const channels = useChannels()
+function ChannelBusinessContent({ channels, range, sort, onSortChange }: { channels: ReturnType<typeof useChannels>; range: RelayUsageRange; sort: ChannelBusinessSort; onSortChange: (sort: ChannelBusinessSort) => void }) {
   const statistics = useChannelStatistics(range)
   const snapshot = statistics.data
   const metrics = statistics.metrics
@@ -86,7 +86,7 @@ function ChannelBusinessContent({ range, sort, onSortChange }: { range: RelayUsa
     setRetry((value) => value + 1)
   }
 
-  const hasSnapshot = channels.data != null && snapshot?.complete === true
+  const hasSnapshot = channels.data != null && channelStatisticsHasDisplay(snapshot)
 
   return (
     <Card role="region" aria-label="区间营业统计" className="h-[clamp(18rem,60dvh,25rem)] min-h-0 min-w-0 overflow-hidden border border-border shadow-none">

@@ -255,8 +255,8 @@ func TestChannelStatisticsSnapshotsPostgres(t *testing.T) {
 	for index := 0; index < 70; index++ {
 		save(row("all", fmt.Sprintf("generation-%d", index), now.Add(time.Duration(index-100)*time.Minute), `{}`))
 	}
-	tooOld := row("30d", "expired", now.Add(-7*24*time.Hour), `{}`)
-	if err := db.Create(&tooOld).Error; err != nil {
+	oldRange := row("30d", "last-known-range", now.Add(-7*24*time.Hour), `{}`)
+	if err := db.Create(&oldRange).Error; err != nil {
 		t.Fatal(err)
 	}
 	var beforePrune, retained []ChannelStatisticsSnapshot
@@ -270,15 +270,44 @@ func TestChannelStatisticsSnapshotsPostgres(t *testing.T) {
 	if err := db.Model(&ChannelStatisticsSnapshot{}).Count(&count).Error; err != nil || count != 64 {
 		t.Fatalf("prune count=%d err=%v", count, err)
 	}
-	if err := db.Model(&ChannelStatisticsSnapshot{}).Where("scope_hash = ?", scope("expired")).Count(&count).Error; err != nil || count != 0 {
-		t.Fatalf("expired row retained: %d %v", count, err)
+	if got := load("30d", "last-known-range"); got == nil || !got.SnapshotAt.Equal(oldRange.SnapshotAt) || got.SnapshotJSON != oldRange.SnapshotJSON {
+		t.Fatalf("busy range evicted the last capture of a cold range: %+v", got)
 	}
 	if err := db.Order("snapshot_at DESC,id DESC").Find(&retained).Error; err != nil {
 		t.Fatal(err)
 	}
-	for index, snapshot := range retained {
-		if snapshot.ID != beforePrune[index].ID {
-			t.Fatalf("prune retained a different rank at %d: id=%d want=%d", index, snapshot.ID, beforePrune[index].ID)
+	// Independently reserve the newest row of each range, then fill remaining
+	// capacity with the newest distinct configurations (legacy rows stay distinct).
+	firstRange, seenConfiguration := make(map[string]bool), make(map[string]bool)
+	var reserved, remaining []ChannelStatisticsSnapshot
+	for _, snapshot := range beforePrune {
+		first := !firstRange[snapshot.RangeKey]
+		firstRange[snapshot.RangeKey] = true
+		configuration := snapshot.RangeKey + ":" + snapshot.ConfigurationHash
+		if snapshot.ConfigurationHash != "" && seenConfiguration[configuration] {
+			continue
+		}
+		seenConfiguration[configuration] = true
+		if first {
+			reserved = append(reserved, snapshot)
+		} else {
+			remaining = append(remaining, snapshot)
+		}
+	}
+	expected := append(reserved, remaining...)
+	if len(expected) > 64 {
+		expected = expected[:64]
+	}
+	expectedIDs := make(map[uint]bool, len(expected))
+	for _, snapshot := range expected {
+		expectedIDs[snapshot.ID] = true
+	}
+	if len(retained) != len(expectedIDs) {
+		t.Fatalf("prune retained %d rows, want %d", len(retained), len(expectedIDs))
+	}
+	for _, snapshot := range retained {
+		if !expectedIDs[snapshot.ID] {
+			t.Fatalf("prune retained an unexpected row: id=%d range=%s", snapshot.ID, snapshot.RangeKey)
 		}
 	}
 }

@@ -371,8 +371,12 @@ func TestStatisticsSnapshotConfigurationRangeAndCalendarIsolation(t *testing.T) 
 	f.scope = "source-b"
 	f.mu.Unlock()
 	changed := readStatistics(t, svc, "today")
-	if changed.Complete || changed.ConfigurationKey == old.ConfigurationKey || changed.UpdatedAt != nil {
-		t.Fatalf("configuration leaked old values=%+v", changed)
+	if !changed.DisplayComplete || !changed.Stale || changed.ConfigurationKey != old.ConfigurationKey || changed.UpdatedAt == nil || !changed.UpdatedAt.Equal(*old.UpdatedAt) || changed.Summary.UserChargeAmount != old.Summary.UserChargeAmount {
+		t.Fatalf("configuration change erased or relabelled the prior capture=%+v", changed)
+	}
+	currentInputs, err := svc.prepareStatistics(context.Background(), "today")
+	if err != nil || validStatisticsSnapshot(changed, currentInputs, f.clock()) {
+		t.Fatalf("retained history became current collection coverage: %v", err)
 	}
 	other := readStatistics(t, svc, "7d")
 	if other.Complete || other.Range != "7d" || other.ConfigurationKey == changed.ConfigurationKey {
@@ -395,7 +399,7 @@ func TestStatisticsSnapshotConfigurationRangeAndCalendarIsolation(t *testing.T) 
 	f.mu.Lock()
 	f.gate = nil
 	f.mu.Unlock()
-	_, err := svc.Snapshot(context.Background(), "24h")
+	_, err = svc.Snapshot(context.Background(), "24h")
 	if err != nil {
 		t.Fatal(err)
 	}

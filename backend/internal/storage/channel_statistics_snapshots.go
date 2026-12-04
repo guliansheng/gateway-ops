@@ -99,6 +99,28 @@ func (r *ChannelStatisticsSnapshots) LoadHistory(ctx context.Context, rangeKey, 
 	return rows, nil
 }
 
+// LoadDisplayHistory reads only this instance's saved captures for the selected
+// range. Unlike LoadHistory it does not require today's account/rate generation:
+// the service validates the captured identity and returns it as historical data.
+func (r *ChannelStatisticsSnapshots) LoadDisplayHistory(ctx context.Context, rangeKey string, now time.Time, limit int) ([]ChannelStatisticsSnapshot, error) {
+	if !validChannelStatisticsRange(rangeKey) || now.IsZero() || limit < 1 || limit > 64 {
+		return nil, errors.New("invalid channel statistics display history key")
+	}
+	var rows []ChannelStatisticsSnapshot
+	err := r.db.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).
+		Where("range_key = ? AND snapshot_version = 1 AND snapshot_at <= ? AND octet_length(snapshot_json) BETWEEN 1 AND ?", rangeKey, now, MaxChannelStatisticsSnapshotBytes).
+		Order("snapshot_at DESC,id DESC").Limit(limit).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if len(row.SnapshotJSON) == 0 || len(row.SnapshotJSON) > MaxChannelStatisticsSnapshotBytes {
+			return nil, errors.New("invalid channel statistics snapshot size")
+		}
+	}
+	return rows, nil
+}
+
 func (r *ChannelStatisticsSnapshots) Save(ctx context.Context, row ChannelStatisticsSnapshot) error {
 	if !validChannelStatisticsKey(row.RangeKey, row.ScopeHash) || (row.ConfigurationHash != "" && !validChannelStatisticsHash(row.ConfigurationHash)) || row.SnapshotVersion != 1 || row.SnapshotAt.IsZero() || len(row.SnapshotJSON) == 0 || len(row.SnapshotJSON) > MaxChannelStatisticsSnapshotBytes {
 		return errors.New("invalid channel statistics snapshot")
@@ -115,20 +137,20 @@ func (r *ChannelStatisticsSnapshots) Save(ctx context.Context, row ChannelStatis
 }
 
 func (r *ChannelStatisticsSnapshots) Prune(ctx context.Context, _ time.Time) error {
-	// Keep the latest complete capture for each stable configuration/range before
-	// imposing the global cap. Hourly windows cannot crowd out another range's
-	// last complete capture. Legacy identities stay distinct until validated by
-	// the display reader. Guard capture time so a concurrent newer upsert cannot
-	// be deleted using the old rank this statement observed.
+	// Reserve the latest capture of every range before filling the bounded
+	// history. Rapid account/configuration changes in one busy range must not
+	// evict the only prior capture of a slower range. Guard capture time so a
+	// concurrent newer upsert cannot be deleted using an old rank.
 	return r.db.WithContext(ctx).Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).
 		Exec(`WITH ranked AS (
 			SELECT id, snapshot_at, configuration_hash,
-				ROW_NUMBER() OVER (PARTITION BY range_key, configuration_hash ORDER BY snapshot_at DESC,id DESC) AS configuration_rank
+				ROW_NUMBER() OVER (PARTITION BY range_key, configuration_hash ORDER BY snapshot_at DESC,id DESC) AS configuration_rank,
+				ROW_NUMBER() OVER (PARTITION BY range_key ORDER BY snapshot_at DESC,id DESC) AS range_rank
 			FROM channel_statistics_snapshots
 		), retained AS (
 			SELECT id FROM ranked
 			WHERE configuration_hash = '' OR configuration_rank = 1
-			ORDER BY snapshot_at DESC,id DESC LIMIT 64
+			ORDER BY (range_rank = 1) DESC,snapshot_at DESC,id DESC LIMIT 64
 		)
 		DELETE FROM channel_statistics_snapshots AS snapshots USING ranked
 		WHERE snapshots.id = ranked.id AND snapshots.snapshot_at = ranked.snapshot_at

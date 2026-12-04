@@ -34,7 +34,7 @@ import type {
   OperationLinkStation,
   OperationSummary,
 } from "@/lib/api-types"
-import { channelStatisticsDisplayMetrics } from "@/lib/channel-statistics"
+import { channelStatisticsDisplayMetrics, channelStatisticsHasDisplay } from "@/lib/channel-statistics"
 import { channelStatisticsQuery } from "@/lib/channel-statistics-query"
 import { withTimeRange } from "@/lib/time-ranges"
 
@@ -235,7 +235,7 @@ export function useChannelStatistics(range: RelayUsageRange = "today"): ChannelS
 export function useChannelMetrics(range: RelayUsageRange = "today") {
   const statistics = useChannelStatistics(range)
   return {
-    data: statistics.metrics.length > 0 || statistics.data?.complete ? statistics.metrics : null,
+    data: channelStatisticsHasDisplay(statistics.data) ? statistics.metrics : null,
     loading: statistics.loading,
     refreshing: statistics.refreshing,
     error: statistics.error,

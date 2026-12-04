@@ -226,7 +226,7 @@ test("partial, failed and older reads preserve the same complete amounts and ori
   assert.deepEqual(query.getSnapshot().data.metrics, [])
 })
 
-test("new configuration and range identities cannot inherit previous complete money", async (t) => {
+test("same-range scope changes and malformed responses retain historical money with its original identity", async (t) => {
   const env = environment(t)
   let next = snapshot()
   const query = new ChannelStatisticsQuery("today", async () => next)
@@ -234,8 +234,10 @@ test("new configuration and range identities cannot inherit previous complete mo
   await query.read()
   next = snapshot({ configuration_key: "mock-config-b", complete: false, metrics: [], updated_at: undefined })
   await query.read()
-  assert.equal(query.getSnapshot().data.complete, false)
-  assert.deepEqual(query.getSnapshot().data.metrics, [])
+  assert.deepEqual(query.getSnapshot().data.metrics, snapshot().metrics)
+  assert.equal(query.getSnapshot().data.configuration_key, "mock-config-a", "the previous real money remains associated with its true configuration")
+  assert.equal(query.getSnapshot().data.updated_at, "2026-12-03T12:00:04Z")
+  assert.equal(query.getSnapshot().data.stale, true)
   next = snapshot({ configuration_key: "mock-config-b" })
   await query.read()
   for (const patch of [
@@ -249,7 +251,10 @@ test("new configuration and range identities cannot inherit previous complete mo
   }
   next = snapshot({ configuration_key: "mock-config-c", metrics: null })
   await assert.rejects(query.read(), /统计响应不完整/)
-  assert.equal(query.getSnapshot().data, null, "malformed data carrying a new identity must still clear the old configuration")
+  assert.equal(query.getSnapshot().data.configuration_key, "mock-config-b", "a malformed response cannot erase validated same-range historical money")
+  assert.deepEqual(query.getSnapshot().data.metrics, snapshot().metrics)
+  assert.equal(query.getSnapshot().data.updated_at, "2026-12-03T12:00:04Z")
+  assert.ok(query.getSnapshot().data.stale || query.getSnapshot().error != null, "retained data must be marked historical by the store or its read error")
 })
 
 test("stable display configuration preserves completed bounds and exact tokens across window changes, failures and partial reads", async (t) => {
@@ -274,8 +279,58 @@ test("stable display configuration preserves completed bounds and exact tokens a
   assert.equal(query.getSnapshot().data, next, "only a completed current snapshot replaces historical provenance")
   next = snapshot({ display_configuration_key: "other-source-config", configuration_key: "other-day", complete: false, metrics: [], updated_at: undefined })
   await query.read()
+  assert.deepEqual(query.getSnapshot().data.metrics, next.metrics.length ? next.metrics : original.metrics)
+  assert.equal(query.getSnapshot().data.configuration_key, "new-day", "scope changes preserve the old projection rather than borrowing its amounts under a new token")
+  assert.equal(query.getSnapshot().data.updated_at, "2026-12-04T12:00:04Z")
+  assert.equal(query.getSnapshot().data.stale, true)
+})
+
+test("a cold store restores display-only history and retains its original money and times across scope rotation, failures and remount", async (t) => {
+  const env = environment(t)
+  let next = snapshot({ complete: false, display_complete: true, stale: true, refreshing: true, collection_issue: "collecting", configuration_key: "original-captured-private-config", display_configuration_key: "this-instance-today-and-zone" })
+  const original = structuredClone(next)
+  let failure
+  const query = new ChannelStatisticsQuery("today", async () => { if (failure) throw failure; return next })
+  let leave = env.subscribe(query)
+  await query.read()
+  assert.deepEqual(query.getSnapshot().data, original, "first load can show a locally validated historical projection even when no current collection is complete")
   assert.equal(query.getSnapshot().data.complete, false)
-  assert.deepEqual(query.getSnapshot().data.metrics, [], "true configuration changes cannot borrow another scope's money")
+  for (const collection_issue of ["collecting", "upstream_error"]) {
+    next = snapshot({ complete: false, display_complete: false, stale: false, refreshing: collection_issue === "collecting", collection_issue, configuration_key: "rotated-account-multiplier-config", display_configuration_key: "this-instance-today-and-zone", metrics: [], updated_at: undefined, range_end: "2026-12-04T12:00:00Z" })
+    await query.read()
+    const retained = query.getSnapshot().data
+    for (const key of ["range", "configuration_key", "display_configuration_key", "range_start", "range_end", "updated_at", "collection_started_at"]) assert.equal(retained[key], original[key], key)
+    assert.deepEqual(retained.metrics, original.metrics)
+    assert.deepEqual(retained.summary, original.summary)
+    assert.equal(retained.stale, true)
+  }
+  next = snapshot({ complete: false, display_complete: false, configuration_key: "unexpected-global-scope", display_configuration_key: "changed-global-display-token", metrics: null })
+  await assert.rejects(query.read(), /统计响应不完整/)
+  assert.deepEqual(query.getSnapshot().data.metrics, original.metrics, "a malformed new scope is not permission to blank historical display")
+  assert.equal(query.getSnapshot().data.configuration_key, original.configuration_key)
+  failure = new Error("MOCK-ONLY: restored history refresh failed")
+  leave()
+  await env.advance(1_000)
+  leave = env.subscribe(query)
+  await assert.rejects(query.read(), /restored history refresh failed/)
+  assert.deepEqual(query.getSnapshot().data.metrics, original.metrics, "a remount reuses retained same-range history during a failed read")
+  assert.equal(query.getSnapshot().data.updated_at, original.updated_at)
+  leave()
+})
+
+test("a newly mounted range store has no invented historical zero while another range's history remains separate", async (t) => {
+  const env = environment(t)
+  const todayHistory = snapshot({ complete: false, display_complete: true, stale: true })
+  const today = new ChannelStatisticsQuery("today", async () => todayHistory)
+  const cold = new ChannelStatisticsQuery("7d", async () => snapshot({ range: "7d", complete: false, display_complete: false, updated_at: undefined, metrics: [] }))
+  env.subscribe(today)
+  env.subscribe(cold)
+  await Promise.all([today.read(), cold.read()])
+  assert.deepEqual(today.getSnapshot().data.metrics, todayHistory.metrics)
+  assert.equal(cold.getSnapshot().data.complete, false)
+  assert.equal(cold.getSnapshot().data.display_complete, false)
+  assert.equal(cold.getSnapshot().data.updated_at, undefined)
+  assert.deepEqual(cold.getSnapshot().data.metrics, [], "a new selected range cannot use another range's money")
 })
 
 test("late responses settle only their own range; the selected range's timer stays independent", async (t) => {

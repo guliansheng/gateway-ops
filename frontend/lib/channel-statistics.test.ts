@@ -4,7 +4,7 @@ import { test } from "node:test"
 import { channelStatisticsDisplayMetrics, channelStatisticsIsFresh, channelStatisticsScopeIdentity, channelStatisticsStatus, selectChannelStatisticsSnapshot } from "./channel-statistics.ts"
 import type { ChannelStatisticsSnapshot } from "./api-types"
 
-function snapshot(patch: Partial<ChannelStatisticsSnapshot> = {}): ChannelStatisticsSnapshot {
+function snapshot(patch: Partial<ChannelStatisticsSnapshot> & { display_complete?: boolean } = {}): ChannelStatisticsSnapshot {
   return {
     range: "today", configuration_key: "mock-site-and-configuration-1",
     range_start: "2026-12-02T00:00:00Z", range_end: "2026-12-02T12:00:00Z", updated_at: "2026-12-02T12:00:04Z",
@@ -30,17 +30,19 @@ test("partial candidates retain completed values and original collection time fo
   assert.equal(channelStatisticsStatus(selected), null, "partial refresh state stays silent while retained amounts remain visible")
 })
 
-test("site, range, configuration and backend calendar/hour tokens never reuse another scope", () => {
+test("same-range identity changes preserve original historical money while another range stays isolated", () => {
   const previous = snapshot()
-  for (const next of [
-    snapshot({ configuration_key: "another-site" }),
-    snapshot({ configuration_key: "next-configuration" }),
-    snapshot({ configuration_key: "next-calendar-day" }),
-    snapshot({ range: "24h", configuration_key: "next-closed-hour" }),
-    snapshot({ range: "yesterday" }),
-    snapshot({ range: "7d" }),
-  ]) {
-    const cold = { ...next, complete: false, metrics: [], updated_at: undefined }
+  for (const configuration_key of ["another-site", "next-configuration", "next-calendar-day"]) {
+    const cold = snapshot({ configuration_key, complete: false, metrics: [], updated_at: undefined })
+    const selected = selectChannelStatisticsSnapshot(previous, cold)
+    assert.deepEqual(channelStatisticsDisplayMetrics(selected), previous.metrics, configuration_key)
+    assert.deepEqual(selected.summary, previous.summary)
+    assert.equal(selected.configuration_key, previous.configuration_key, "old money keeps its original source token rather than claiming the new configuration")
+    assert.equal(selected.updated_at, previous.updated_at)
+    assert.equal(channelStatisticsIsFresh(selected), false)
+  }
+  for (const range of ["24h", "yesterday", "7d"] as const) {
+    const cold = snapshot({ range, complete: false, metrics: [], updated_at: undefined })
     assert.equal(selectChannelStatisticsSnapshot(previous, cold), cold)
     assert.deepEqual(channelStatisticsDisplayMetrics(cold), [])
     assert.equal(channelStatisticsIsFresh(cold), false)
@@ -63,8 +65,12 @@ test("stable display keys retain original money and provenance across calendar d
     assert.equal(selectChannelStatisticsSnapshot(selected, fresh), fresh)
     assert.equal(channelStatisticsIsFresh(fresh), true)
     const changedSource = { ...next, display_configuration_key: "another-source-or-configuration" }
-    assert.equal(selectChannelStatisticsSnapshot(previous, changedSource), changedSource)
-    assert.deepEqual(channelStatisticsDisplayMetrics(changedSource), [])
+    const retained = selectChannelStatisticsSnapshot(previous, changedSource)
+    assert.deepEqual(channelStatisticsDisplayMetrics(retained), previous.metrics)
+    assert.equal(retained.configuration_key, previous.configuration_key, "a source change cannot relabel the previously true historical amount")
+    assert.equal(retained.display_configuration_key, previous.display_configuration_key)
+    assert.equal(retained.updated_at, previous.updated_at)
+    assert.equal(channelStatisticsIsFresh(retained), false)
     const changedRange = { ...next, range: "7d" as const }
     assert.equal(selectChannelStatisticsSnapshot(previous, changedRange), changedRange)
   }
@@ -85,6 +91,51 @@ test("an older complete response cannot roll back a newer completed snapshot", (
   const selected = selectChannelStatisticsSnapshot(previous, snapshot({ updated_at: "2026-12-02T11:00:00Z", metrics: [] }))
   assert.deepEqual(selected.metrics, previous.metrics)
   assert.equal(selected.updated_at, previous.updated_at)
+})
+
+test("an explicitly validated historical projection is displayable on first mount without becoming notification-complete", () => {
+  for (const collection_issue of ["collecting", "upstream_error"] as const) {
+    const history = snapshot({
+      complete: false, display_complete: true, stale: true, refreshing: collection_issue === "collecting", collection_issue,
+      display_configuration_key: "stable-source-channel-1", configuration_key: "original-completed-private-scope",
+    })
+    const selected = selectChannelStatisticsSnapshot(null, history)
+    assert.equal(selected, history, "cold client receives the backend-validated historical object without relabelling it")
+    assert.deepEqual(channelStatisticsDisplayMetrics(selected), history.metrics, "whole-collection incompleteness must not erase validated real channel money")
+    assert.equal(selected.updated_at, "2026-12-02T12:00:04Z")
+    assert.equal(selected.configuration_key, "original-completed-private-scope")
+    assert.equal(selected.complete, false)
+    assert.equal(channelStatisticsIsFresh(selected), false, "historical losses can display but cannot trigger checks")
+  }
+  const cold = snapshot({ complete: false, stale: true, metrics: [{ ...snapshot().metrics[0], consumption_amount: 0, user_charge_amount: 0 }], updated_at: undefined })
+  assert.deepEqual(channelStatisticsDisplayMetrics(cold), [], "an unvalidated cold response must not invent zero money")
+})
+
+test("a retained display-only projection survives subsequent pending and failed collections with exact provenance", () => {
+  const previous = snapshot({ complete: false, display_complete: true, stale: true, display_configuration_key: "stable-source-channel-1" })
+  for (const collection_issue of ["collecting", "upstream_error"] as const) {
+    const cold = snapshot({ complete: false, display_complete: false, stale: false, display_configuration_key: previous.display_configuration_key, configuration_key: "current-config-or-account-list", metrics: [], updated_at: undefined, range_end: "2026-12-03T12:00:00Z", refreshing: collection_issue === "collecting", collection_issue })
+    const selected = selectChannelStatisticsSnapshot(previous, cold)
+    assert.deepEqual(channelStatisticsDisplayMetrics(selected), previous.metrics)
+    for (const key of ["configuration_key", "display_configuration_key", "range_start", "range_end", "updated_at", "collection_started_at"] as const) assert.equal(selected[key], previous[key], key)
+    assert.deepEqual(selected.summary, previous.summary)
+    assert.equal(selected.stale, true)
+    assert.equal(channelStatisticsIsFresh(selected), false)
+  }
+})
+
+test("backend-validated partial channel history can replace the global scope while unverified new channels stay absent", () => {
+  const previous = snapshot({ display_configuration_key: "source-set-before-channel-addition" })
+  const next = snapshot({
+    complete: false, display_complete: true, stale: true, refreshing: true,
+    display_configuration_key: "source-set-after-channel-addition", configuration_key: previous.configuration_key,
+    metrics: previous.metrics, summary: previous.summary,
+  })
+  const selected = selectChannelStatisticsSnapshot(previous, next)
+  assert.deepEqual(channelStatisticsDisplayMetrics(selected), previous.metrics, "existing channel history must not become — because a new channel is collecting")
+  assert.equal(channelStatisticsDisplayMetrics(selected).some((metric) => metric.channel_id === 2), false, "no metric is fabricated for the new cold channel")
+  assert.equal(selected.updated_at, previous.updated_at)
+  assert.equal(channelStatisticsIsFresh(selected), false)
 })
 
 test("silent KPI state omits interval boundaries, collection timestamps and transient status rows", () => {
