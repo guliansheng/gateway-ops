@@ -70,10 +70,18 @@ const cardChannel = {
   id: 1, name: "MOCK-ONLY 手机别名渠道", type: "newapi", site_url: "https://primary.example.invalid",
   site_aliases: ["api." + "long-subdomain-".repeat(3) + "example.invalid", "shop.example.invalid", "region.example.invalid"],
   username: "mock-user@example.invalid", credential_mode: "password", login_headers: [], login_params: [],
-  balance_mode: "manual", manual_balance: 25, recharge_multiplier: 1, turnstile_enabled: false,
+  balance_mode: "auto", manual_balance: 25, recharge_multiplier: 1, turnstile_enabled: false,
   captcha_config_id: null, balance_threshold: 0, monitor_enabled: true, last_balance: 25, last_error: "",
-  created_at: timestamp, updated_at: timestamp, group_names: [], accounts: [],
+  created_at: timestamp, updated_at: timestamp, group_names: [], accounts: [
+    { id: 1, is_primary: true, username: "mock-first@example.invalid", credential_mode: "password", last_balance: 15, last_error: "", created_at: timestamp, updated_at: timestamp },
+    { id: 2, is_primary: false, username: "mock-second@example.invalid", credential_mode: "password", last_balance: 10, last_error: "", created_at: timestamp, updated_at: timestamp },
+  ],
 }
+const cardChannels = [
+  cardChannel,
+  { ...cardChannel, id: 2, name: "MOCK-ONLY 单副域名渠道", site_aliases: ["single.example.invalid"], balance_mode: "manual", accounts: [] },
+  { ...cardChannel, id: 3, name: "MOCK-ONLY 无副域名渠道", site_aliases: [], balance_mode: "manual", accounts: [] },
+]
 const writes = []
 const unexpectedRequests = []
 const runtimeErrors = []
@@ -88,9 +96,9 @@ async function mockAPI(route) {
   const method = request.method()
   const respond = (data, status = 200) => route.fulfill({ status, json: { data } })
   if (method === "GET" && path === "/api/captcha-configs") return respond([])
-  if (method === "GET" && path === "/api/channels") return respond([structuredClone(cardChannel)])
+  if (method === "GET" && path === "/api/channels") return respond(structuredClone(cardChannels))
   if (method === "GET" && path === "/api/channels/latency-trends") return respond([])
-  if (method === "GET" && path === "/api/channels/1/rates") return respond([])
+  if (method === "GET" && /^\/api\/channels\/[123]\/rates$/.test(path)) return respond([])
   if (method === "GET" && path === "/api/channels/statistics") {
     const now = new Date().toISOString()
     return respond({ range: "today", configuration_key: "mock-only", range_start: now, range_end: now, updated_at: now, collection_started_at: now, interval_kind: "calendar", complete: true, stale: false, refreshing: false, metrics: [], summary: { consumption_amount: 0, cumulative_recharge_amount: 0, user_charge_amount: 0, excluded_user_charge_amount: 0, matched_account_count: 0, user_charge_complete: true, user_charge_breakdown: { channel_amount: 0, channel_complete: true, unlinked_amount: 0 } } })
@@ -215,24 +223,46 @@ try {
   await closeContext(formContext)
   console.log("PASS: invalid aliases do not submit; conflict errors preserve the edited alias draft")
 
-  const { context: cardContext, page: cardPage } = await openPage(390, "cards")
-  const more = cardPage.getByRole("button", { name: "MOCK-ONLY 手机别名渠道的副域名，共 3 个" })
-  await more.waitFor()
-  await more.click()
-  const tooltip = cardPage.getByRole("tooltip")
-  await tooltip.getByText("副域名 · 3 个").waitFor()
-  assert.equal(await more.evaluate((button) => document.activeElement === button), true, "the tooltip trigger keeps keyboard focus after opening")
-  await cardPage.mouse.move(1, 1)
-  await tooltip.getByText("shop.example.invalid", { exact: true }).waitFor()
-  const geometry = await tooltip.evaluate((element) => ({ left: element.getBoundingClientRect().left, right: element.getBoundingClientRect().right, width: element.getBoundingClientRect().width, viewport: innerWidth }))
-  assert.ok(geometry.left >= -1 && geometry.right <= geometry.viewport + 1, `tooltip must fit 390px viewport: ${JSON.stringify(geometry)}`)
-  assert.ok(geometry.width <= 358, `tooltip must honor viewport max width: ${JSON.stringify(geometry)}`)
-  assert.ok(runtimeErrors.length === 0, runtimeErrors.join("\n"))
-  assert.ok(unexpectedRequests.length === 0, unexpectedRequests.join("\n"))
-  assert.equal(writes.length, 4, "the card alias tooltip is read-only; the fourth recorded form request is the intentional conflict response")
-  await closeContext(cardContext)
+  for (const width of [1280, 390, 360]) {
+    const { context: cardContext, page: cardPage } = await openPage(width, "cards")
+    const more = cardPage.getByRole("button", { name: "MOCK-ONLY 手机别名渠道的副域名，共 3 个" })
+    const accountMore = cardPage.getByRole("button", { name: "查看其余 1 个账号" })
+    assert.equal((await more.innerText()).trim(), "+3 更多", "the alias tag displays the actual alias count")
+    assert.equal((await cardPage.getByRole("button", { name: "MOCK-ONLY 单副域名渠道的副域名，共 1 个" }).innerText()).trim(), "+1 更多")
+    assert.equal(await cardPage.getByRole("button", { name: /MOCK-ONLY 无副域名渠道的副域名/ }).count(), 0, "channels without aliases have no empty tag")
+    const tagStyles = (element) => {
+      const style = getComputedStyle(element)
+      return Object.fromEntries(["fontSize", "fontWeight", "lineHeight", "borderRadius", "borderWidth", "borderStyle", "borderColor", "backgroundColor", "paddingTop", "paddingRight", "paddingBottom", "paddingLeft", "textDecorationLine"].map((property) => [property, style[property]]))
+    }
+    const aliasStyle = await more.evaluate(tagStyles)
+    assert.deepEqual(aliasStyle, await accountMore.evaluate(tagStyles), "alias and account tags share the exact computed style")
+    assert.equal(aliasStyle.textDecorationLine, "none", "the alias entry is a tag, not an underlined link")
+    const layoutBefore = await more.evaluate((element) => ({ width: element.getBoundingClientRect().width, height: element.getBoundingClientRect().height, pageHeight: document.documentElement.scrollHeight }))
+    if (width === 1280) {
+      await more.hover()
+      await cardPage.getByRole("tooltip").getByText("副域名 · 3 个").waitFor()
+      await cardPage.mouse.move(1, 1)
+    }
+    await more.click()
+    const tooltip = cardPage.getByRole("tooltip")
+    await tooltip.getByText("副域名 · 3 个").waitFor()
+    assert.equal(await more.evaluate((button) => document.activeElement === button), true, "the tooltip trigger keeps keyboard focus after opening")
+    await cardPage.mouse.move(1, 1)
+    for (const alias of cardChannel.site_aliases) await tooltip.getByText(alias, { exact: true }).waitFor()
+    const geometry = await tooltip.evaluate((element) => ({ left: element.getBoundingClientRect().left, right: element.getBoundingClientRect().right, width: element.getBoundingClientRect().width, viewport: innerWidth }))
+    assert.ok(geometry.left >= -1 && geometry.right <= geometry.viewport + 1, `tooltip must fit ${width}px viewport: ${JSON.stringify(geometry)}`)
+    assert.ok(geometry.width <= Math.min(352, width - 32) + 1, `tooltip must honor viewport max width: ${JSON.stringify(geometry)}`)
+    const layoutAfter = await more.evaluate((element) => ({ width: element.getBoundingClientRect().width, height: element.getBoundingClientRect().height, pageHeight: document.documentElement.scrollHeight }))
+    assert.deepEqual(layoutAfter, layoutBefore, "opening the alias tooltip cannot change tag size or page layout")
+    assert.ok(await cardPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), "long primary names and alias tags do not overflow the page")
+    await cardPage.keyboard.press("Escape")
+    await tooltip.waitFor({ state: "hidden" })
+    assert.equal(writes.length, 4, "alias tags are read-only; the fourth form request is the intentional conflict response")
+    await closeContext(cardContext)
+    console.log(`PASS: ${width}px alias count tags match account tags, preserve hover/click/focus and full aliases, close with Escape, and never shift or overflow the layout`)
+  }
+  assert.deepEqual(runtimeErrors, [], "the real components have no browser exceptions")
   assert.deepEqual(unexpectedRequests, [], "all non-mocked external/API traffic is rejected")
-  console.log("PASS: 390px alias tooltip opens by click, remains pinned after pointer exit, keeps focus, wraps within viewport, and is read-only")
 } finally {
   for (const context of [...contexts]) await context.close()
   await browser?.close()

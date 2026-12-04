@@ -52,6 +52,7 @@ type AccountCountFilter = "multi" | "single" | "all"
 type ChannelSortMode = "default" | "balance_desc" | "balance_asc"
 
 const CHANNEL_SORT_STORAGE_KEY = "uh_channel_sort_mode"
+const previewMoreTagClassName = "shrink-0 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:border-brand/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
 
 const channelSortLabels: Record<ChannelSortMode, string> = {
   default: "默认（倍率变动）",
@@ -144,7 +145,7 @@ function AccountPreview({ accounts }: { accounts: ChannelAccount[] }) {
       {extra.length > 0 ? (
         <Tooltip delayDuration={150}>
           <TooltipTrigger asChild>
-            <button type="button" className="shrink-0 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground transition-colors hover:border-brand/40 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={`查看其余 ${extra.length} 个账号`}>
+            <button type="button" className={previewMoreTagClassName} aria-label={`查看其余 ${extra.length} 个账号`}>
               +{extra.length} 更多
             </button>
           </TooltipTrigger>
@@ -1062,8 +1063,12 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
                       <a href={c.site_url} target="_blank" rel="noreferrer" title={c.site_url} className="min-w-0 truncate hover:text-brand hover:underline">
                         {siteHost(c.site_url)}
                       </a>
-                      {c.site_aliases?.length ? <Tooltip>
-                        <TooltipTrigger asChild><button type="button" aria-label={`${c.name}的副域名，共 ${c.site_aliases.length} 个`} className="shrink-0 rounded px-1 text-[11px] text-muted-foreground underline decoration-dotted underline-offset-2 hover:text-brand focus-visible:outline-2 focus-visible:outline-ring">更多</button></TooltipTrigger>
+                      {c.site_aliases?.length ? <Tooltip delayDuration={150}>
+                        <TooltipTrigger asChild>
+                          <button type="button" aria-label={`${c.name}的副域名，共 ${c.site_aliases.length} 个`} className={previewMoreTagClassName}>
+                            +{c.site_aliases.length} 更多
+                          </button>
+                        </TooltipTrigger>
                         <TooltipContent side="top" className="max-w-[min(22rem,calc(100vw-2rem))]">
                           <p className="mb-1 text-xs font-semibold">副域名 · {c.site_aliases.length} 个</p>
                           <ul className="max-h-48 space-y-1 overflow-y-auto text-xs [overflow-wrap:anywhere]">{c.site_aliases.map((alias) => <li key={alias}>{alias}</li>)}</ul>
