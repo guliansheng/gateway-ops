@@ -181,7 +181,7 @@ func (s *Service) restorePublicMonitorSnapshot(ctx context.Context, inputs publi
 }
 
 func decodePersistedPublicMonitorSnapshot(snapshot storage.RelayPublicMonitorSnapshot, inputs publicMonitorInputs, config monitorWindowConfig, now time.Time) (PublicGroupMonitor, bool) {
-	if snapshot.SnapshotVersion != 1 || snapshot.RelayStationID != inputs.station.ID || snapshot.RangeKey != config.key || snapshot.ScopeHash != inputs.scope || snapshot.SnapshotAt.IsZero() || snapshot.SnapshotAt.After(now) || len(snapshot.SnapshotJSON) == 0 || len(snapshot.SnapshotJSON) > storage.MaxRelayPublicMonitorSnapshotBytes {
+	if snapshot.SnapshotVersion != 1 || snapshot.RelayStationID != inputs.station.ID || snapshot.RangeKey != config.key || snapshot.ScopeHash != inputs.scope || snapshot.SnapshotAt.IsZero() || snapshot.SnapshotAt.After(now) || len(snapshot.SnapshotJSON) == 0 || len(snapshot.SnapshotJSON) > storage.MaxRelayPublicMonitorSnapshotBytes || !publicMonitorStoredSummaryComplete([]byte(snapshot.SnapshotJSON)) {
 		return PublicGroupMonitor{}, false
 	}
 	var view PublicGroupMonitor
@@ -201,7 +201,8 @@ func decodePersistedPublicMonitorSnapshot(snapshot storage.RelayPublicMonitorSna
 	if view.ConfigurationKey != "" && view.ConfigurationKey != configurationKey {
 		return PublicGroupMonitor{}, false
 	}
-	view.SummaryComplete = true // v1 complete rows predate the explicit flag.
+	view.SummaryComplete = true    // v1 complete rows predate the explicit flag.
+	view.LastCompleteSummary = nil // Recompute from the validated completed frame only.
 	return projectPublicMonitorMetadata(view, inputs)
 }
 
@@ -521,6 +522,9 @@ func publicMonitorCacheProjection(entry publicMonitorCacheEntry, now time.Time) 
 		view = stalePublicMonitor(entry.View)
 	}
 	view.ConfigurationKey = publicMonitorConfigurationKey(entry.Scope)
+	if known {
+		view = retainPublicMonitorSummary(view, *entry.LastKnown)
+	}
 	return view
 }
 
@@ -529,6 +533,9 @@ func publicMonitorCacheProjection(entry publicMonitorCacheEntry, now time.Time) 
 // and fixed timeline buckets per group, not the raw usage history.
 func estimatePublicMonitorBytes(view PublicGroupMonitor) int64 {
 	bytes := int64(256 + len(view.StationName) + len(view.Range))
+	if view.LastCompleteSummary != nil {
+		bytes += int64(256 + len(view.LastCompleteSummary.ConfigurationKey) + len(view.LastCompleteSummary.Range) + 8*len(view.LastCompleteSummary.GroupIDs))
+	}
 	for _, group := range view.Groups {
 		bytes += int64(512 + len(group.Name) + len(group.Description) + len(group.Platform) + len(group.GroupStatus) + len(group.Status) + len(group.CollectionIssue) + len(group.CacheSampleStatus) + len(group.FailureSummary))
 		bytes += int64(len(group.Buckets)) * 128

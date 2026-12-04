@@ -102,7 +102,11 @@ func TestMonitorPagesCooldownWaitReleasesSlotsAndHonorsCancellation(t *testing.T
 	cancel()
 	select {
 	case err := <-finished:
-		if !errors.Is(err, context.Canceled) || len(service.monitorPageSlots) != 0 || requests.Load() != 0 || service.monitorSourceCooldownRemaining(server.URL, "fixture-key") <= 0 {
+		// Cancellation before reading the quota returns context.Canceled; after
+		// entering the cooldown wait, preserve the original 429 so the station
+		// cannot restart history as a timeout fallback. Both must stop all work.
+		canceled := errors.Is(err, context.Canceled) || monitorCollectionIssue(err) == "rate_limited"
+		if !canceled || len(service.monitorPageSlots) != 0 || requests.Load() != 0 || service.monitorSourceCooldownRemaining(server.URL, "fixture-key") <= 0 {
 			t.Fatalf("cooldown cancellation leaked work: slots=%d err=%v", len(service.monitorPageSlots), err)
 		}
 	case <-time.After(time.Second):

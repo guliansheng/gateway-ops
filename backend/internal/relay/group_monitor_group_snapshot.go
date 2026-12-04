@@ -117,6 +117,9 @@ func (s *Service) restoreLegacyPublicMonitorSnapshot(ctx context.Context, inputs
 		configured[group.ExternalID] = group
 	}
 	for _, row := range rows {
+		if !publicMonitorStoredSummaryComplete([]byte(row.SnapshotJSON)) {
+			continue
+		}
 		var view PublicGroupMonitor
 		if json.Unmarshal([]byte(row.SnapshotJSON), &view) != nil || len(view.Groups) != len(inputs.groups) || view.StationID != inputs.station.ID || view.Range != config.key {
 			continue
@@ -148,6 +151,8 @@ func (s *Service) restoreLegacyPublicMonitorSnapshot(ctx context.Context, inputs
 		}
 		// After verification, decode through the normal size/time/completeness gates.
 		view.ConfigurationKey = publicMonitorConfigurationKey(inputs.scope)
+		view.SummaryComplete = true // Only legacy records omitting the flag reach here.
+		view.LastCompleteSummary = nil
 		encoded, err := json.Marshal(view)
 		if err != nil {
 			continue
@@ -204,5 +209,5 @@ func retainCompletedPublicMonitorGroups(view, previous PublicGroupMonitor) Publi
 		view.UpdatedAt = previous.UpdatedAt
 		setPublicMonitorSummary(&view, false)
 	}
-	return view
+	return retainPublicMonitorSummary(view, previous)
 }

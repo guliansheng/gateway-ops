@@ -984,6 +984,19 @@ export interface PublicGroupMonitorSummary {
 	unknown: number
 }
 
+export interface PublicGroupMonitorLastCompleteSummary {
+	station_id: number
+	range: PublicGroupMonitorView["range"]
+	configuration_key?: string
+	group_ids: number[]
+	updated_at: string
+	group_count: number
+	summary: PublicGroupMonitorSummary
+	availability: number | null
+	cache_rate: number | null
+	cache_group_count: number
+}
+
 export interface PublicGroupMonitorView {
 	station_id: number
 	station_name: string
@@ -994,6 +1007,8 @@ export interface PublicGroupMonitorView {
 	refreshing?: boolean
 	/** False when independent group histories cannot form a single station snapshot. */
 	summary_complete?: boolean
+	/** Last coherent station summary, with its own original collection time. */
+	last_complete_summary?: PublicGroupMonitorLastCompleteSummary
 	groups: PublicGroupMonitorGroup[]
 	summary: PublicGroupMonitorSummary
 }

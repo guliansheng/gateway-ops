@@ -176,15 +176,28 @@ function singleMonitorView(stationID, range, name, { stale = false, refreshing =
 }
 function partialMonitorView(stationID, range, name, options = {}) {
   const data = singleMonitorView(stationID, range, name, options)
+  const lastComplete = completeSummary(data)
   data.stale = false
   data.refreshing = options.refreshing ?? false
   data.summary_complete = false
   data.groups = data.groups.map((group) => ({ ...group, status: "unknown", data_complete: false, collection_issue: "collecting", cache_sample_status: "incomplete", buckets: group.buckets.map((bucket) => ({ ...bucket, data_complete: false })) }))
   data.summary = { total: 1, available: 0, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: 1 }
+  data.last_complete_summary = options.lastCompleteSummary ?? lastComplete
   return data
 }
 function staleProjection(data, updatedAt = new Date(Date.now() - 90000).toISOString()) {
   return { ...structuredClone(data), stale: true, refreshing: true, updated_at: updatedAt }
+}
+function completeSummary(data) {
+  const groups = data.groups
+  const buckets = groups.flatMap((group) => group.buckets ?? [])
+  const total = buckets.reduce((sum, bucket) => sum + (bucket.total ?? 0), 0)
+  const success = buckets.reduce((sum, bucket) => sum + (bucket.success_count ?? 0), 0)
+  const cacheGroups = groups.filter((group) => group.cache_sample_status === "ready")
+  const promptTokens = cacheGroups.reduce((sum, group) => sum + (group.cache_rate_prompt_tokens ?? 0), 0)
+  const readTokens = cacheGroups.reduce((sum, group) => sum + (group.cache_rate_read_tokens ?? 0), 0)
+  const summary = { ...data.summary, total: groups.length }
+  return { station_id: data.station_id, range: data.range, configuration_key: data.configuration_key, group_ids: groups.map((group) => group.external_id), updated_at: data.updated_at, group_count: groups.length, summary, availability: total ? success / total : null, cache_rate: promptTokens ? readTokens / promptTokens : null, cache_group_count: cacheGroups.length }
 }
 function twoGroupMonitorView(stationID, range, {
   configurationKey = `station-${stationID}-config-a`,
@@ -563,6 +576,8 @@ try {
     }
   }
   const coldView = singleMonitorView(1, "90m", "冷启动元数据分组", { cold: true, refreshing: true })
+  const reopenedHistorical = singleMonitorView(1, "90m", "冷启动元数据分组", { stale: true, score: 80, cacheRate: 0.4, latency: 250, updatedAt: new Date(Date.now() - 90000).toISOString() })
+  coldView.last_complete_summary = completeSummary(reopenedHistorical)
   monitorReplies.set("1:90m", coldView)
   const coldResponse = statePage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && response.status() === 200)
   await statePage.goto(`${base}/__monitor-public-test__/1`)
@@ -571,7 +586,13 @@ try {
   assert.equal(await statePage.getByRole("heading", { name: "冷启动元数据分组", exact: true }).count(), 1, "available cold metadata is rendered even though no metrics are known")
   assert.equal(await statePage.locator('[data-public-page-header] time[datetime="0001-01-01T00:00:00Z"]').count(), 0)
   await expectMetrics(["—", "—", "—"])
-  await expectUnknownSummary()
+  const coldHistoricalText = await stateSummary.innerText()
+  assert.match(coldHistoricalText, /上次可用率 80\.0%/)
+  assert.match(coldHistoricalText, /上次缓存率 40\.0%/)
+  assert.match(coldHistoricalText, /上次完整分组 1\/1/)
+  assert.match(coldHistoricalText, /上次有效组 1\/1/)
+  assert.doesNotMatch(coldHistoricalText, /汇总 —|可用率 —|缓存率 —/)
+  assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), reopenedHistorical.updated_at, "the reopened summary displays its actual old coherent-frame timestamp")
   await expectNoMonitorStatusUi(statePage)
   const coldCard = statePage.locator("article").filter({ has: statePage.getByRole("heading", { name: "冷启动元数据分组", exact: true }) })
   assert.equal(await coldCard.getByText("未知", { exact: true }).count(), 1, "cold incomplete metrics are never styled as normal or represented as zeros")
@@ -611,6 +632,7 @@ try {
   await expectNoMonitorStatusUi(persistedPage)
   assert.match(await persistedPage.locator("article").first().innerText(), /上次可用率/)
   assert.deepEqual(await persistedPage.locator("[data-public-monitor-metrics]").first().evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), ["90.0%", "75.0%", "120ms"])
+  assert.equal(await persistedPage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineView.updated_at, "historical headline uses the exact complete-frame time")
   await persistedPage.close()
   console.log("PASS: persisted stale complete projection renders immediately on first entry without skeleton")
 
@@ -627,7 +649,12 @@ try {
   assert.equal(await statePage.locator('[data-slot="skeleton"]').count(), 0, "persisted stale projections never show loading skeletons")
   assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp, "stale refresh never advances the last-complete timestamp")
   await expectMetrics(["90.0%", "75.0%", "120ms"])
-  assert.match(await stateSummary.innerText(), /上次可用率 90\.0%/, "a complete historical frame keeps its own coherent historical summary")
+  const staleSummaryText = await stateSummary.innerText()
+  assert.match(staleSummaryText, /上次完整分组 1\/1/)
+  assert.match(staleSummaryText, /上次可用率 90\.0%/, "a complete historical frame keeps its own coherent historical summary")
+  assert.match(staleSummaryText, /上次缓存率 75\.0% · 上次有效组 1\/1/)
+  assert.doesNotMatch(staleSummaryText, /汇总 —|可用率 —|缓存率 —/)
+
   await expectMetricLabels(["上次可用率", "上次缓存率", "上次首 Token"])
   assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp)
   await expectMobile("silent refresh")
@@ -637,14 +664,32 @@ try {
   await refreshAndWait()
   await expectMetrics(["90.0%", "75.0%", "120ms"])
   assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp, "partial reply does not advance the complete snapshot time")
-  await expectUnknownSummary()
+  const partialSummaryText = await stateSummary.innerText()
+  assert.match(partialSummaryText, /上次完整分组 1\/1/)
+  assert.match(partialSummaryText, /上次可用率 90\.0%/)
+  assert.match(partialSummaryText, /上次缓存率 75\.0% · 上次有效组 1\/1/)
+  assert.doesNotMatch(partialSummaryText, /汇总 —|可用率 —|缓存率 —/)
+  await expectMobile("partial update")
+  await statePage.setViewportSize({ width: 1760, height: 1080 })
 
   const partialTwo = partialMonitorView(1, "90m", "冷启动完成分组", { score: 1, cacheRate: 0.01, latency: 1, configurationKey: baselineView.configuration_key, updatedAt: new Date(Date.parse(baselineTimestamp) + 20000).toISOString() })
   monitorReplies.set("1:90m", partialTwo)
   await refreshAndWait()
   await expectMetrics(["90.0%", "75.0%", "120ms"])
   assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp, "repeated partial replies still preserve original completion time")
-  console.log("PASS: DB stale projection renders immediately; repeated partial replies retain last complete metrics and timestamp")
+  assert.match(await stateSummary.innerText(), /上次可用率 90\.0%/)
+
+  monitorFailures.add("90m")
+  await refreshAndWait(1, "90m", 503)
+  await expectMetrics(["90.0%", "75.0%", "120ms"])
+  assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), baselineTimestamp, "failed GET after repeated partial responses leaves the same frame timestamp")
+  assert.match(await stateSummary.innerText(), /上次完整分组 1\/1/)
+  assert.match(await stateSummary.innerText(), /上次可用率 90\.0%/)
+  assert.match(await stateSummary.innerText(), /上次缓存率 75\.0% · 上次有效组 1\/1/)
+  await expectMobile("partial then failed GET")
+  monitorFailures.delete("90m")
+  await statePage.setViewportSize({ width: 1760, height: 1080 })
+  console.log("PASS: DB/cold historical summaries, repeated partial and failed GET keep last complete metrics and original frame time")
 
   const newerTimestamp = new Date(Date.parse(baselineTimestamp) + 60000).toISOString()
   const newerComplete = singleMonitorView(1, "90m", "冷启动完成分组", { score: 80, cacheRate: 0.4, latency: 250, configurationKey: baselineView.configuration_key, updatedAt: newerTimestamp, refreshing: true })

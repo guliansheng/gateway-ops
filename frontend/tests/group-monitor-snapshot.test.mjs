@@ -8,7 +8,7 @@ const ts = require("typescript")
 const source = readFileSync(new URL("../app/public-relay-monitor-page.tsx", import.meta.url), "utf8")
 const ast = ts.createSourceFile("public-relay-monitor-page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
 // Exercise the page's actual pure functions without loading React, DOM or Vite.
-const names = new Set(["rangeConfig", "snapshotTime", "bucketsFor", "monitorSummary", "monitorViewHasCompleteData", "sameMonitorConfiguration", "selectMonitorView"])
+const names = new Set(["rangeConfig", "statuses", "snapshotTime", "bucketsFor", "monitorCompleteSummary", "validMonitorSummary", "retainMonitorSummary", "monitorSummary", "monitorViewHasCompleteData", "sameMonitorConfiguration", "selectMonitorView"])
 const declarations = ast.statements.filter((statement) => ts.isFunctionDeclaration(statement)
   ? names.has(statement.name?.text)
   : ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) => names.has(declaration.name.getText(ast))))
@@ -16,7 +16,7 @@ assert.equal(declarations.length, names.size)
 const compiled = ts.transpileModule(declarations.map((statement) => statement.getText(ast)).join("\n"), {
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None },
 }).outputText
-const { snapshotTime, bucketsFor, monitorSummary, monitorViewHasCompleteData, sameMonitorConfiguration, selectMonitorView } = new Function(`${compiled}\nreturn { snapshotTime, bucketsFor, monitorSummary, monitorViewHasCompleteData, sameMonitorConfiguration, selectMonitorView };`)()
+const { snapshotTime, bucketsFor, monitorCompleteSummary, validMonitorSummary, retainMonitorSummary, monitorSummary, monitorViewHasCompleteData, sameMonitorConfiguration, selectMonitorView } = new Function(`${compiled}\nreturn { snapshotTime, bucketsFor, monitorCompleteSummary, validMonitorSummary, retainMonitorSummary, monitorSummary, monitorViewHasCompleteData, sameMonitorConfiguration, selectMonitorView };`)()
 
 function freshView(offset = 0) {
   const now = new Date(Date.UTC(2026, 11, 2, 8, 0) + offset * 1000).toISOString()
@@ -36,21 +36,41 @@ function twoGroupView(offset = 0) {
   return view
 }
 
-const historicalSummary = { coherent: true, availability: 0.9, completeGroupCount: 1, cacheRate: 0.75, cacheGroupCount: 1 }
-const unknownSummary = { coherent: false, availability: null, completeGroupCount: null, cacheRate: null, cacheGroupCount: null }
+const summaryKeys = ["coherent", "hasDisplay", "historical", "updatedAt", "availability", "completeGroupCount", "cacheRate", "cacheGroupCount"]
+function summaryShape(summary) {
+  return Object.fromEntries(summaryKeys.map((key) => [key, summary[key]]))
+}
+const unknownSummary = { coherent: false, hasDisplay: false, historical: false, updatedAt: undefined, availability: null, completeGroupCount: null, cacheRate: null, cacheGroupCount: null }
+function assertSummary(view, expected) {
+  assert.deepEqual(summaryShape(monitorSummary(view, view?.range ?? "90m")), expected)
+}
+const currentSummary = { coherent: true, hasDisplay: true, historical: false, updatedAt: freshView().updated_at, availability: 0.9, completeGroupCount: 1, cacheRate: 0.75, cacheGroupCount: 1 }
+const historicalSummary = { ...currentSummary, coherent: false, historical: true }
+const twoGroupHistoricalSummary = { coherent: false, hasDisplay: true, historical: true, updatedAt: twoGroupView().updated_at, availability: 0.7, completeGroupCount: 2, cacheRate: 0.5, cacheGroupCount: 2 }
+function lastCompleteSummary(view, overrides = {}) {
+  return { ...monitorCompleteSummary(view, view.range), ...overrides }
+}
+function withLastCompleteSummary(view, overrides = {}) {
+  return { ...view, last_complete_summary: lastCompleteSummary(view, overrides) }
+}
 const metricKeys = ["updated_at", "data_complete", "success_count", "failure_count", "cache_rate", "cache_sample_status", "cache_rate_prompt_tokens", "cache_rate_read_tokens", "first_token_ms", "buckets"]
 function measuredGroup(group) {
   return Object.fromEntries(metricKeys.map((key) => [key, group[key]]))
 }
 
-test("coherent historical snapshots retain measured totals independently from freshness", () => {
+test("coherent and stale snapshots report exact summary value and original frame time", () => {
   const view = freshView()
-  assert.deepEqual(monitorSummary({ ...view, stale: true }, "90m"), historicalSummary)
-  assert.deepEqual(monitorSummary({ ...view, refreshing: true }, "90m"), historicalSummary)
-  assert.deepEqual(monitorSummary(view, "90m"), historicalSummary)
+  assert.deepEqual(monitorCompleteSummary(view, "90m"), { station_id: 1, range: "90m", configuration_key: "scope-a", group_ids: [101], updated_at: view.updated_at, group_count: 1, summary: view.summary, availability: 0.9, cache_rate: 0.75, cache_group_count: 1 })
+  assert.deepEqual(summaryShape(monitorSummary({ ...view, stale: true }, "90m")), { ...currentSummary, historical: true })
+  assert.deepEqual(summaryShape(monitorSummary({ ...view, refreshing: true }, "90m")), currentSummary)
+  assert.deepEqual(summaryShape(monitorSummary(view, "90m")), currentSummary)
   assert.equal(monitorViewHasCompleteData(view), true)
-  assert.deepEqual(monitorSummary({ ...view, summary_complete: false }, "90m"), unknownSummary)
-  assert.deepEqual(monitorSummary(null, "90m"), unknownSummary)
+  assertSummary({ ...view, summary_complete: false }, unknownSummary)
+  const partialWithFrame = { ...partialView(), last_complete_summary: lastCompleteSummary(view) }
+  assert.deepEqual(summaryShape(monitorSummary(partialWithFrame, "90m")), { ...historicalSummary, updatedAt: view.updated_at })
+  assertSummary(null, unknownSummary)
+  const malformedFrame = { ...partialWithFrame, last_complete_summary: { ...partialWithFrame.last_complete_summary, group_count: 99 } }
+  assertSummary(malformedFrame, unknownSummary)
 })
 
 test("coherent summary weights only ready cache samples while preserving request arithmetic", () => {
@@ -58,19 +78,21 @@ test("coherent summary weights only ready cache samples while preserving request
   const second = { ...structuredClone(view.groups[0]), external_id: 102, cache_rate: 0.25, cache_rate_prompt_tokens: 600, cache_rate_read_tokens: 150, buckets: [{ total: 200, success_count: 100, data_complete: true }] }
   const noCache = { ...structuredClone(view.groups[0]), external_id: 103, cache_sample_status: "insufficient", cache_rate_prompt_tokens: 1000000000, cache_rate_read_tokens: 1000000000, buckets: [{ total: 0, success_count: 0, data_complete: true }] }
   view.groups.push(second, noCache)
-  assert.deepEqual(monitorSummary(view, "90m"), { coherent: true, availability: 190 / 300, completeGroupCount: 3, cacheRate: 450 / 1000, cacheGroupCount: 2 })
+  assert.deepEqual(summaryShape(monitorSummary(view, "90m")), { coherent: true, hasDisplay: true, historical: false, updatedAt: view.updated_at, availability: 190 / 300, completeGroupCount: 3, cacheRate: 450 / 1000, cacheGroupCount: 2 })
 })
 
-test("partial or mixed-time views never add per-group data into a misleading top-level summary", () => {
+test("partial or mixed-time views never add per-group data unless carrying a valid complete frame", () => {
   const partial = twoGroupView()
   partial.groups[1] = { ...partial.groups[1], data_complete: false, success_count: 1000000, cache_rate_prompt_tokens: 1000000000, cache_rate_read_tokens: 1000000000 }
-  assert.deepEqual(monitorSummary(partial, "90m"), unknownSummary)
+  assertSummary(partial, unknownSummary)
   const mixed = twoGroupView()
   mixed.summary_complete = false
   mixed.groups[0].stale = true
   mixed.groups[1].updated_at = freshView(30).updated_at
   assert.ok(mixed.groups.every((group) => group.data_complete))
-  assert.deepEqual(monitorSummary(mixed, "90m"), unknownSummary)
+  assertSummary(mixed, unknownSummary)
+  const withFrame = { ...mixed, last_complete_summary: lastCompleteSummary(twoGroupView()) }
+  assert.deepEqual(summaryShape(monitorSummary(withFrame, "90m")), { ...twoGroupHistoricalSummary, updatedAt: twoGroupView().updated_at }, "historical aggregates are sourced only from the same-frame summary, never recomputed from mixed group timestamps")
 })
 
 test("cold metadata remains available with unknown summary and no invented sample time", () => {
@@ -80,15 +102,16 @@ test("cold metadata remains available with unknown summary and no invented sampl
   const cold = { ...partialView(), updated_at: "0001-01-01T00:00:00Z" }
   cold.groups = cold.groups.map((group) => ({ ...group, updated_at: cold.updated_at, buckets: [] }))
   assert.strictEqual(selectMonitorView(null, cold), cold, "first-entry metadata produces unknown cards instead of discarding the groups")
-  assert.deepEqual(monitorSummary(cold, "90m"), unknownSummary)
+  assert.deepEqual(summaryShape(monitorSummary(cold, "90m")), unknownSummary)
   const buckets = bucketsFor(cold.groups[0], "90m")
   assert.equal(buckets.length, 18)
   assert.ok(buckets.every((bucket) => bucket.data_complete === false && bucket.total === 0))
   assert.ok(new Date(buckets[0].start_at).getUTCFullYear() > 1970)
 })
 
-test("repeated partial replies preserve each measured group and its original sample time", () => {
+test("repeated partial replies preserve measured groups and synthesize the same-scope last complete summary", () => {
   const original = freshView()
+  const expectedSummary = lastCompleteSummary(original)
   let selected = original
   for (let offset = 1; offset <= 5; offset++) {
     selected = selectMonitorView(selected, partialView(offset))
@@ -98,7 +121,8 @@ test("repeated partial replies preserve each measured group and its original sam
     assert.equal(selected.stale, true)
     assert.equal(selected.summary_complete, false)
     assert.equal(selected.refreshing, true)
-    assert.deepEqual(monitorSummary(selected, "90m"), unknownSummary)
+    assert.deepEqual(selected.last_complete_summary, expectedSummary, "partial responses preserve the full coherent frame rather than recomputing from mixed group timestamps")
+    assert.deepEqual(summaryShape(monitorSummary(selected, "90m")), { ...historicalSummary, updatedAt: original.updated_at })
   }
   assert.equal(original.groups[0].stale, undefined, "selection does not mutate its input")
 })
@@ -121,10 +145,11 @@ test("same private scope retains each completed group while accepting display me
     assert.equal(group.stale, true)
   }
   assert.equal(selected.station_name, "改名站")
-  assert.deepEqual(monitorSummary(selected, "90m"), unknownSummary)
+  assert.deepEqual(summaryShape(monitorSummary(selected, "90m")), { ...twoGroupHistoricalSummary, updatedAt: original.updated_at })
+  assert.deepEqual(selected.last_complete_summary, lastCompleteSummary(original))
 })
 
-test("mixed group replacement advances only the completed group and suppresses cross-time summary", () => {
+test("mixed group replacement advances only the completed group while retaining the exact prior summary frame", () => {
   const original = twoGroupView()
   const next = twoGroupView(30)
   next.summary_complete = false
@@ -138,7 +163,8 @@ test("mixed group replacement advances only the completed group and suppresses c
   assert.equal(selected.groups[1].updated_at, next.updated_at)
   assert.notEqual(selected.groups[0].updated_at, selected.groups[1].updated_at)
   assert.equal(selected.summary_complete, false)
-  assert.deepEqual(monitorSummary(selected, "90m"), unknownSummary)
+  assert.deepEqual(selected.last_complete_summary, lastCompleteSummary(original))
+  assert.deepEqual(summaryShape(monitorSummary(selected, "90m")), { ...twoGroupHistoricalSummary, updatedAt: original.updated_at })
 })
 
 test("failed-request history survives cold replies without changing original group metrics or time", () => {
@@ -146,12 +172,27 @@ test("failed-request history survives cold replies without changing original gro
   original.groups = original.groups.map((group) => ({ ...group, stale: true }))
   const cold = { ...partialView(), updated_at: "0001-01-01T00:00:00Z", refreshing: false }
   cold.groups = cold.groups.map((group) => ({ ...group, updated_at: cold.updated_at }))
-  const selected = selectMonitorView(selectMonitorView(original, partialView()), cold)
+  const originalWithFrame = withLastCompleteSummary(original)
+  const selected = selectMonitorView(selectMonitorView(originalWithFrame, partialView()), cold)
   assert.equal(selected.updated_at, original.updated_at)
   assert.deepEqual(selected.groups, original.groups)
   assert.equal(selected.refreshing, false)
   assert.equal(selected.summary_complete, false)
-  assert.deepEqual(monitorSummary(selected, "90m"), unknownSummary)
+  assert.deepEqual(selected.last_complete_summary, originalWithFrame.last_complete_summary)
+  assert.deepEqual(summaryShape(monitorSummary(selected, "90m")), { ...historicalSummary, updatedAt: original.updated_at })
+})
+
+test("cold reopen immediately displays an API-provided last complete summary without requiring old group data", () => {
+  const cached = withLastCompleteSummary(freshView())
+  const coldAPI = partialView(8)
+  coldAPI.updated_at = "0001-01-01T00:00:00Z"
+  coldAPI.groups = coldAPI.groups.map((group) => ({ ...group, updated_at: coldAPI.updated_at, buckets: [] }))
+  coldAPI.last_complete_summary = structuredClone(cached.last_complete_summary)
+  const selected = selectMonitorView(null, coldAPI)
+  assert.strictEqual(selected, coldAPI)
+  assert.equal(selected.groups[0].data_complete, false)
+  assert.deepEqual(summaryShape(monitorSummary(selected, "90m")), { ...historicalSummary, updatedAt: cached.updated_at })
+  assert.equal(validMonitorSummary(coldAPI, coldAPI.last_complete_summary), true)
 })
 
 test("saved stale data renders on initial entry and incomplete work preserves its per-group sample", () => {
@@ -164,26 +205,36 @@ test("saved stale data renders on initial entry and incomplete work preserves it
   assert.equal(selected.summary_complete, false)
 })
 
-test("a newer complete response replaces historical groups and restores a coherent summary", () => {
-  const original = selectMonitorView(freshView(), partialView())
+test("a newer complete response replaces the historical frame and exposes its new timestamp and values", () => {
+  const first = withLastCompleteSummary(freshView())
+  const original = selectMonitorView(first, partialView())
   const next = { ...freshView(5), refreshing: true }
   next.groups[0].success_count = 80
   next.groups[0].buckets[0].success_count = 80
-  assert.strictEqual(selectMonitorView(original, next), next)
-  assert.deepEqual(monitorSummary(next, "90m"), { ...historicalSummary, availability: 0.8 })
+  const selected = selectMonitorView(original, next)
+  assert.strictEqual(selected, next)
+  assert.deepEqual(summaryShape(monitorSummary(selected, "90m")), { ...currentSummary, updatedAt: next.updated_at, availability: 0.8 })
+  assert.deepEqual(monitorCompleteSummary(selected, "90m").updated_at, next.updated_at)
 })
 
 test("older complete and partial replies cannot roll back each group's completion timestamp", () => {
-  const original = freshView(5)
-  for (const next of [freshView(1), { ...freshView(2), stale: true }, partialView(3)]) {
+  const original = withLastCompleteSummary(freshView(5))
+  for (const next of [freshView(1), { ...freshView(2), stale: true }]) {
     const selected = selectMonitorView(original, next)
     assert.equal(selected.updated_at, original.updated_at)
     assert.deepEqual(measuredGroup(selected.groups[0]), measuredGroup(original.groups[0]))
+    assert.deepEqual(selected.last_complete_summary, original.last_complete_summary, "older replies cannot roll back the previous coherent top-level frame")
+    assert.deepEqual(summaryShape(monitorSummary(selected, "90m")), { ...currentSummary, updatedAt: original.updated_at }, "an older rejected reply does not turn a still-current complete frame into historical data")
   }
+  const olderPartial = selectMonitorView(original, partialView(3))
+  assert.equal(olderPartial.updated_at, original.updated_at)
+  assert.deepEqual(measuredGroup(olderPartial.groups[0]), measuredGroup(original.groups[0]))
+  assert.deepEqual(olderPartial.last_complete_summary, original.last_complete_summary, "older partial replies cannot roll back the previous coherent top-level frame")
+  assert.deepEqual(summaryShape(monitorSummary(olderPartial, "90m")), { ...historicalSummary, updatedAt: original.updated_at })
 })
 
 test("station, range, private source or credential scope and monitored group-set changes never borrow history", () => {
-  const original = freshView()
+  const original = withLastCompleteSummary(freshView())
   const variants = [
     { ...partialView(), station_id: 2 },
     { ...partialView(), range: "24h" },
@@ -198,19 +249,22 @@ test("station, range, private source or credential scope and monitored group-set
   addedGroup.groups.push({ ...addedGroup.groups[0], external_id: 102 })
   variants.push(addedGroup)
   for (const next of variants) {
+    next.last_complete_summary = structuredClone(original.last_complete_summary)
     assert.equal(sameMonitorConfiguration(original, next), false)
     assert.strictEqual(selectMonitorView(original, next), next)
-    assert.deepEqual(monitorSummary(next, next.range), unknownSummary)
+    assert.deepEqual(summaryShape(monitorSummary(next, next.range)), unknownSummary, "summary from another station/range/source/credential/group set is not accepted as current-scope history")
   }
   const coldNewSource = { ...partialView(), configuration_key: "changed-source-scope", updated_at: "0001-01-01T00:00:00Z" }
+  coldNewSource.last_complete_summary = structuredClone(original.last_complete_summary)
   assert.strictEqual(selectMonitorView(original, coldNewSource), coldNewSource)
   assert.equal(coldNewSource.groups[0].data_complete, false)
+  assertSummary(coldNewSource, unknownSummary)
 })
 
 test("authoritative empty monitored sets clear prior cards and produce an empty coherent summary", () => {
   const empty = { ...freshView(1), groups: [], configuration_key: "empty-scope" }
   assert.strictEqual(selectMonitorView(freshView(), empty), empty)
-  assert.deepEqual(monitorSummary(empty, "90m"), { coherent: true, availability: null, completeGroupCount: 0, cacheRate: null, cacheGroupCount: 0 })
+  assert.deepEqual(summaryShape(monitorSummary(empty, "90m")), { coherent: true, hasDisplay: true, historical: false, updatedAt: empty.updated_at, availability: null, completeGroupCount: 0, cacheRate: null, cacheGroupCount: 0 })
   const newerEmpty = { ...empty, updated_at: freshView(2).updated_at }
   assert.strictEqual(selectMonitorView(empty, newerEmpty), newerEmpty)
 })

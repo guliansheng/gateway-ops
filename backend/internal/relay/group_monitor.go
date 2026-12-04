@@ -32,8 +32,26 @@ type PublicGroupMonitor struct {
 	// SummaryComplete is false for mixed-time per-group historical fallback;
 	// counts are then intentionally unknown instead of a fabricated aggregate.
 	SummaryComplete bool `json:"summary_complete"`
-	Stale           bool `json:"stale,omitempty"`
-	Refreshing      bool `json:"refreshing"`
+	// A mixed per-group projection may retain a separately completed station
+	// summary. Its original timestamp never becomes current collection coverage.
+	LastCompleteSummary *PublicGroupMonitorLastCompleteSummary `json:"last_complete_summary,omitempty"`
+	Stale               bool                                   `json:"stale,omitempty"`
+	Refreshing          bool                                   `json:"refreshing"`
+}
+
+// PublicGroupMonitorLastCompleteSummary contains only aggregate public metrics
+// from one completed station frame, never raw logs or private event watermarks.
+type PublicGroupMonitorLastCompleteSummary struct {
+	StationID        uint                      `json:"station_id"`
+	Range            string                    `json:"range"`
+	ConfigurationKey string                    `json:"configuration_key"`
+	GroupIDs         []int64                   `json:"group_ids"`
+	UpdatedAt        time.Time                 `json:"updated_at"`
+	GroupCount       int                       `json:"group_count"`
+	Summary          PublicGroupMonitorSummary `json:"summary"`
+	Availability     *float64                  `json:"availability"`
+	CacheRate        *float64                  `json:"cache_rate"`
+	CacheGroupCount  int                       `json:"cache_group_count"`
 }
 
 type PublicGroupMonitorSummary struct {
@@ -467,6 +485,7 @@ func (s *Service) cachedPublicMonitorForLoad(cacheKey string, revision uint64, s
 }
 
 func clonePublicGroupMonitor(view PublicGroupMonitor) PublicGroupMonitor {
+	view.LastCompleteSummary = clonePublicMonitorSummary(view.LastCompleteSummary)
 	if view.Groups != nil {
 		groups := make([]PublicGroupMonitorGroup, len(view.Groups))
 		copy(groups, view.Groups)

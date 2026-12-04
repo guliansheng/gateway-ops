@@ -7,7 +7,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { GroupDegradationStatus } from "@/components/monitor/group-degradation-settings"
 import { PlatformBadge } from "@/components/relay/platform-badge"
 import { apiFetch } from "@/lib/api"
-import type { PublicGroupMonitorBucket, PublicGroupMonitorGroup, PublicGroupMonitorStatus, PublicGroupMonitorView } from "@/lib/api-types"
+import type { PublicGroupMonitorBucket, PublicGroupMonitorGroup, PublicGroupMonitorLastCompleteSummary, PublicGroupMonitorStatus, PublicGroupMonitorView } from "@/lib/api-types"
 import { cn } from "@/lib/utils"
 import { PublicPageHeader, PublicPageTabs } from "@/components/public/public-page-header"
 import { availabilityBand, availabilityBands, availabilityBar } from "@/lib/group-monitor"
@@ -150,6 +150,62 @@ function sameMonitorConfiguration(left: PublicGroupMonitorView, right: PublicGro
   })
 }
 
+function monitorCompleteSummary(view: PublicGroupMonitorView, range: MonitorRange): PublicGroupMonitorLastCompleteSummary | null {
+  const updatedAt = snapshotTime(view.updated_at)
+  if (!updatedAt || !monitorViewHasCompleteData(view)) return null
+  let total = 0, success = 0, cachePromptTokens = 0, cacheReadTokens = 0, cacheGroupCount = 0
+  for (const group of view.groups) {
+    for (const bucket of bucketsFor(group, range)) {
+      if (!bucket.data_complete || !Number.isFinite(bucket.total) || !Number.isFinite(bucket.success_count) || bucket.total < 0 || bucket.success_count < 0 || bucket.success_count > bucket.total) return null
+      total += bucket.total
+      success += bucket.success_count
+    }
+    if (group.cache_sample_status === "ready") {
+      if (!Number.isFinite(group.cache_rate_prompt_tokens) || !Number.isFinite(group.cache_rate_read_tokens) || group.cache_rate_prompt_tokens < 0 || group.cache_rate_read_tokens < 0 || group.cache_rate_read_tokens > group.cache_rate_prompt_tokens) return null
+      cacheGroupCount++
+      cachePromptTokens += group.cache_rate_prompt_tokens
+      cacheReadTokens += group.cache_rate_read_tokens
+    }
+  }
+  const counts = { total: view.groups.length, available: 0, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: 0 }
+  for (const group of view.groups) {
+    switch (group.status) {
+      case "available": counts.available++; break
+      case "degraded": counts.degraded++; break
+      case "unavailable": counts.unavailable++; break
+      case "idle": counts.idle++; break
+      case "disabled": counts.disabled++; break
+      default: counts.unknown++
+    }
+  }
+  return { station_id: view.station_id, range: view.range, configuration_key: view.configuration_key, group_ids: view.groups.map((group) => group.external_id), updated_at: updatedAt, group_count: view.groups.length, summary: counts, availability: total > 0 ? success / total : null, cache_rate: cachePromptTokens > 0 ? cacheReadTokens / cachePromptTokens : null, cache_group_count: cacheGroupCount }
+}
+
+function validMonitorSummary(view: PublicGroupMonitorView, summary: PublicGroupMonitorLastCompleteSummary | null | undefined): summary is PublicGroupMonitorLastCompleteSummary {
+  const at = snapshotTime(summary?.updated_at)
+  const viewAt = snapshotTime(view.updated_at)
+  if (!summary || !at || Date.parse(at) > Date.now() || (viewAt && Date.parse(at) > Date.parse(viewAt)) || summary.station_id !== view.station_id || summary.range !== view.range || summary.configuration_key !== view.configuration_key || summary.group_count !== view.groups.length || !Array.isArray(summary.group_ids) || summary.group_ids.length !== view.groups.length || !Number.isInteger(summary.cache_group_count) || summary.cache_group_count < 0 || summary.cache_group_count > summary.group_count) return false
+  const ids = new Set(summary.group_ids)
+  if (ids.size !== summary.group_ids.length || view.groups.some((group) => !ids.delete(group.external_id)) || ids.size !== 0) return false
+  const counts = summary.summary
+  if (!counts || counts.total !== summary.group_count || ![counts.available, counts.degraded, counts.unavailable, counts.idle, counts.disabled, counts.unknown].every((value) => Number.isInteger(value) && value >= 0) || counts.available + counts.degraded + counts.unavailable + counts.idle + counts.disabled + counts.unknown !== counts.total) return false
+  return [summary.availability, summary.cache_rate].every((value) => value === null || (Number.isFinite(value) && value >= 0 && value <= 1))
+}
+
+function retainMonitorSummary(view: PublicGroupMonitorView, previous: PublicGroupMonitorView, range: MonitorRange = view.range): PublicGroupMonitorView {
+  if (monitorViewHasCompleteData(view)) {
+    if (!view.last_complete_summary) return view
+    const { last_complete_summary: _history, ...complete } = view
+    return complete
+  }
+  if (!sameMonitorConfiguration(view, previous)) return view
+  const current = validMonitorSummary(view, view.last_complete_summary) ? view.last_complete_summary : undefined
+  const candidate = monitorCompleteSummary(previous, range) ?? (validMonitorSummary(previous, previous.last_complete_summary) ? previous.last_complete_summary : undefined)
+  const selected = candidate && validMonitorSummary(view, candidate) && (!current || Date.parse(candidate.updated_at) > Date.parse(current.updated_at)) ? candidate : current
+  if (!selected) return view
+  return { ...view, last_complete_summary: { ...selected, group_ids: [...selected.group_ids], summary: { ...selected.summary } } }
+}
+
 function selectMonitorView(previous: PublicGroupMonitorView | null, next: PublicGroupMonitorView): PublicGroupMonitorView | null {
   if (!previous || !sameMonitorConfiguration(previous, next)) return next
   const previousTime = snapshotTime(previous.updated_at)
@@ -167,25 +223,15 @@ function selectMonitorView(previous: PublicGroupMonitorView | null, next: Public
     retained = true
     return { ...old, name: group.name, description: group.description, platform: group.platform, group_status: group.group_status, rate_multiplier: group.rate_multiplier, enabled: group.enabled, stale: true }
   })
-  if (!retained) return next
-  return { ...next, groups, stale: true, summary_complete: false, updated_at: previousTime ?? next.updated_at }
+  const view = retained ? { ...next, groups, stale: true, summary_complete: false, updated_at: previousTime ?? next.updated_at } : next
+  return retainMonitorSummary(view, previous)
 }
 
 function monitorSummary(data: PublicGroupMonitorView | null, range: MonitorRange) {
   const coherent = !!data && monitorViewHasCompleteData(data)
-  if (!coherent) return { coherent: false, availability: null, completeGroupCount: null, cacheRate: null, cacheGroupCount: null }
-  let total = 0, success = 0, cachePromptTokens = 0, cacheReadTokens = 0, cacheGroupCount = 0
-  for (const group of data.groups) {
-    const buckets = bucketsFor(group, range)
-    total += buckets.reduce((sum, bucket) => sum + bucket.total, 0)
-    success += buckets.reduce((sum, bucket) => sum + bucket.success_count, 0)
-    if (group.cache_sample_status === "ready") {
-      cacheGroupCount++
-      cachePromptTokens += group.cache_rate_prompt_tokens
-      cacheReadTokens += group.cache_rate_read_tokens
-    }
-  }
-  return { coherent: true, availability: total ? success / total : null, completeGroupCount: data.groups.length, cacheRate: cachePromptTokens > 0 ? cacheReadTokens / cachePromptTokens : null, cacheGroupCount }
+  const frame = data ? (monitorCompleteSummary(data, range) ?? (validMonitorSummary(data, data.last_complete_summary) ? data.last_complete_summary : null)) : null
+  if (!frame) return { coherent: false, hasDisplay: false, historical: false, updatedAt: undefined, availability: null, completeGroupCount: null, cacheRate: null, cacheGroupCount: null }
+  return { coherent, hasDisplay: true, historical: !coherent || data?.stale === true, updatedAt: frame.updated_at, availability: frame.availability, completeGroupCount: frame.group_count, cacheRate: frame.cache_rate, cacheGroupCount: frame.cache_group_count }
 }
 
 function StationMonitor({ stationID }: { stationID: number }) {
@@ -244,8 +290,6 @@ function StationMonitor({ stationID }: { stationID: number }) {
   useEffect(() => { document.title = "渠道状态 · 分组监控" }, [])
 
   const view = data?.station_id === stationID && data.range === range ? data : null
-  const updatedAt = snapshotTime(view?.updated_at)
-  const historical = view?.stale === true && view?.summary_complete !== false
   const platforms = useMemo(() => {
     const groups = new Map<string, PublicGroupMonitorGroup[]>()
     for (const group of view?.groups ?? []) {
@@ -255,11 +299,13 @@ function StationMonitor({ stationID }: { stationID: number }) {
     return [...groups.entries()]
   }, [view?.groups])
   const summary = useMemo(() => monitorSummary(view, range), [view, range])
+  const updatedAt = summary.hasDisplay ? summary.updatedAt : snapshotTime(view?.updated_at)
+  const historical = summary.historical
 
   return <main data-public-page className="min-h-screen min-w-0 bg-transparent text-foreground"><div className="w-full min-w-0">
     <PublicPageHeader icon={Activity} title="渠道状态" description="分组可用率、缓存率与首 Token 响应趋势" updatedAt={updatedAt} unknownUpdatedAt="—" silentRefresh refreshing={refreshing} refreshIn={refreshSeconds} refreshLabel="刷新监控" onRefresh={() => void polling.current?.refresh(true)}
       controls={<PublicPageTabs items={monitorRanges.map((value) => ({ value, label: rangeConfig[value].label }))} value={range} label="监控时间范围" onValueChange={(value) => { if (value !== range) setRange(value as MonitorRange) }} />}
-      metadata={<><span>{view ? `${view.groups.length} 组` : "— 组"} · {summary.coherent ? `${historical ? "上次完整分组" : "完整分组"} ${summary.completeGroupCount}/${view?.groups.length}` : "汇总 —"}</span><span>{historical ? "上次可用率" : "可用率"} {percent(summary.availability)}</span><span>{historical ? "上次缓存率" : "缓存率"} {percent(summary.cacheRate)} · {historical ? "上次有效组" : "有效组"} {summary.cacheGroupCount ?? "—"}/{view?.groups.length ?? "—"}（按有效样本 Token 加权）</span></>}
+      metadata={<><span>{view ? `${view.groups.length} 组` : "— 组"} · {summary.hasDisplay ? `${historical ? "上次完整分组" : "完整分组"} ${summary.completeGroupCount}/${view?.groups.length}` : "汇总 —"}</span><span>{historical ? "上次可用率" : "可用率"} {percent(summary.availability)}</span><span>{historical ? "上次缓存率" : "缓存率"} {percent(summary.cacheRate)} · {historical ? "上次有效组" : "有效组"} {summary.cacheGroupCount ?? "—"}/{view?.groups.length ?? "—"}（按有效样本 Token 加权）</span></>}
     />
     <div className="mb-3 flex flex-wrap items-center justify-between gap-3 text-[11px] text-muted-foreground"><p>{rangeConfig[range].description}，数据来自已有调用日志，不主动探测。柱形越高代表可用率越高；无有效样本时不参与颜色分级。</p><div className="flex flex-wrap gap-3" aria-label="可用率分级图例">{availabilityBands.map((band) => <span key={band.minimum} className="flex items-end gap-1"><i aria-hidden="true" className={cn("w-2 rounded-sm", band.shape)} />{band.label}</span>)}<span className="flex items-end gap-1"><i aria-hidden="true" className="mb-0.5 h-[3px] w-2 rounded-sm bg-zinc-300" />无请求或未知</span></div></div>
     {view?.groups.length === 0 ? <p className="rounded-lg border border-dashed border-border px-5 py-16 text-center text-sm text-muted-foreground">当前没有开启监控的分组</p> : <div className="space-y-7">{platforms.map(([platform, groups]) => <section key={platform} aria-label={`${platform}分组`} className="@container"><div className="mb-3 flex items-center gap-2"><PlatformBadge platform={platform} /><span className="text-xs text-muted-foreground">{groups.length}</span></div><div data-public-monitor-grid className="public-monitor-grid grid grid-cols-1 items-stretch gap-4 @[384px]:grid-cols-2 @[1100px]:grid-cols-3">{groups.map((group) => <MonitorCard key={group.external_id} group={group} range={range} stationID={stationID} stale={group.stale === true || (view?.stale === true && view.summary_complete !== false)} />)}</div></section>)}</div>}
