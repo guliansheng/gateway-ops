@@ -152,6 +152,7 @@ func main() {
 		log.Warn("reconcile automatic channel account links failed", "err", err)
 	}
 	relaySvc.EnablePublicMonitorSnapshotPersistence()
+	relaySvc.EnablePublicPricingSnapshotPersistence()
 	monitorSvc := monitor.NewService(channels, rates, monLogs, channelSvc, dispatcher, relaySvc, log)
 
 	channelStats := channelstats.New(channels, rates, operations, relaySvc, dispatcher, log)

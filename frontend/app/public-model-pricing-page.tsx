@@ -25,10 +25,9 @@ import { apiFetch } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
 import type { PublicModelPricingItem, PublicModelPricingView, PublicPricingGroup } from "@/lib/api-types"
 import { effectivePricingLabel, formatModelPrice, pricingColumns, pricingKind, pricingReferences, pricingValue, publicPricingGroups, publicPricingItems, referenceLabel, type PricingColumn, type PricingKind } from "@/lib/model-pricing"
+import { PublicMonitorPolling } from "@/lib/public-monitor-polling"
+import { historicalPublicPricingView, publicPricingSnapshotTime, readPublicPricingCache, selectPublicPricingView, validPublicPricingView, writePublicPricingCache } from "@/lib/public-pricing-snapshot"
 import { cn } from "@/lib/utils"
-
-const cacheVersion = 8
-const refreshMS = 10 * 60 * 1000
 const companyOrder = ["OpenAI", "Anthropic", "Google", "xAI", "DeepSeek", "阿里云", "智谱 AI", "月之暗面", "MiniMax", "腾讯"]
 const kindLabels: Record<PricingKind, string> = { token: "按量付费", request: "按次付费" }
 const companyIcons: Record<string, string> = { openai: openAIIcon, anthropic: anthropicIcon, google: googleIcon, xai: xAIIcon, deepseek: deepSeekIcon, 阿里云: qwenIcon, "智谱 ai": zhipuIcon, 月之暗面: moonshotIcon, minimax: miniMaxIcon, 腾讯: tencentIcon, 阶跃星辰: stepFunIcon, 小米: xiaomiIcon }
@@ -42,12 +41,8 @@ function compareCompanies(left: string, right: string) {
   return rank(left) - rank(right) || left.localeCompare(right, "zh-CN")
 }
 
-function cacheKey(stationID: number) { return `gatewayops:model-pricing:v${cacheVersion}:${stationID}` }
 function readCache(stationID: number): PublicModelPricingView | null {
-  try {
-    const cached = JSON.parse(window.localStorage.getItem(cacheKey(stationID)) || "null") as { at: number; data: PublicModelPricingView } | null
-    return cached?.data?.station_id === stationID && Array.isArray(cached.data.items) && Array.isArray(cached.data.public_groups) && Date.now() - cached.at < (cached.data.warnings?.length ? 30_000 : refreshMS) ? cached.data : null
-  } catch { return null }
+  try { return readPublicPricingCache(stationID, window.localStorage) } catch { return null }
 }
 
 function CompanyLogo({ company }: { company: string }) {
@@ -95,29 +90,52 @@ function PricingContent({ stationID }: { stationID: number }) {
   const [selectedGroup, setSelectedGroup] = useState("all")
   const [selectedCompany, setSelectedCompany] = useState("all")
   const [selectedKind, setSelectedKind] = useState<PricingKind | "all">("all")
+  const dataRef = useRef(data)
   const controller = useRef<AbortController | null>(null)
+  const requestTimeoutTimer = useRef<number | null>(null)
+  const polling = useRef<PublicMonitorPolling | null>(null)
+  const setPricingData = useCallback((next: PublicModelPricingView | null) => { dataRef.current = next; setData(next) }, [])
 
-  const load = useCallback(async () => {
-    controller.current?.abort()
+  const load = useCallback(async (manual = false) => {
+    if (controller.current && !controller.current.signal.aborted) return
     const abort = new AbortController()
     controller.current = abort
     setRefreshing(true)
+    let timedOut = false
+    const timeout = window.setTimeout(() => { timedOut = true; abort.abort() }, 15000)
+    requestTimeoutTimer.current = timeout
     try {
       const next = await apiFetch<PublicModelPricingView>(`/public/relay-stations/${stationID}/model-pricing`, { skipAuthErrorHandler: true, signal: abort.signal })
-      if (abort.signal.aborted) return
-      setData(next); setError("")
-      try { window.localStorage.setItem(cacheKey(stationID), JSON.stringify({ at: Date.now(), data: next })) } catch { /* persistence is optional */ }
+      if (abort.signal.aborted || controller.current !== abort) return
+      if (!validPublicPricingView(next, stationID)) throw new Error("模型价格响应范围不一致")
+      const selected = selectPublicPricingView(dataRef.current, next)
+      setPricingData(selected)
+      setError("")
+      try { writePublicPricingCache(selected, window.localStorage) } catch { /* persistence is optional */ }
     } catch (requestError) {
-      if (!abort.signal.aborted) setError(requestError instanceof Error ? requestError.message : "价格读取失败")
+      if (controller.current !== abort || (abort.signal.aborted && !timedOut)) return
+      const current = dataRef.current
+      if (current) setPricingData(historicalPublicPricingView(current))
+      if (manual) setError(timedOut ? "价格读取超时" : requestError instanceof Error ? requestError.message : "价格读取失败")
     } finally {
-      if (!abort.signal.aborted) { setLoading(false); setRefreshing(false) }
+      window.clearTimeout(timeout)
+      if (requestTimeoutTimer.current === timeout) requestTimeoutTimer.current = null
+      if (controller.current === abort) { controller.current = null; setLoading(false); setRefreshing(false) }
     }
-  }, [stationID])
+  }, [setPricingData, stationID])
 
   useEffect(() => {
-    void load()
-    const timer = window.setInterval(() => { if (!document.hidden) void load() }, refreshMS)
-    return () => { controller.current?.abort(); window.clearInterval(timer) }
+    const currentPolling = new PublicMonitorPolling(load)
+    polling.current = currentPolling
+    currentPolling.start()
+    return () => {
+      currentPolling.stop()
+      if (polling.current === currentPolling) polling.current = null
+      controller.current?.abort()
+      controller.current = null
+      if (requestTimeoutTimer.current !== null) window.clearTimeout(requestTimeoutTimer.current)
+      requestTimeoutTimer.current = null
+    }
   }, [load])
   useEffect(() => { document.title = "模型价格" }, [])
 
@@ -159,7 +177,7 @@ function PricingContent({ stationID }: { stationID: number }) {
   const currency = data?.currency ?? "USD"
 
   return <main data-public-page className="min-h-screen min-w-0 bg-transparent text-[#29415f]"><div className="w-full min-w-0">
-    <PublicPageHeader icon={BadgeDollarSign} title="模型价格" description={`${totalModels} 个模型 · ${groups.length} 个分组 · ${currency === "USD" ? "美元" : "人民币"}计价`} updatedAt={data?.updated_at} refreshing={refreshing} refreshLabel="刷新模型价格" onRefresh={() => void load()} />
+    <PublicPageHeader icon={BadgeDollarSign} title="模型价格" description={`${totalModels} 个模型 · ${groups.length} 个分组 · ${currency === "USD" ? "美元" : "人民币"}计价`} updatedAt={publicPricingSnapshotTime(data?.updated_at)} unknownUpdatedAt="—" silentRefresh refreshing={refreshing} refreshLabel="刷新模型价格" onRefresh={() => void polling.current?.refresh(true)} />
     <div className="grid items-start gap-4 2xl:grid-cols-[220px_minmax(0,1fr)]">
 		<aside className="sticky top-5 hidden max-h-[calc(100dvh-2.5rem)] overflow-y-auto rounded-lg border border-[#dbe4f2] bg-[#f8faff] p-3 2xl:block" aria-label="价格筛选">
 			<div className="mb-5 flex items-center justify-between"><h2 className="text-sm font-bold">筛选</h2><button type="button" className="text-xs text-[#0f9488] hover:underline" onClick={reset}>重置</button></div>
@@ -171,8 +189,7 @@ function PricingContent({ stationID }: { stationID: number }) {
 		<section className="min-w-0" aria-label="模型价格目录">
 			<div className="mb-3 rounded-lg border border-[#dbe4f2] bg-white p-3 2xl:hidden"><div className="mb-2 flex gap-2"><Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索模型、厂商或分组" aria-label="搜索模型" /><Button variant="outline" size="icon" disabled={!hasFilter} onClick={reset} aria-label="清除筛选"><X className="size-4" /></Button></div><div className="grid gap-2 sm:grid-cols-3"><select aria-label="筛选计费方式" value={selectedKind} onChange={(event) => setSelectedKind(event.target.value as PricingKind | "all")} className="h-10 rounded-md border border-[#dbe4f2] bg-white px-2 text-xs"><option value="all">全部计费方式</option>{Object.entries(kindLabels).map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select><select aria-label="筛选公开分组" value={selectedGroup} onChange={(event) => setSelectedGroup(event.target.value)} className="h-10 rounded-md border border-[#dbe4f2] bg-white px-2 text-xs"><option value="all">全部公开分组</option>{groups.map((group) => <option value={group.name} key={group.name}>{group.name}</option>)}</select><select aria-label="筛选模型厂商" value={selectedCompany} onChange={(event) => setSelectedCompany(event.target.value)} className="h-10 rounded-md border border-[#dbe4f2] bg-white px-2 text-xs"><option value="all">全部厂商</option>{companies.map((company) => <option key={company}>{company}</option>)}</select></div></div>
 			<div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs"><p className="font-semibold">{hasFilter ? `筛选结果 · ${uniqueCount(filtered)} 个模型` : "全部公开价格"}</p><span className="text-[11px] text-[#8292ad]">空白为未提供，0 为免费</span></div><div className="mb-4 rounded-lg border border-[#e1e6f2] bg-[#f8faff] px-4 py-3 text-[11px] leading-5 text-[#72849f]">原价优先读取对应渠道管理保存的模型定价，缺失字段再使用系统基价 / 官方目录；按量分组价使用渠道基价 × 分组倍率。按次仅展示分组独立生图的 1K / 2K / 4K 价格，不乘倍率、不展示原价。Token 价格按百万 Token 展示，未做汇率换算。阶梯、时段和 Fast / Flex 规则见模型详情。</div>
-			{data?.warnings?.length ? <div role="alert" className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-800"><p className="font-semibold">部分分组价格暂未读取完整</p>{data.warnings.map((warning, index) => <p key={index}>{warning}</p>)}</div> : null}
-			{error ? <div role="alert" className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"><span>{error}{data ? "，当前显示上次数据。" : ""}</span><Button type="button" variant="outline" size="sm" onClick={() => void load()}>重试</Button></div> : null}
+			{error ? <div role="alert" className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"><span>{error}{publicPricingSnapshotTime(data?.updated_at) ? "，当前显示上次数据。" : ""}</span><Button type="button" variant="outline" size="sm" onClick={() => void polling.current?.refresh(true)}>重试</Button></div> : null}
 			{loading && !data ? <div className="space-y-3">{Array.from({ length: 4 }, (_, index) => <div key={index} className="rounded-lg border border-[#dbe4f2] bg-white p-5"><Skeleton className="h-5 w-44" /><Skeleton className="mt-4 h-28 w-full" /></div>)}</div> : grouped.length ? <div className="space-y-5">{grouped.map(([company, entries]) => <section key={company} className="overflow-hidden rounded-lg border border-[#d6e0ee] bg-white"><header className="flex items-center gap-2.5 border-b border-[#d5e6e5] border-l-[3px] border-l-teal-500 bg-[#eef9f6] px-4 py-3"><CompanyLogo company={company} /><span className="text-[10px] font-semibold text-[#8199a6]">厂商</span><h2 className="text-sm font-bold text-[#1b6764]">{company}</h2><Counter value={uniqueCount(entries)} /></header>{entries.map((entry) => <ModelMatrix key={entry.key} entry={entry} groups={visibleGroups} currency={currency} toneByGroup={toneByGroup} columns={columnsByKind[entry.kind]} />)}</section>)}</div> : <div className="rounded-lg border border-dashed border-[#cbd7e8] bg-white px-5 py-16 text-center"><Database className="mx-auto size-7 text-[#9aa8be]" /><h2 className="mt-3 text-base font-semibold">{hasFilter ? "没有匹配的模型" : "暂无公开模型"}</h2><p className="mt-2 text-xs text-[#8292ad]">{hasFilter ? "调整搜索词或筛选条件后重试。" : "当前没有公开且可用的模型，请稍后刷新。"}</p>{hasFilter ? <Button type="button" variant="outline" size="sm" className="mt-4" onClick={reset}>清除筛选</Button> : null}</div>}
 		</section>
     </div>

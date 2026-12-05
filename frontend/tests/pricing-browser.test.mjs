@@ -11,7 +11,7 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE_PATH
   ? pathToFileURL(process.env.PLAYWRIGHT_MODULE_PATH).href
   : pathToFileURL(requireProject.resolve("playwright")).href)
 const port = Number(process.env.PUBLIC_PAGES_TEST_PORT || 3039)
-const server = await createServer({ root, configFile: `${root}/vite.config.ts`, server: { host: "127.0.0.1", port, strictPort: true } })
+const server = await createServer({ root, configFile: `${root}/vite.config.ts`, server: { host: "127.0.0.1", port, strictPort: true, proxy: {}, watch: null }, plugins: [{ name: "mock-only-pricing-test", configResolved(config) { config.server.proxy = {}; config.server.watch = null } }] })
 const base = `http://127.0.0.1:${port}`
 const item = (model, company, overrides = {}) => ({ model, company, channel_id: 1, channel_name: "设置价格的渠道", station_id: 1, station_name: "测试站", billing_mode: "token", price_source: "channel_override", groups: ["Z-优先分组", "A-后置分组"], input_price: 1.5e-6, output_price: 4.5e-6, official_pricing: { input_price: 1.5e-6, output_price: 4.5e-6 }, official_pricing_source: "channel_pricing", ...overrides })
 const longGroup = "这是一个需要换行显示且不能挤歪价格列的很长公开分组名称"
@@ -35,7 +35,8 @@ let browser
 try {
   await server.listen()
   browser = await chromium.launch({ headless: true })
-  const context = await browser.newContext({ viewport: { width: 1700, height: 1000 } })
+  const context = await browser.newContext({ viewport: { width: 1700, height: 1000 }, serviceWorkers: "block" })
+  await context.route("**/*", (route) => new URL(route.request().url()).origin === base ? route.continue() : route.abort("blockedbyclient"))
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base })
   const mockApi = async (route) => {
     const url = new URL(route.request().url())
@@ -125,8 +126,8 @@ try {
   assert.equal(await page.getByRole("heading", { name: "deepseek-v4.1-flash", exact: true }).count(), 0)
   assert.doesNotMatch(await image.innerText(), /原价|×10/)
   for (const price of ["$0.03", "$0.04", "$0.06"]) assert.ok((await image.innerText()).includes(price))
-  assert.ok(await page.getByRole("alert").getByText("部分分组价格暂未读取完整", { exact: true }).isVisible())
-  assert.ok(await page.getByRole("alert").getByText(pricing.warnings[0], { exact: true }).isVisible())
+  assert.equal(await page.getByText("部分分组价格暂未读取完整", { exact: true }).count(), 0, "background collection must not add a warning strip")
+  assert.equal(await page.getByText(pricing.warnings[0], { exact: true }).count(), 0)
   await page.getByRole("button", { name: "重置", exact: true }).click()
   if (process.env.BROWSER_ARTIFACT_DIR) await page.screenshot({ path: `${process.env.BROWSER_ARTIFACT_DIR}/model-pricing-desktop.png`, fullPage: true })
   for (const width of [1280, 390, 320]) {

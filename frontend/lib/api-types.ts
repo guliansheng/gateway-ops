@@ -1060,17 +1060,24 @@ export interface PublicModelPricingItem {
 }
 
 export interface PublicPricingGroup {
+	id?: number
 	name: string
 	rate_multiplier: number
+	updated_at?: string
+	stale?: boolean
 }
 
 export interface PublicModelPricingView {
 	station_id: number
 	station_name: string
 	updated_at: string
+	refreshing?: boolean
+	stale?: boolean
+	data_complete?: boolean
 	currency?: "USD" | "CNY"
 	items: PublicModelPricingItem[]
 	public_groups?: PublicPricingGroup[]
+	public_groups_authoritative?: boolean
 	warnings?: string[]
 	summary: {
 		models: number

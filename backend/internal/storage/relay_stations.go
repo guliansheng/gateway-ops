@@ -52,8 +52,12 @@ func (r *RelayStations) ListForManagement(ctx context.Context) ([]RelayStationLi
 }
 
 func (r *RelayStations) FindByID(id uint) (*RelayStation, error) {
+	return r.FindByIDContext(context.Background(), id)
+}
+
+func (r *RelayStations) FindByIDContext(ctx context.Context, id uint) (*RelayStation, error) {
 	var station RelayStation
-	if err := r.db.First(&station, id).Error; err != nil {
+	if err := r.db.WithContext(ctx).First(&station, id).Error; err != nil {
 		return nil, err
 	}
 	return &station, nil
@@ -444,6 +448,8 @@ func (r *RelayStations) ReplaceSnapshot(
 		if len(groups) > 0 {
 			for i := range groups {
 				if old, ok := previousGroupByExternalID[groups[i].ExternalID]; ok {
+					// Public pricing scopes retain these local IDs across ordinary syncs.
+					groups[i].ID = old.ID
 					groups[i].ModelTypesJSON = old.ModelTypesJSON
 					groups[i].MonitorEnabled = old.MonitorEnabled
 					groups[i].ModelPricingEnabled = old.ModelPricingEnabled
@@ -463,6 +469,7 @@ func (r *RelayStations) ReplaceSnapshot(
 			if !ok {
 				continue
 			}
+			channel.ID = old.ID
 			channel.PricingChangedAt = old.PricingChangedAt
 			if old.PricingHash == "" || old.PricingHash == channel.PricingHash {
 				continue
@@ -721,8 +728,12 @@ func (r *RelayStations) ListPricingChangesRange(stationID uint, since, until tim
 }
 
 func (r *RelayStations) ListGroups(stationID uint) ([]RelayGroup, error) {
+	return r.ListGroupsContext(context.Background(), stationID)
+}
+
+func (r *RelayStations) ListGroupsContext(ctx context.Context, stationID uint) ([]RelayGroup, error) {
 	var list []RelayGroup
-	err := r.db.Where("relay_station_id = ?", stationID).Order("sort_order ASC").Order("external_id ASC").Find(&list).Error
+	err := r.db.WithContext(ctx).Where("relay_station_id = ?", stationID).Order("sort_order ASC").Order("external_id ASC").Find(&list).Error
 	return list, err
 }
 
@@ -741,8 +752,12 @@ func (r *RelayStations) UpdateGroupSortOrders(stationID uint, updates map[int64]
 }
 
 func (r *RelayStations) FindGroupByExternalID(stationID uint, externalID int64) (*RelayGroup, error) {
+	return r.FindGroupByExternalIDContext(context.Background(), stationID, externalID)
+}
+
+func (r *RelayStations) FindGroupByExternalIDContext(ctx context.Context, stationID uint, externalID int64) (*RelayGroup, error) {
 	var group RelayGroup
-	if err := r.db.Where("relay_station_id = ? AND external_id = ?", stationID, externalID).First(&group).Error; err != nil {
+	if err := r.db.WithContext(ctx).Where("relay_station_id = ? AND external_id = ?", stationID, externalID).First(&group).Error; err != nil {
 		return nil, err
 	}
 	return &group, nil
@@ -793,8 +808,12 @@ func (r *RelayStations) UpdateGroupAndSyncAccountModelType(group *RelayGroup, ol
 }
 
 func (r *RelayStations) ListChannels(stationID uint) ([]RelayChannel, error) {
+	return r.ListChannelsContext(context.Background(), stationID)
+}
+
+func (r *RelayStations) ListChannelsContext(ctx context.Context, stationID uint) ([]RelayChannel, error) {
 	var list []RelayChannel
-	err := r.db.Where("relay_station_id = ?", stationID).Order("name ASC").Find(&list).Error
+	err := r.db.WithContext(ctx).Where("relay_station_id = ?", stationID).Order("name ASC").Find(&list).Error
 	return list, err
 }
 
@@ -1292,8 +1311,12 @@ func (r *RelayStations) FindChannelByExternalID(stationID uint, externalID int64
 }
 
 func (r *RelayStations) ListLinks(stationID uint) ([]RelayChannelGroup, error) {
+	return r.ListLinksContext(context.Background(), stationID)
+}
+
+func (r *RelayStations) ListLinksContext(ctx context.Context, stationID uint) ([]RelayChannelGroup, error) {
 	var list []RelayChannelGroup
-	err := r.db.Table("relay_channel_groups").
+	err := r.db.WithContext(ctx).Table("relay_channel_groups").
 		Joins("JOIN relay_channels ON relay_channels.id = relay_channel_groups.relay_channel_id").
 		Where("relay_channels.relay_station_id = ?", stationID).
 		Find(&list).Error

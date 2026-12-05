@@ -150,6 +150,36 @@ func TestExtractAccountModelIDs(t *testing.T) {
 	}
 }
 
+func TestExtractPricingModelIDsRequiresAuthoritativeDirectory(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		raw  string
+		want []string
+		bad  bool
+	}{
+		{name: "valid empty", raw: `[]`, want: []string{}},
+		{name: "valid string list", raw: `["z","a","z"]`, want: []string{"a", "z"}},
+		{name: "valid object list", raw: `{"data":[{"id":"a"},{"model_id":"b"}]}`, want: []string{"a", "b"}},
+		{name: "mixed malformed list", raw: `[{"id":"a"},{"id":17}]`, bad: true},
+		{name: "mixed empty identifier", raw: `["a"," "]`, bad: true},
+		{name: "object without identifier", raw: `[{"name":17}]`, bad: true},
+		{name: "null is not an empty list", raw: `null`, bad: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := extractPricingModelIDs(json.RawMessage(test.raw))
+			if test.bad {
+				if err == nil {
+					t.Fatalf("malformed directory accepted as authoritative: %v", got)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("models=%v error=%v want=%v", got, err, test.want)
+			}
+		})
+	}
+}
+
 func TestNormalizeAccountModelTestConcurrency(t *testing.T) {
 	tests := []struct {
 		input int

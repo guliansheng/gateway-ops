@@ -30,6 +30,8 @@ func (f *publicMonitorWarmFixture) WarmPublicMonitors(ctx context.Context) (int,
 	return 1, nil
 }
 
+func (f *publicMonitorWarmFixture) WarmPublicPricing(context.Context) (int, error) { return 0, nil }
+
 func (f *publicMonitorWarmFixture) StopMonitorBackgroundWork() {
 	f.stops.Add(1)
 	if f.stop != nil {

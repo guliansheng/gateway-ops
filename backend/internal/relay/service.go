@@ -110,7 +110,15 @@ type Service struct {
 	monitorBootstrapMu             sync.Mutex
 	monitorBootstraps              map[string]*monitorBootstrap
 	publicPricingMu                sync.Mutex
+	publicPricingConfigMu          sync.Mutex
 	publicPricingCache             map[uint]publicModelPricingCacheEntry
+	publicPricingSnapshotStore     publicPricingSnapshotStore
+	publicPricingRefreshes         map[uint]*publicPricingRefresh
+	publicPricingWarmMu            sync.Mutex
+	publicPricingWarmCursor        uint
+	publicPricingRevisions         map[uint]uint64
+	publicPricingSnapshotPrunedAt  time.Time
+	publicPricingActiveRefreshes   int
 	userEmailMu                    sync.Mutex
 	userEmailCache                 map[string]userEmailCacheEntry
 	userRiskMu                     sync.Mutex
@@ -380,6 +388,8 @@ func (s *Service) Create(in CreateInput) (*storage.RelayStation, error) {
 }
 
 func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error) {
+	s.publicPricingConfigMu.Lock()
+	defer s.publicPricingConfigMu.Unlock()
 	station, err := s.stations.FindByID(id)
 	if err != nil {
 		return nil, err
@@ -450,6 +460,8 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error)
 }
 
 func (s *Service) Delete(id uint) error {
+	s.publicPricingConfigMu.Lock()
+	defer s.publicPricingConfigMu.Unlock()
 	if err := s.stations.Delete(id); err != nil {
 		return err
 	}
@@ -859,6 +871,10 @@ func (s *Service) UpdateGroup(ctx context.Context, stationID uint, externalID in
 			return nil, fmt.Errorf("更新中转站分组失败: %w", err)
 		}
 	}
+	// Only serialize the local commit; remote reads/writes must not block
+	// public snapshot GETs or a collector's configuration capture.
+	s.publicPricingConfigMu.Lock()
+	defer s.publicPricingConfigMu.Unlock()
 	group.SyncedAt = time.Now().UTC()
 	oldModelType, newModelType, syncAccountModelType := modelTypeSyncPair(previousModelTypesJSON, group.ModelTypesJSON)
 	if syncAccountModelType {
@@ -4115,6 +4131,99 @@ func (s *Service) GroupModels(ctx context.Context, stationID uint, groupID int64
 	return models, nil
 }
 
+// groupModelsForPricing differs from the interactive GroupModels endpoint: a
+// valid empty directory is authoritative for public pricing and clears old rows.
+func (s *Service) groupModelsForPricing(ctx context.Context, stationID uint, groupID int64) ([]string, error) {
+	station, gatewayKey, err := s.groupGatewayCredential(ctx, stationID, groupID)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := strings.TrimRight(station.BaseURL, "/") + "/v1/models"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+gatewayKey)
+	release, err := s.acquireAdminRead(ctx, endpoint, gatewayKey)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("读取分组模型失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		s.coolDownMonitorSource(endpoint, gatewayKey, resp.Header.Get("Retry-After"))
+		return nil, &UpstreamRateLimitError{RetryAfter: s.monitorSourceCooldownRemaining(endpoint, gatewayKey)}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, fmt.Errorf("读取分组模型失败: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		message := sanitizeGatewayMessage(gatewayResponseMessage(data), gatewayKey)
+		return nil, fmt.Errorf("读取分组模型失败（HTTP %d）: %s", resp.StatusCode, message)
+	}
+	models, err := extractPricingModelIDs(data)
+	if err != nil {
+		return nil, fmt.Errorf("读取分组模型响应无效: %w", err)
+	}
+	return models, nil
+}
+
+func extractPricingModelIDs(raw json.RawMessage) ([]string, error) {
+	var list []json.RawMessage
+	if err := json.Unmarshal(raw, &list); err == nil && list != nil {
+		seen := make(map[string]struct{}, len(list))
+		for index, item := range list {
+			var model string
+			if json.Unmarshal(item, &model) == nil {
+				model = strings.TrimSpace(model)
+			} else {
+				var object map[string]json.RawMessage
+				if json.Unmarshal(item, &object) == nil && object != nil {
+					for _, key := range []string{"id", "model_id", "name", "value"} {
+						if value := object[key]; len(value) > 0 {
+							var candidate string
+							if json.Unmarshal(value, &candidate) == nil && strings.TrimSpace(candidate) != "" {
+								model = strings.TrimSpace(candidate)
+								break
+							}
+						}
+					}
+				}
+			}
+			if model == "" {
+				return nil, fmt.Errorf("模型列表第 %d 项没有有效模型标识", index+1)
+			}
+			seen[model] = struct{}{}
+		}
+		models := make([]string, 0, len(seen))
+		for model := range seen {
+			models = append(models, model)
+		}
+		sort.Strings(models)
+		return models, nil
+	}
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope == nil {
+		return nil, errors.New("响应必须是模型列表或包含模型列表的对象")
+	}
+	for _, key := range []string{"models", "items", "data"} {
+		nested := envelope[key]
+		if len(nested) == 0 || string(nested) == "null" {
+			continue
+		}
+		if models, err := extractPricingModelIDs(nested); err == nil {
+			return models, nil
+		}
+	}
+	return nil, errors.New("响应中没有有效模型列表")
+}
+
 func (s *Service) TestGroup(ctx context.Context, stationID uint, groupID int64, model string, count int) (GroupTestResult, error) {
 	station, gatewayKey, err := s.groupGatewayCredential(ctx, stationID, groupID)
 	if err != nil {
@@ -4161,11 +4270,11 @@ type groupKeyOwner struct {
 // groupGatewayCredentialWithOwner also reports the admin user that owns the
 // selected key, so usage attribution can narrow Sub2API records to its calls.
 func (s *Service) groupGatewayCredentialWithOwner(ctx context.Context, stationID uint, groupID int64) (*storage.RelayStation, string, groupKeyOwner, error) {
-	station, err := s.stations.FindByID(stationID)
+	station, err := s.stations.FindByIDContext(ctx, stationID)
 	if err != nil {
 		return nil, "", groupKeyOwner{}, err
 	}
-	if _, err := s.stations.FindGroupByExternalID(stationID, groupID); err != nil {
+	if _, err := s.stations.FindGroupByExternalIDContext(ctx, stationID, groupID); err != nil {
 		return nil, "", groupKeyOwner{}, errors.New("中转站分组不存在，请先同步分组")
 	}
 	adminKey, err := s.cipher.Decrypt(station.APIKeyCipher)
@@ -4628,11 +4737,17 @@ func (s *Service) syncSnapshot(ctx context.Context, stationID uint, probeRates b
 			accountLinks = append(accountLinks, storage.RelayAccountSnapshotLink{AccountExternalID: account.ID, GroupExternalID: groupID})
 		}
 	}
+	// Lock order: dynamicMonitorMu -> publicPricingConfigMu -> publicPricingMu.
+	// The configuration and its invalidation become one local commit relative
+	// to pricing collectors, while all upstream requests stay outside this lock.
+	s.publicPricingConfigMu.Lock()
 	if err := s.stations.ReplaceSnapshot(station.ID, localGroups, localChannels, links, localAccounts, accountLinks, station.NewAccountModelTypeMatchMode, station.NewAccountModelTypeMatchPattern, now); err != nil {
+		s.publicPricingConfigMu.Unlock()
 		_ = s.stations.SetSyncError(station.ID, err.Error())
 		return err
 	}
 	s.invalidatePublicModelPricing(station.ID)
+	s.publicPricingConfigMu.Unlock()
 	// 指标属于可选遥测：写入失败只记录同步错误，不让整次同步失败。
 	if len(trafficMetrics) > 0 {
 		if err := s.stations.SetAccountTrafficMetrics(station.ID, now, trafficMetrics); err != nil {

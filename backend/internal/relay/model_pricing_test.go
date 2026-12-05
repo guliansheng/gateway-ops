@@ -450,6 +450,7 @@ func pricingIntegrationService(t *testing.T, handler http.Handler) (*Service, *g
 	}
 	svc := NewService(storage.NewRelayStations(db), cipher)
 	svc.client = &http.Client{Transport: pricingMetadataTestTransport{base: server.Client().Transport}, Timeout: 5 * time.Second}
+	t.Cleanup(svc.StopMonitorBackgroundWork)
 	return svc, db, station
 }
 
@@ -503,6 +504,14 @@ func TestPublicPricingImageGroupWithoutGatewayKey(t *testing.T) {
 	if err := db.Create(&groups).Error; err != nil {
 		t.Fatal(err)
 	}
+	cold, err := svc.PublicModelPricing(context.Background(), station.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cold.Items) != 0 || !cold.UpdatedAt.IsZero() || cold.DataComplete {
+		t.Fatalf("first GET must return a cold projection before background collection: %#v", cold)
+	}
+	awaitPricingRefresh(t, svc, station.ID)
 	view, err := svc.PublicModelPricing(context.Background(), station.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -557,9 +566,20 @@ func TestPublicPricingPartialModelFailureIsVisible(t *testing.T) {
 	if err := db.Create(&groups).Error; err != nil {
 		t.Fatal(err)
 	}
+	cold, err := svc.PublicModelPricing(context.Background(), station.ID)
+	if err != nil {
+		t.Fatalf("cold GET must return without waiting for failed groups: %v", err)
+	}
+	if len(cold.Items) != 0 || !cold.UpdatedAt.IsZero() || cold.DataComplete {
+		t.Fatalf("first GET must return a cold projection before background collection: %#v", cold)
+	}
+	awaitPricingRefresh(t, svc, station.ID)
 	view, err := svc.PublicModelPricing(context.Background(), station.ID)
 	if err != nil {
 		t.Fatalf("successful groups must remain visible: %v", err)
+	}
+	if len(view.Items) != 1 || !reflect.DeepEqual(view.Items[0].Groups, []string{"成功分组"}) || view.DataComplete {
+		t.Fatalf("partial refresh must publish only the successful group and remain incomplete: %#v", view)
 	}
 	body, err := json.Marshal(view)
 	if err != nil {

@@ -16,19 +16,28 @@ import (
 const publicModelPricingTTL = 10 * time.Minute
 
 type PublicPricingGroup struct {
-	Name           string  `json:"name"`
-	RateMultiplier float64 `json:"rate_multiplier"`
+	ID             uint      `json:"id,omitempty"`
+	Name           string    `json:"name"`
+	RateMultiplier float64   `json:"rate_multiplier"`
+	UpdatedAt      time.Time `json:"updated_at,omitempty"`
+	Stale          bool      `json:"stale,omitempty"`
 }
 
 type PublicModelPricing struct {
-	StationID    uint                      `json:"station_id"`
-	StationName  string                    `json:"station_name"`
-	Currency     string                    `json:"currency"`
-	UpdatedAt    time.Time                 `json:"updated_at"`
-	Items        []PublicModelPricingItem  `json:"items"`
-	PublicGroups []PublicPricingGroup      `json:"public_groups"`
-	Warnings     []string                  `json:"warnings,omitempty"`
-	Summary      PublicModelPricingSummary `json:"summary"`
+	StationID                 uint                         `json:"station_id"`
+	StationName               string                       `json:"station_name"`
+	Currency                  string                       `json:"currency"`
+	UpdatedAt                 time.Time                    `json:"updated_at"`
+	Items                     []PublicModelPricingItem     `json:"items"`
+	PublicGroups              []PublicPricingGroup         `json:"public_groups"`
+	PublicGroupsAuthoritative bool                         `json:"public_groups_authoritative"`
+	Warnings                  []string                     `json:"warnings,omitempty"`
+	Summary                   PublicModelPricingSummary    `json:"summary"`
+	Refreshing                bool                         `json:"refreshing,omitempty"`
+	Stale                     bool                         `json:"stale,omitempty"`
+	DataComplete              bool                         `json:"data_complete"`
+	GroupScopes               map[uint]string              `json:"-"`
+	GroupModels               map[uint]map[string]struct{} `json:"-"`
 }
 
 type PublicModelPricingSummary struct {
@@ -70,6 +79,7 @@ type PublicModelPricingItem struct {
 	StationID             uint                      `json:"station_id"`
 	StationName           string                    `json:"station_name"`
 	Groups                []string                  `json:"groups,omitempty"`
+	GroupIDs              []uint                    `json:"-"`
 	InputPrice            *float64                  `json:"input_price,omitempty"`
 	OutputPrice           *float64                  `json:"output_price,omitempty"`
 	CacheWritePrice       *float64                  `json:"cache_write_price,omitempty"`
@@ -84,11 +94,6 @@ type PublicModelPricingItem struct {
 	FlexMultiplier        *float64                  `json:"flex_multiplier,omitempty"`
 	Intervals             []any                     `json:"intervals,omitempty"`
 	TimePricing           any                       `json:"time_pricing,omitempty"`
-}
-
-type publicModelPricingCacheEntry struct {
-	ExpiresAt time.Time
-	View      PublicModelPricing
 }
 
 type remoteDefaultModelPricing struct {
@@ -138,56 +143,183 @@ type pricingGroupAvailability struct {
 	models map[string]struct{}
 }
 
+type publicPricingSnapshotStore interface {
+	LoadPublicPricingSnapshot(context.Context, uint, uint, string, time.Time) (*storage.RelayPublicPricingSnapshot, error)
+	SavePublicPricingSnapshot(context.Context, storage.RelayPublicPricingSnapshot) error
+	PrunePublicPricingSnapshots(context.Context) error
+	PricingWarmStationIDs(context.Context, uint, int) ([]uint, error)
+}
+
+type publicModelPricingCacheEntry struct {
+	ExpiresAt       time.Time
+	View            PublicModelPricing
+	SnapshotLoaded  bool
+	SnapshotRetryAt time.Time
+}
+
+type publicPricingRefresh struct {
+	running     bool
+	scope       string
+	nextAttempt time.Time
+}
+
+type publicPricingGroupSnapshot struct {
+	Group PublicPricingGroup       `json:"group"`
+	Items []PublicModelPricingItem `json:"items"`
+}
+
+type publicPricingStationSnapshot struct {
+	Version int                          `json:"version"`
+	Scope   string                       `json:"scope"`
+	View    PublicModelPricing           `json:"view"`
+	Groups  []publicPricingGroupSnapshot `json:"groups"`
+}
+
+func (s *Service) EnablePublicPricingSnapshotPersistence() {
+	if s.stations != nil {
+		s.publicPricingSnapshotStore = s.stations
+	}
+}
+
 func (s *Service) PublicModelPricing(ctx context.Context, stationID uint) (PublicModelPricing, error) {
 	s.publicPricingMu.Lock()
 	cached, ok := s.publicPricingCache[stationID]
-	if ok && !cached.ExpiresAt.IsZero() && time.Now().Before(cached.ExpiresAt) {
+	if ok && time.Now().Before(cached.ExpiresAt) {
+		view := cached.View
+		refresh := s.publicPricingRefreshes[stationID]
+		view.Refreshing = refresh != nil && refresh.running
 		s.publicPricingMu.Unlock()
-		return cached.View, nil
+		return view, nil
 	}
+	revision := s.publicPricingRevisions[stationID]
 	s.publicPricingMu.Unlock()
 
-	view, err := s.buildPublicModelPricing(ctx, stationID)
-	if err != nil {
-		if ok && !cached.View.UpdatedAt.IsZero() {
-			return cached.View, nil
+	if !ok || (!cached.SnapshotLoaded && !time.Now().Before(cached.SnapshotRetryAt)) {
+		historical, loadErr := s.loadPublicPricingSnapshotView(ctx, stationID)
+		if loadErr != nil && !ok {
+			station, findErr := s.stations.FindByIDContext(ctx, stationID)
+			if findErr != nil {
+				return PublicModelPricing{}, findErr
+			}
+			// Unknown metadata must not be interpreted as an authoritative empty
+			// public-group list by browsers that already hold a last good sample.
+			historical = buildPublicPricingSnapshotView(*station, []PublicPricingGroup{}, []PublicModelPricingItem{}, time.Time{}, true)
+			historical.PublicGroupsAuthoritative = false
 		}
-		return PublicModelPricing{}, err
+		s.publicPricingMu.Lock()
+		if s.publicPricingRevisions[stationID] != revision {
+			s.publicPricingMu.Unlock()
+			return PublicModelPricing{}, fmt.Errorf("public pricing configuration changed during restoration")
+		}
+		latest, exists := s.publicPricingCache[stationID]
+		if exists && latest.SnapshotLoaded {
+			cached = latest
+		} else {
+			entry := publicModelPricingCacheEntry{View: historical, SnapshotLoaded: loadErr == nil}
+			if loadErr != nil {
+				if exists {
+					entry = latest
+				}
+				entry.SnapshotLoaded = false
+				entry.SnapshotRetryAt = time.Now().Add(5 * time.Second)
+			}
+			if s.publicPricingCache == nil {
+				s.publicPricingCache = make(map[uint]publicModelPricingCacheEntry)
+			}
+			s.publicPricingCache[stationID] = entry
+			cached = entry
+		}
+		s.publicPricingMu.Unlock()
 	}
-	ttl := publicModelPricingTTL
-	if len(view.Warnings) > 0 {
-		ttl = 30 * time.Second
+	s.queuePublicPricingRefresh(stationID)
+	view := cached.View
+	view.Refreshing = s.publicPricingRefreshRunning(stationID)
+	view.Stale = !view.DataComplete || (!view.UpdatedAt.IsZero() && time.Now().After(view.UpdatedAt.Add(publicModelPricingTTL)))
+	if view.Stale {
+		view.PublicGroups = append([]PublicPricingGroup(nil), view.PublicGroups...)
+		for index := range view.PublicGroups {
+			if view.PublicGroups[index].Stale || view.PublicGroups[index].UpdatedAt.Before(time.Now().Add(-publicModelPricingTTL)) {
+				view.PublicGroups[index].Stale = true
+			}
+		}
 	}
-	s.publicPricingMu.Lock()
-	s.publicPricingCache[stationID] = publicModelPricingCacheEntry{ExpiresAt: time.Now().Add(ttl), View: view}
-	s.publicPricingMu.Unlock()
 	return view, nil
 }
 
 func (s *Service) invalidatePublicModelPricing(stationID uint) {
 	s.publicPricingMu.Lock()
 	delete(s.publicPricingCache, stationID)
+	if s.publicPricingRevisions == nil {
+		s.publicPricingRevisions = make(map[uint]uint64)
+	}
+	s.publicPricingRevisions[stationID]++
+	if refresh := s.publicPricingRefreshes[stationID]; refresh != nil {
+		refresh.nextAttempt = time.Time{}
+	}
 	s.publicPricingMu.Unlock()
 }
 
 func (s *Service) buildPublicModelPricing(ctx context.Context, stationID uint) (PublicModelPricing, error) {
-	station, err := s.stations.FindByID(stationID)
+	// Capture one immutable local configuration under the same short lock used
+	// by config commits. Never hold this lock during upstream model/price reads.
+	s.publicPricingConfigMu.Lock()
+	config, err := s.loadPublicPricingConfig(ctx, stationID)
+	s.publicPricingMu.Lock()
+	revision := s.publicPricingRevisions[stationID]
+	s.publicPricingMu.Unlock()
+	s.publicPricingConfigMu.Unlock()
 	if err != nil {
 		return PublicModelPricing{}, err
 	}
-	var warnings []string
-	items, err := s.buildStationModelPricing(ctx, *station, &warnings)
+	station, groups := config.station, config.groups
+	available, warnings, groupTimes, previousGroupTimes, groupStale, groupScopes, previousGroupItems, err := s.publicPricingAvailability(ctx, config)
 	if err != nil {
 		return PublicModelPricing{}, err
 	}
-	groups, err := s.stations.ListGroups(station.ID)
+	items, priceFailedGroups, err := s.buildStationModelPricingFromConfig(ctx, config, available)
+	if err != nil {
+		return PublicModelPricing{}, err
+	}
+	for groupID := range priceFailedGroups {
+		groupStale[groupID] = true
+		groupTimes[groupID] = previousGroupTimes[groupID]
+	}
+	for _, group := range groups {
+		if priceFailedGroups[group.ID] {
+			warnings = append(warnings, fmt.Sprintf("分组「%s」价格暂未读取完整。", group.Name))
+		}
+	}
+	sort.Strings(warnings)
+	items = mergeFailedGroupPricingItems(items, groups, groupStale, previousGroupItems)
+	// Timestamp only completed model-and-price projections, never the start of
+	// model discovery. Failed groups retain their real previous capture time.
+	completedAt := time.Now().UTC()
+	for _, group := range groups {
+		if !groupStale[group.ID] {
+			groupTimes[group.ID] = completedAt
+		}
+	}
+	s.publicPricingConfigMu.Lock()
+	s.publicPricingMu.Lock()
+	currentRevision := s.publicPricingRevisions[stationID]
+	s.publicPricingMu.Unlock()
+	if currentRevision != revision || !s.publicPricingConfigCurrent(ctx, config) {
+		s.publicPricingConfigMu.Unlock()
+		return PublicModelPricing{}, fmt.Errorf("public pricing configuration changed during collection")
+	}
+	err = persistFreshGroupPricingSnapshots(ctx, s.publicPricingSnapshotStore, station, groups, available, items, groupScopes, groupTimes, groupStale)
+	s.publicPricingConfigMu.Unlock()
 	if err != nil {
 		return PublicModelPricing{}, err
 	}
 	publicGroups := make([]PublicPricingGroup, 0, len(groups))
-	for _, group := range publicPricingGroups(groups) {
+	for _, group := range groups {
 		if name := strings.TrimSpace(group.Name); name != "" {
-			publicGroups = append(publicGroups, PublicPricingGroup{Name: name, RateMultiplier: group.RateMultiplier})
+			collectedAt := groupTimes[group.ID]
+			if collectedAt.IsZero() {
+				collectedAt = previousGroupTimes[group.ID]
+			}
+			publicGroups = append(publicGroups, PublicPricingGroup{ID: group.ID, Name: name, RateMultiplier: group.RateMultiplier, UpdatedAt: collectedAt, Stale: groupStale[group.ID]})
 		}
 	}
 	sort.Slice(items, func(i, j int) bool {
@@ -215,7 +347,17 @@ func (s *Service) buildPublicModelPricing(ctx context.Context, stationID uint) (
 			billingModes[item.BillingMode] = struct{}{}
 		}
 	}
-	return PublicModelPricing{StationID: station.ID, StationName: station.Name, Currency: "USD", UpdatedAt: time.Now().UTC(), Items: items, PublicGroups: publicGroups, Warnings: warnings, Summary: PublicModelPricingSummary{
+	updatedAt := time.Time{}
+	for _, collectedAt := range groupTimes {
+		if collectedAt.After(updatedAt) {
+			updatedAt = collectedAt
+		}
+	}
+	if len(groups) == 0 {
+		updatedAt = time.Now().UTC()
+	}
+	dataComplete := len(warnings) == 0 && allPublicPricingGroupsFresh(publicGroups)
+	return PublicModelPricing{StationID: station.ID, StationName: station.Name, Currency: "USD", UpdatedAt: updatedAt, Items: items, PublicGroups: publicGroups, PublicGroupsAuthoritative: true, GroupScopes: groupScopes, GroupModels: available, Warnings: warnings, DataComplete: dataComplete, Stale: !dataComplete, Summary: PublicModelPricingSummary{
 		Models: len(models), Companies: len(companies), Channels: len(channels),
 		CompaniesList: sortedKeys(companies), Platforms: sortedKeys(platforms), BillingModes: sortedKeys(billingModes),
 	}}, nil
@@ -233,63 +375,68 @@ func publicPricingGroups(groups []storage.RelayGroup) []storage.RelayGroup {
 }
 
 func (s *Service) buildStationModelPricing(ctx context.Context, station storage.RelayStation, warningOutputs ...*[]string) ([]PublicModelPricingItem, error) {
-	channels, err := s.stations.ListChannels(station.ID)
+	groups, err := s.stations.ListGroupsContext(ctx, station.ID)
 	if err != nil {
 		return nil, err
 	}
-	groups, err := s.stations.ListGroups(station.ID)
+	available, err := s.fetchAvailableGroupModels(ctx, groups, warningOutputs...)
 	if err != nil {
 		return nil, err
 	}
-	groups = publicPricingGroups(groups)
+	return s.buildStationModelPricingWithAvailability(ctx, station, available)
+}
+
+func (s *Service) buildStationModelPricingWithAvailability(ctx context.Context, station storage.RelayStation, availableGroupModels map[uint]map[string]struct{}) ([]PublicModelPricingItem, error) {
+	items, _, err := s.buildStationModelPricingWithAvailabilityDetailed(ctx, station, availableGroupModels)
+	return items, err
+}
+
+func (s *Service) buildStationModelPricingWithAvailabilityDetailed(ctx context.Context, station storage.RelayStation, availableGroupModels map[uint]map[string]struct{}) ([]PublicModelPricingItem, map[uint]bool, error) {
+	s.publicPricingConfigMu.Lock()
+	config, err := s.loadPublicPricingConfig(ctx, station.ID)
+	s.publicPricingConfigMu.Unlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.buildStationModelPricingFromConfig(ctx, config, availableGroupModels)
+}
+
+func (s *Service) buildStationModelPricingFromConfig(ctx context.Context, config publicPricingConfig, availableGroupModels map[uint]map[string]struct{}) ([]PublicModelPricingItem, map[uint]bool, error) {
+	station, groups, channels, links := config.station, config.groups, config.channels, config.links
 	if len(groups) == 0 {
-		return []PublicModelPricingItem{}, nil
-	}
-	links, err := s.stations.ListLinks(station.ID)
-	if err != nil {
-		return nil, err
-	}
-	availableGroupModels, err := s.fetchAvailableGroupModels(ctx, groups, warningOutputs...)
-	if err != nil {
-		return nil, err
+		return []PublicModelPricingItem{}, map[uint]bool{}, nil
 	}
 	groupByID := make(map[uint]storage.RelayGroup, len(groups))
 	for _, group := range groups {
 		groupByID[group.ID] = group
 	}
-	activeChannelIDs := make(map[uint]struct{}, len(channels))
+	activeChannelIDs := make(map[uint]bool, len(channels))
 	for _, channel := range channels {
-		if activeStatus(channel.Status) {
-			activeChannelIDs[channel.ID] = struct{}{}
-		}
+		activeChannelIDs[channel.ID] = activeStatus(channel.Status)
 	}
-	linkedGroupIDs := map[uint]struct{}{}
+	linkedGroupIDs := map[uint]bool{}
 	for _, link := range links {
-		if _, ok := activeChannelIDs[link.RelayChannelID]; ok {
-			linkedGroupIDs[link.RelayGroupID] = struct{}{}
+		if activeChannelIDs[link.RelayChannelID] {
+			linkedGroupIDs[link.RelayGroupID] = true
 		}
 	}
 	defaultGroups := map[string][]pricingGroupAvailability{}
 	for _, group := range groups {
-		if !activeStatus(group.Status) {
+		if linkedGroupIDs[group.ID] {
 			continue
 		}
-		if _, linked := linkedGroupIDs[group.ID]; linked {
-			continue
-		}
-		platform := normalizePlatform(group.Platform)
 		models := availableGroupModels[group.ID]
 		if len(models) > 0 {
+			platform := normalizePlatform(group.Platform)
 			defaultGroups[platform] = append(defaultGroups[platform], pricingGroupAvailability{group: group, models: models})
 		}
 	}
 	channelGroups := make(map[uint]map[string][]pricingGroupAvailability)
 	for _, link := range links {
 		group, ok := groupByID[link.RelayGroupID]
-		if !ok || !activeStatus(group.Status) {
+		if !ok || !activeChannelIDs[link.RelayChannelID] {
 			continue
 		}
-		platform := normalizePlatform(group.Platform)
 		models := availableGroupModels[group.ID]
 		if len(models) == 0 {
 			continue
@@ -297,48 +444,72 @@ func (s *Service) buildStationModelPricing(ctx context.Context, station storage.
 		if channelGroups[link.RelayChannelID] == nil {
 			channelGroups[link.RelayChannelID] = map[string][]pricingGroupAvailability{}
 		}
+		platform := normalizePlatform(group.Platform)
 		channelGroups[link.RelayChannelID][platform] = append(channelGroups[link.RelayChannelID][platform], pricingGroupAvailability{group: group, models: models})
 	}
 	builds := make([]pricingChannelBuild, 0, len(channels))
 	for _, channel := range channels {
-		if !activeStatus(channel.Status) {
+		if !activeChannelIDs[channel.ID] {
 			continue
 		}
 		var snapshot channelPricingSnapshot
 		if strings.TrimSpace(channel.PricingJSON) != "" {
-			_ = json.Unmarshal([]byte(channel.PricingJSON), &snapshot)
+			if err := json.Unmarshal([]byte(channel.PricingJSON), &snapshot); err != nil {
+				return nil, nil, fmt.Errorf("invalid channel pricing configuration")
+			}
 		}
 		builds = append(builds, pricingChannelBuild{channel: channel, snapshot: snapshot, groups: channelGroups[channel.ID]})
 	}
 	apiKey, err := s.cipher.Decrypt(station.APIKeyCipher)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt admin API key: %w", err)
+		return nil, nil, fmt.Errorf("decrypt admin API key: %w", err)
 	}
-	lookupModels := map[string]struct{}{}
+	// Track every price dependency by group. A failed lookup must not turn an
+	// existing price into an unavailable/zero row, or block unrelated groups.
+	lookupGroups := map[string]map[uint]bool{}
+	addLookup := func(lookup, requested string, availability []pricingGroupAvailability) {
+		if lookup = strings.TrimSpace(lookup); lookup == "" {
+			return
+		}
+		if lookupGroups[lookup] == nil {
+			lookupGroups[lookup] = map[uint]bool{}
+		}
+		for _, candidate := range availability {
+			if _, ok := candidate.models[requested]; ok {
+				lookupGroups[lookup][candidate.group.ID] = true
+			}
+		}
+	}
 	includeImageModes := false
 	for _, group := range groups {
 		includeImageModes = includeImageModes || hasIndependentGroupImagePricing(group)
 	}
-	for _, groupAvailability := range defaultGroups {
-		for model := range pricingModelsForGroups(groupAvailability) {
-			lookupModels[model] = struct{}{}
+	for _, availability := range defaultGroups {
+		for model := range pricingModelsForGroups(availability) {
+			addLookup(model, model, availability)
 		}
 	}
 	for _, build := range builds {
-		for platform, groupAvailability := range build.groups {
-			for model := range pricingModelsForGroups(groupAvailability) {
-				lookupModels[model] = struct{}{}
-				billingModel := pricingLookupModel(build.snapshot.BillingModelSource, platform, model, build.snapshot.ModelMapping)
-				if billingModel != "" {
-					lookupModels[billingModel] = struct{}{}
-				}
-				// Mapping is also capability evidence for public aliases, regardless of billing source.
-				lookupModels[pricingMappedModel(platform, model, build.snapshot.ModelMapping)] = struct{}{}
+		for platform, availability := range build.groups {
+			for model := range pricingModelsForGroups(availability) {
+				addLookup(model, model, availability)
+				addLookup(pricingLookupModel(build.snapshot.BillingModelSource, platform, model, build.snapshot.ModelMapping), model, availability)
+				// Mapped models are also capability evidence for public aliases.
+				addLookup(pricingMappedModel(platform, model, build.snapshot.ModelMapping), model, availability)
 			}
 		}
 	}
-	defaults := s.fetchDefaultModelPricing(ctx, station.BaseURL, apiKey, sortedKeys(lookupModels), includeImageModes)
-	return stationModelPricingItems(station, defaultGroups, builds, defaults), nil
+	defaults, pricingErrors := s.fetchDefaultModelPricingDetailed(ctx, station.BaseURL, apiKey, sortedKeys(lookupGroups), includeImageModes)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	failed := map[uint]bool{}
+	for model := range pricingErrors {
+		for groupID := range lookupGroups[model] {
+			failed[groupID] = true
+		}
+	}
+	return stationModelPricingItems(station, defaultGroups, builds, defaults), failed, nil
 }
 
 func stationModelPricingItems(station storage.RelayStation, defaultGroups map[string][]pricingGroupAvailability, builds []pricingChannelBuild, defaults map[string]remoteDefaultModelPricing) []PublicModelPricingItem {
@@ -369,7 +540,7 @@ func stationModelPricingItems(station storage.RelayStation, defaultGroups map[st
 			if officialModelPricing(price) == nil {
 				source = "unavailable"
 			}
-			result = append(result, PublicModelPricingItem{Model: model, BillingModel: model, Company: modelCompany(model, provider), Provider: provider, Platform: platform, BillingMode: mode, BillingModelSource: "requested", PriceSource: source, OfficialPricing: officialModelPricing(price), OfficialPricingSource: pricingReferenceSource(price), ChannelID: 0, ChannelName: "系统默认", StationID: station.ID, StationName: station.Name, Groups: groups, InputPrice: price.InputPrice, OutputPrice: price.OutputPrice, CacheWritePrice: price.CacheWritePrice, CacheReadPrice: price.CacheReadPrice, ImageInputPrice: price.ImageInputPrice, ImageOutputPrice: price.ImageOutputPrice, PerRequestPrice: price.PerRequestPrice})
+			result = append(result, PublicModelPricingItem{Model: model, BillingModel: model, Company: modelCompany(model, provider), Provider: provider, Platform: platform, BillingMode: mode, BillingModelSource: "requested", PriceSource: source, OfficialPricing: officialModelPricing(price), OfficialPricingSource: pricingReferenceSource(price), ChannelID: 0, ChannelName: "系统默认", StationID: station.ID, StationName: station.Name, Groups: groups, GroupIDs: pricingGroupIDsForModel(regularGroups, model), InputPrice: price.InputPrice, OutputPrice: price.OutputPrice, CacheWritePrice: price.CacheWritePrice, CacheReadPrice: price.CacheReadPrice, ImageInputPrice: price.ImageInputPrice, ImageOutputPrice: price.ImageOutputPrice, PerRequestPrice: price.PerRequestPrice})
 		}
 	}
 	for _, build := range builds {
@@ -383,6 +554,7 @@ func stationModelPricingItems(station storage.RelayStation, defaultGroups map[st
 				for _, availability := range imageGroups {
 					name := build.channel.Name + " · " + availability.group.Name
 					item := groupImagePricingItem(station, platform, model, availability.group, build.channel.ExternalID, name)
+					item.GroupIDs = []uint{availability.group.ID}
 					item.BillingModel = mappedModel
 					item.Company = modelCompany(mappedModel, defaults[mappedModel].Provider)
 					result = append(result, item)
@@ -408,7 +580,7 @@ func stationModelPricingItems(station storage.RelayStation, defaultGroups map[st
 					continue
 				}
 				reference, referenceSource := channelPricingReference(defaultPrice, manual)
-				result = append(result, PublicModelPricingItem{Model: model, BillingModel: billingModel, Company: modelCompany(model, provider), Provider: provider, Platform: platform, BillingMode: mode, BillingModelSource: build.snapshot.BillingModelSource, PriceSource: source, OfficialPricing: reference, OfficialPricingSource: referenceSource, ChannelID: build.channel.ExternalID, ChannelName: build.channel.Name, StationID: station.ID, StationName: station.Name, Groups: groups, InputPrice: price.InputPrice, OutputPrice: price.OutputPrice, CacheWritePrice: price.CacheWritePrice, CacheReadPrice: price.CacheReadPrice, ImageInputPrice: price.ImageInputPrice, ImageOutputPrice: price.ImageOutputPrice, PerRequestPrice: price.PerRequestPrice, FastMultiplier: price.FastMultiplier, FlexMultiplier: price.FlexMultiplier, Intervals: price.Intervals, TimePricing: price.TimePricing})
+				result = append(result, PublicModelPricingItem{Model: model, BillingModel: billingModel, Company: modelCompany(model, provider), Provider: provider, Platform: platform, BillingMode: mode, BillingModelSource: build.snapshot.BillingModelSource, PriceSource: source, OfficialPricing: reference, OfficialPricingSource: referenceSource, ChannelID: build.channel.ExternalID, ChannelName: build.channel.Name, StationID: station.ID, StationName: station.Name, Groups: groups, GroupIDs: pricingGroupIDsForModel(regularGroups, model), InputPrice: price.InputPrice, OutputPrice: price.OutputPrice, CacheWritePrice: price.CacheWritePrice, CacheReadPrice: price.CacheReadPrice, ImageInputPrice: price.ImageInputPrice, ImageOutputPrice: price.ImageOutputPrice, PerRequestPrice: price.PerRequestPrice, FastMultiplier: price.FastMultiplier, FlexMultiplier: price.FlexMultiplier, Intervals: price.Intervals, TimePricing: price.TimePricing})
 			}
 		}
 	}
@@ -424,6 +596,33 @@ func stationModelPricingItems(station storage.RelayStation, defaultGroups map[st
 }
 
 func (s *Service) fetchAvailableGroupModels(ctx context.Context, groups []storage.RelayGroup, warningOutputs ...*[]string) (map[uint]map[string]struct{}, error) {
+	available, failed, err := s.fetchAvailableGroupModelsDetailed(ctx, groups)
+	if err != nil {
+		return nil, err
+	}
+	var warnings []string
+	var firstErr error
+	for _, group := range publicPricingGroups(groups) {
+		if failure, ok := failed[group.ID]; ok {
+			if firstErr == nil {
+				firstErr = failure
+			}
+			warnings = append(warnings, fmt.Sprintf("分组「%s」模型读取失败，价格列表可能不完整。", group.Name))
+		}
+	}
+	if len(failed) == len(publicPricingGroups(groups)) && len(failed) > 0 {
+		return nil, fmt.Errorf("读取中转站当前可用模型失败: %w", firstErr)
+	}
+	sort.Strings(warnings)
+	for _, output := range warningOutputs {
+		if output != nil {
+			*output = append(*output, warnings...)
+		}
+	}
+	return available, nil
+}
+
+func (s *Service) fetchAvailableGroupModelsDetailed(ctx context.Context, groups []storage.RelayGroup) (map[uint]map[string]struct{}, map[uint]error, error) {
 	type result struct {
 		group  storage.RelayGroup
 		models []string
@@ -431,7 +630,7 @@ func (s *Service) fetchAvailableGroupModels(ctx context.Context, groups []storag
 	}
 	activeGroups := publicPricingGroups(groups)
 	if len(activeGroups) == 0 {
-		return map[uint]map[string]struct{}{}, nil
+		return map[uint]map[string]struct{}{}, map[uint]error{}, nil
 	}
 	jobs := make(chan storage.RelayGroup)
 	results := make(chan result, len(activeGroups))
@@ -445,9 +644,9 @@ func (s *Service) fetchAvailableGroupModels(ctx context.Context, groups []storag
 		go func() {
 			defer wg.Done()
 			for group := range jobs {
-				models, modelErr := s.GroupModels(ctx, group.RelayStationID, group.ExternalID)
+				models, modelErr := s.groupModelsForPricing(ctx, group.RelayStationID, group.ExternalID)
 				if modelErr == ErrGroupAdminAPIKeyMissing {
-					station, err := s.stations.FindByID(group.RelayStationID)
+					station, err := s.stations.FindByIDContext(ctx, group.RelayStationID)
 					if err == nil {
 						var key string
 						key, err = s.cipher.Decrypt(station.APIKeyCipher)
@@ -476,42 +675,25 @@ func (s *Service) fetchAvailableGroupModels(ctx context.Context, groups []storag
 		wg.Wait()
 	}()
 	available := make(map[uint]map[string]struct{}, len(activeGroups))
-	var firstErr error
-	var warnings []string
-	succeeded := 0
+	failed := make(map[uint]error)
 	for item := range results {
 		if item.err != nil {
-			if firstErr == nil {
-				firstErr = item.err
-			}
-			// Public warnings identify the affected group, never upstream credentials/errors.
-			warnings = append(warnings, fmt.Sprintf("分组「%s」模型读取失败，价格列表可能不完整。", item.group.Name))
+			failed[item.group.ID] = item.err
 			continue
 		}
-		succeeded++
 		models := make(map[string]struct{}, len(item.models))
 		for _, model := range item.models {
 			if model = strings.TrimSpace(model); model != "" && !strings.Contains(model, "*") {
 				models[model] = struct{}{}
 			}
 		}
-		if len(models) > 0 {
-			available[item.group.ID] = models
-		}
+		// A successful empty directory is authoritative and must remove old models.
+		available[item.group.ID] = models
 	}
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
-	if succeeded == 0 {
-		return nil, fmt.Errorf("读取中转站当前可用模型失败: %w", firstErr)
-	}
-	sort.Strings(warnings)
-	for _, output := range warningOutputs {
-		if output != nil {
-			*output = append(*output, warnings...)
-		}
-	}
-	return available, nil
+	return available, failed, nil
 }
 
 // Price discovery is read-only and does not require a gateway key for each group.
@@ -548,7 +730,11 @@ func (s *Service) fetchPricingGroupModelsFromAdmin(ctx context.Context, baseURL,
 			if err := s.get(ctx, fmt.Sprintf("%s/api/v1/admin/accounts/%d/models", baseURL, account.ID), key, &raw); err != nil {
 				return nil, err
 			}
-			for _, model := range extractAccountModelIDs(raw) {
+			accountModels, err := extractPricingModelIDs(raw)
+			if err != nil {
+				return nil, fmt.Errorf("读取账号模型目录失败: %w", err)
+			}
+			for _, model := range accountModels {
 				if strings.Contains(model, "*") || !pricingMixedModelEligible(platform, normalizePlatform(account.Platform), model) {
 					continue
 				}
@@ -635,6 +821,17 @@ func pricingModelsForGroups(groups []pricingGroupAvailability) map[string]struct
 	return models
 }
 
+func pricingGroupIDsForModel(groups []pricingGroupAvailability, model string) []uint {
+	ids := make([]uint, 0, len(groups))
+	for _, group := range groups {
+		if _, ok := group.models[model]; ok {
+			ids = append(ids, group.group.ID)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
 func pricingGroupNamesForModel(groups []pricingGroupAvailability, model string) []string {
 	names := make([]string, 0, len(groups))
 	for _, group := range groups {
@@ -710,26 +907,21 @@ func imageGenerationModel(model string) bool {
 
 func groupImagePricingItem(station storage.RelayStation, platform, model string, group storage.RelayGroup, channelID int64, channelName string) PublicModelPricingItem {
 	return PublicModelPricingItem{
-		Model: model, BillingModel: model, Company: modelCompany(model, ""), Platform: platform,
+		Model: model, BillingModel: model, Company: modelCompany(model, ""), Platform: platform, GroupIDs: []uint{group.ID},
 		BillingMode: "per_request", BillingModelSource: "group_image_pricing", PriceSource: "group_image_pricing",
 		ChannelID: channelID, ChannelName: channelName, StationID: station.ID, StationName: station.Name,
 		Groups: []string{group.Name}, ImagePrice1K: validCatalogPrice(group.ImagePrice1K), ImagePrice2K: validCatalogPrice(group.ImagePrice2K), ImagePrice4K: validCatalogPrice(group.ImagePrice4K),
 	}
 }
 
-func (s *Service) fetchDefaultModelPricing(ctx context.Context, baseURL, apiKey string, models []string, includeImageModes ...bool) map[string]remoteDefaultModelPricing {
+func (s *Service) fetchDefaultModelPricingDetailed(ctx context.Context, baseURL, apiKey string, models []string, includeImageModes ...bool) (map[string]remoteDefaultModelPricing, map[string]error) {
 	type result struct {
 		model   string
 		pricing remoteDefaultModelPricing
+		err     error
 	}
-	jobs, results := make(chan string), make(chan result)
-	workers := 12
-	if len(models) < workers {
-		workers = len(models)
-	}
-	if workers == 0 {
-		return map[string]remoteDefaultModelPricing{}
-	}
+	jobs, results := make(chan string), make(chan result, len(models))
+	workers := min(6, len(models))
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
@@ -738,32 +930,38 @@ func (s *Service) fetchDefaultModelPricing(ctx context.Context, baseURL, apiKey 
 			for model := range jobs {
 				var pricing remoteDefaultModelPricing
 				endpoint := strings.TrimRight(baseURL, "/") + "/api/v1/admin/channels/model-pricing?model=" + url.QueryEscape(model)
-				if s.get(ctx, endpoint, apiKey, &pricing) == nil {
-					results <- result{model: model, pricing: pricing}
-				}
+				err := s.get(ctx, endpoint, apiKey, &pricing)
+				results <- result{model: model, pricing: pricing, err: err}
 			}
 		}()
 	}
 	go func() {
 		defer close(results)
+		defer wg.Wait()
+		defer close(jobs)
 		for _, model := range models {
 			select {
 			case jobs <- model:
 			case <-ctx.Done():
-				close(jobs)
-				wg.Wait()
 				return
 			}
 		}
-		close(jobs)
-		wg.Wait()
 	}()
 	out := make(map[string]remoteDefaultModelPricing, len(models))
+	failed := make(map[string]error)
+	succeeded := make([]string, 0, len(models))
 	for item := range results {
+		if item.err != nil {
+			failed[item.model] = item.err
+			continue
+		}
 		out[item.model] = item.pricing
+		succeeded = append(succeeded, item.model)
 	}
-	s.fillOfficialPricingFallback(ctx, out, models, includeImageModes...)
-	return out
+	// A successful "not found" response may use the public reference catalog.
+	// A failed upstream read must stay failed, even if a fallback price exists.
+	s.fillOfficialPricingFallback(ctx, out, succeeded, includeImageModes...)
+	return out, failed
 }
 
 func manualPricingIndex(items []remoteModelPricing) map[string][]*remoteModelPricing {

@@ -26,6 +26,10 @@ type publicMonitorWarmer interface {
 	StopMonitorBackgroundWork()
 }
 
+type publicPricingWarmer interface {
+	WarmPublicPricing(context.Context) (int, error)
+}
+
 type channelStatisticsWarmer interface {
 	WarmChannelStatistics(context.Context) (int, error)
 	StopStatisticsBackgroundWork()
@@ -48,9 +52,11 @@ type Scheduler struct {
 	channelProfit             channelProfitChecker
 	channelProfitRunning      atomic.Bool
 	publicMonitor             publicMonitorWarmer
+	publicPricing             publicPricingWarmer
 	publicMonitorRunning      atomic.Bool
 	publicMonitorMu           sync.Mutex
 	publicMonitorCancel       context.CancelFunc
+	publicPricingCancel       context.CancelFunc
 	publicMonitorStopped      bool
 	publicMonitorStartupWG    sync.WaitGroup
 	publicMonitorID           cron.EntryID
@@ -106,6 +112,9 @@ func New(
 	// Avoid a typed nil interface in callers that do not configure relay stations.
 	if relaySvc != nil {
 		s.publicMonitor = relaySvc
+		if warmer, ok := any(relaySvc).(publicPricingWarmer); ok {
+			s.publicPricing = warmer
+		}
 	}
 	if warmer, ok := channelProfit.(channelStatisticsWarmer); ok {
 		s.channelStatistics = warmer
@@ -300,6 +309,9 @@ func (s *Scheduler) Stop() {
 	if s.publicMonitorCancel != nil {
 		s.publicMonitorCancel()
 	}
+	if s.publicPricingCancel != nil {
+		s.publicPricingCancel()
+	}
 	if s.channelStatisticsCancel != nil {
 		s.channelStatisticsCancel()
 	}
@@ -370,10 +382,32 @@ func (s *Scheduler) runPublicMonitorWarmup() {
 	queued, err := s.publicMonitor.WarmPublicMonitors(ctx)
 	if s.log != nil {
 		if err != nil {
-			// Do not log upstream errors or credentials carried by an implementation.
 			s.log.Warn("public group monitor warmup failed", "queued", queued)
 		} else if queued > 0 {
 			s.log.Debug("public group monitor warmup queued", "queued", queued)
+		}
+	}
+	if s.publicPricing == nil {
+		return
+	}
+	s.publicMonitorMu.Lock()
+	if s.publicMonitorStopped {
+		s.publicMonitorMu.Unlock()
+		return
+	}
+	pricingCtx, pricingCancel := context.WithTimeout(context.Background(), publicMonitorWarmTimeout)
+	s.publicPricingCancel = pricingCancel
+	s.publicMonitorMu.Unlock()
+	pricingQueued, pricingErr := s.publicPricing.WarmPublicPricing(pricingCtx)
+	pricingCancel()
+	s.publicMonitorMu.Lock()
+	s.publicPricingCancel = nil
+	s.publicMonitorMu.Unlock()
+	if s.log != nil {
+		if pricingErr != nil {
+			s.log.Warn("public model pricing warmup failed", "queued", pricingQueued)
+		} else if pricingQueued > 0 {
+			s.log.Debug("public model pricing warmup queued", "queued", pricingQueued)
 		}
 	}
 }
