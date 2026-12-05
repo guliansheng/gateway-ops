@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/guliansheng/gateway-ops/internal/relay"
 	"github.com/guliansheng/gateway-ops/internal/storage"
+	"gorm.io/gorm"
 )
 
 func registerRelayStations(g *gin.RouterGroup, d *Deps) {
@@ -40,6 +42,7 @@ func registerRelayStations(g *gin.RouterGroup, d *Deps) {
 	gp.POST("/:id/accounts/copy", func(c *gin.Context) { copyRelayStationAccounts(c, d) })
 	gp.GET("/:id/users/:user_id/balance-history", func(c *gin.Context) { relayStationUserBalanceHistory(c, d) })
 	gp.GET("/:id/accounts/:external_id/models", func(c *gin.Context) { relayStationAccountModels(c, d) })
+	gp.GET("/:id/accounts/:external_id/usage-archives", func(c *gin.Context) { relayStationAccountUsageArchives(c, d) })
 	gp.POST("/:id/accounts/:external_id/test", func(c *gin.Context) { relayStationTestAccount(c, d) })
 	gp.POST("/:id/accounts/:external_id/cache-test", func(c *gin.Context) { relayStationAccountCacheTest(c, d) })
 	gp.GET("/:id/accounts/:external_id/model-whitelist", func(c *gin.Context) { relayStationAccountModelWhitelist(c, d) })
@@ -234,6 +237,46 @@ type relayUsageView struct {
 	Accounts       []relayUsageAccountView `json:"accounts"`
 	Complete       bool                    `json:"complete"`
 	FailedAccounts int                     `json:"failed_accounts"`
+}
+
+// Explicit management projection: never serialize the storage archive itself.
+// Null attribution fields preserve unknown/unbound values rather than implying 0.
+type relayAccountUsageArchiveView struct {
+	ID                 uint      `json:"id"`
+	AccountExternalID  int64     `json:"account_external_id"`
+	ChannelID          *uint     `json:"channel_id"`
+	UpstreamGroup      string    `json:"upstream_group"`
+	CostMultiplier     *float64  `json:"cost_multiplier"`
+	UserChargeExcluded bool      `json:"user_charge_excluded"`
+	Since              time.Time `json:"since"`
+	Until              time.Time `json:"until"`
+	QueryTimezone      string    `json:"query_timezone"`
+	QueryStartDate     string    `json:"query_start_date"`
+	QueryEndDate       string    `json:"query_end_date"`
+	CapturedAt         time.Time `json:"captured_at"`
+	UserCharge         float64   `json:"user_charge"`
+	BaseCost           float64   `json:"base_cost"`
+	AccountCost        float64   `json:"account_cost"`
+	CostsComplete      bool      `json:"costs_complete"`
+	BindingID          *uint     `json:"binding_id"`
+	Evidence           string    `json:"evidence"`
+}
+
+func accountUsageArchiveViews(records []storage.RelayAccountUsageArchive) []relayAccountUsageArchiveView {
+	views := make([]relayAccountUsageArchiveView, 0, len(records))
+	for _, record := range records {
+		views = append(views, relayAccountUsageArchiveView{
+			ID: record.ID, AccountExternalID: record.AccountExternalID,
+			ChannelID: record.MonitorChannelID, UpstreamGroup: record.UpstreamGroup,
+			CostMultiplier: record.CostMultiplier, UserChargeExcluded: record.UserChargeExcluded,
+			Since: record.Since, Until: record.Until, QueryTimezone: record.QueryTimezone,
+			QueryStartDate: record.QueryStartDate, QueryEndDate: record.QueryEndDate,
+			CapturedAt: record.CapturedAt, UserCharge: record.UserCharge,
+			BaseCost: record.BaseCost, AccountCost: record.AccountCost,
+			CostsComplete: record.CostsComplete, BindingID: record.BindingID, Evidence: record.Evidence,
+		})
+	}
+	return views
 }
 
 type relayGroupOption struct {
@@ -992,14 +1035,8 @@ func updateRelayCostOverrides(c *gin.Context, d *Deps) {
 		return
 	}
 	if in.Clear {
-		for _, accountID := range in.AccountExternalIDs {
-			if err := d.RelayStations.DeleteCostOverride(stationID, accountID); err != nil {
-				fail(c, http.StatusInternalServerError, err)
-				return
-			}
-		}
-		if err := d.Relay.ReconcileManualChannelLinks(); err != nil {
-			fail(c, http.StatusInternalServerError, fmt.Errorf("成本绑定已清除，但自动关联同步失败: %w", err))
+		if err := d.Relay.SetAccountCostOverrides(c.Request.Context(), stationID, in.AccountExternalIDs, nil); err != nil {
+			fail(c, http.StatusInternalServerError, err)
 			return
 		}
 		relayStationOverview(c, d)
@@ -1046,22 +1083,11 @@ func updateRelayCostOverrides(c *gin.Context, d *Deps) {
 		fail(c, http.StatusBadRequest, errors.New("成本绑定模式必须是 channel_group 或 manual"))
 		return
 	}
-	for _, accountID := range in.AccountExternalIDs {
-		if _, err := d.RelayStations.FindAccountByExternalID(stationID, accountID); err != nil {
-			fail(c, http.StatusBadRequest, fmt.Errorf("账号 %d 不存在或快照已过期", accountID))
-			return
-		}
-		if err := d.RelayStations.UpsertCostOverride(&storage.RelayAccountCostOverride{
-			RelayStationID: stationID, RelayAccountExternalID: accountID, Mode: in.Mode,
-			MonitorChannelID: in.MonitorChannelID, UpstreamGroup: in.UpstreamGroup,
-			ManualMultiplier: in.ManualMultiplier,
-		}); err != nil {
-			fail(c, http.StatusInternalServerError, err)
-			return
-		}
-	}
-	if err := d.Relay.ReconcileManualChannelLinks(); err != nil {
-		fail(c, http.StatusInternalServerError, fmt.Errorf("成本绑定已保存，但自动关联同步失败: %w", err))
+	if err := d.Relay.SetAccountCostOverrides(c.Request.Context(), stationID, in.AccountExternalIDs, &storage.RelayAccountCostOverride{
+		Mode: in.Mode, MonitorChannelID: in.MonitorChannelID, UpstreamGroup: in.UpstreamGroup,
+		ManualMultiplier: in.ManualMultiplier,
+	}); err != nil {
+		fail(c, http.StatusInternalServerError, err)
 		return
 	}
 	relayStationOverview(c, d)
@@ -1738,6 +1764,68 @@ type relayAccountTestInput struct {
 type relayGroupTestInput struct {
 	Model string `json:"model"`
 	Count int    `json:"count"`
+}
+
+func relayStationAccountUsageArchives(c *gin.Context, d *Deps) {
+	c.Header("Cache-Control", "no-store")
+	stationRaw, accountRaw := c.Param("id"), c.Param("external_id")
+	stationID, stationErr := strconv.ParseUint(stationRaw, 10, strconv.IntSize)
+	if !archivePositiveDecimal(stationRaw) || stationErr != nil || stationID == 0 {
+		fail(c, http.StatusBadRequest, errors.New("中转站 ID 无效"))
+		return
+	}
+	accountID, accountErr := strconv.ParseInt(accountRaw, 10, 64)
+	if !archivePositiveDecimal(accountRaw) || accountErr != nil || accountID <= 0 {
+		fail(c, http.StatusBadRequest, errors.New("账号 ID 无效"))
+		return
+	}
+	query, err := url.ParseQuery(c.Request.URL.RawQuery)
+	limit := 50
+	if err == nil {
+		for key, values := range query {
+			if key != "limit" || len(values) != 1 || !archivePositiveDecimal(values[0]) {
+				err = errors.New("invalid archive query")
+				break
+			}
+			limit, err = strconv.Atoi(values[0])
+			if err != nil || limit < 1 || limit > 200 {
+				err = errors.New("invalid archive limit")
+				break
+			}
+		}
+	}
+	if err != nil {
+		fail(c, http.StatusBadRequest, errors.New("归档查询参数无效，limit 必须是 1 到 200 的正整数"))
+		return
+	}
+	if d == nil || d.Relay == nil {
+		fail(c, http.StatusServiceUnavailable, errors.New("账号财务归档服务不可用"))
+		return
+	}
+	// Account mirrors are replaceable; this reads only the durable history, so
+	// a removed account can still be queried without an upstream request.
+	records, err := d.Relay.AccountUsageArchives(c.Request.Context(), uint(stationID), accountID, limit)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			fail(c, http.StatusNotFound, errors.New("中转站不存在"))
+		} else {
+			fail(c, http.StatusServiceUnavailable, errors.New("读取账号财务归档失败"))
+		}
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": accountUsageArchiveViews(records)})
+}
+
+func archivePositiveDecimal(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	for _, value := range raw {
+		if value < '0' || value > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func relayStationAccountModels(c *gin.Context, d *Deps) {

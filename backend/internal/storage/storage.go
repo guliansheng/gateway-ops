@@ -149,7 +149,13 @@ func AutoMigrate(db *gorm.DB) error {
 		&RelayAccountGroup{},
 		&RelayAccountCostOverride{},
 		&RelayAccountAdjustmentLog{},
+		&RelayAccountFinancialBinding{},
+		&relayAccountFinancialObservation{},
+		&RelayAccountUsageArchive{},
 	); err != nil {
+		return err
+	}
+	if err := migrateRelayAccountFinancialHistory(db); err != nil {
 		return err
 	}
 	// Keep the existing channel row as the durable owner of monitoring history,

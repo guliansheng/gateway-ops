@@ -101,7 +101,7 @@ func TestPrepareChannelStatisticsCopiesSiteAliases(t *testing.T) {
 		}
 	}
 	repo, _ := newDegradationRunSQL(t,
-		degradationRunSQLStep{contains: `SELECT id, base_url, api_key_cipher FROM "relay_stations"`, columns: []string{"id", "base_url", "api_key_cipher"}, rows: [][]driver.Value{{int64(1), "https://station.fixture", key}}, check: check},
+		degradationRunSQLStep{contains: `SELECT id, base_url, api_key_cipher, financial_source_key FROM "relay_stations"`, columns: []string{"id", "base_url", "api_key_cipher", "financial_source_key"}, rows: [][]driver.Value{{int64(1), "https://station.fixture", key, ""}}, check: check},
 		degradationRunSQLStep{contains: `SELECT relay_station_id, external_id, base_url, user_charge_excluded, rate_multiplier, rate_source FROM "relay_accounts"`, columns: []string{"relay_station_id", "external_id", "base_url", "user_charge_excluded", "rate_multiplier", "rate_source"}},
 		degradationRunSQLStep{contains: `SELECT relay_station_id, relay_account_external_id, mode, monitor_channel_id, upstream_group, manual_multiplier FROM "relay_account_cost_overrides"`, columns: []string{"relay_station_id", "relay_account_external_id", "mode", "monitor_channel_id", "upstream_group", "manual_multiplier"}},
 	)

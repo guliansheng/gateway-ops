@@ -123,6 +123,9 @@ func (s *Service) CopyAccounts(ctx context.Context, stationID uint, in CopyAccou
 	}
 	byStation := make(map[uint]copyStation, len(stations))
 	for _, station := range stations {
+		if err := s.checkAccountFinancialSource(station); err != nil {
+			return result, ErrAccountCopyUnavailable
+		}
 		baseURL, normalizeErr := normalizeBaseURL(station.BaseURL)
 		if normalizeErr != nil || strings.TrimSpace(station.APIKeyCipher) == "" {
 			return result, ErrInvalidCopyAccountsInput
@@ -373,6 +376,15 @@ func copyTransientExtra(key string) bool {
 func (s *Service) syncAccountCopyTarget(ctx context.Context, target copyStation) error {
 	s.dynamicMonitorMu.Lock()
 	defer s.dynamicMonitorMu.Unlock()
+	if s.accountFinancialStore != nil {
+		station, err := s.stations.FindByIDContext(ctx, target.station.ID)
+		if err != nil || s.checkAccountFinancialSource(*station) != nil || accountFinancialSourceKey(station.BaseURL) != accountFinancialSourceKey(target.baseURL) {
+			return ErrAccountCopyUnavailable
+		}
+		if err := s.observeStationFinancialBindings(ctx, station.ID); err != nil {
+			return ErrAccountCopyUnavailable
+		}
+	}
 	accounts := make([]remoteAccount, 0)
 	seen := make(map[int64]bool)
 	const pageSize, maxPages = 100, 100
@@ -442,7 +454,16 @@ func (s *Service) syncAccountCopyTarget(ctx context.Context, target copyStation)
 			links = append(links, storage.RelayAccountSnapshotLink{AccountExternalID: account.ID, GroupExternalID: groupID})
 		}
 	}
-	if err := s.stations.RefreshAccountCopySnapshot(ctx, target.station.ID, local, links, now); err != nil {
+	if err := s.observeStationFinancialBindings(ctx, target.station.ID); err != nil {
+		return ErrAccountCopyUnavailable
+	}
+	s.accountFinancialMu.Lock()
+	err := s.stations.RefreshAccountCopySnapshot(ctx, target.station.ID, local, links, now)
+	s.accountFinancialMu.Unlock()
+	if err != nil {
+		return ErrAccountCopyUnavailable
+	}
+	if err := s.observeStationFinancialBindingsConfirmed(ctx, target.station.ID, true); err != nil {
 		return ErrAccountCopyUnavailable
 	}
 	return nil

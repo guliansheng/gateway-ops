@@ -495,6 +495,28 @@ export interface RelayUsageView {
   failed_accounts: number
 }
 
+/** Immutable capture evidence; overlapping query intervals must not be summed. */
+export interface RelayAccountUsageArchive {
+  id: number
+  account_external_id: number
+  channel_id: number | null
+  upstream_group: string
+  cost_multiplier: number | null
+  user_charge_excluded: boolean
+  since: string
+  until: string
+  query_timezone: string
+  query_start_date: string
+  query_end_date: string
+  captured_at: string
+  user_charge: number
+  base_cost: number
+  account_cost: number
+  costs_complete: boolean
+  binding_id: number | null
+  evidence: string
+}
+
 export interface RelayRecentUsage {
   id: number
   user_id: number

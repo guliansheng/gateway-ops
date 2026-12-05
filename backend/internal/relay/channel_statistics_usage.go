@@ -32,11 +32,12 @@ type ChannelStatisticsInputs struct {
 }
 
 type channelStatisticsStation struct {
-	id        uint
-	baseURL   string
-	apiKey    string
-	accounts  []storage.RelayAccount
-	overrides []storage.RelayAccountCostOverride
+	id                uint
+	baseURL           string
+	apiKey            string
+	accounts          []storage.RelayAccount
+	overrides         []storage.RelayAccountCostOverride
+	financialBindings []storage.RelayAccountFinancialBinding
 }
 
 // ChannelStatisticsUsage is a complete financial projection. Closed 24-hour
@@ -57,6 +58,12 @@ var (
 // relay station. The hash covers every stable source, credential, binding and
 // rate field used by the collector while excluding runtime/sync/metric fields.
 func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []storage.Channel) (ChannelStatisticsInputs, error) {
+	// All local source/mirror projections must describe the same generation.
+	// Snapshot and endpoint commits use this short lock; upstream I/O never does.
+	if s != nil {
+		s.accountFinancialMu.Lock()
+		defer s.accountFinancialMu.Unlock()
+	}
 	result := ChannelStatisticsInputs{channels: make([]storage.Channel, 0, len(channels)), rates: make(map[uint][]storage.RateSnapshot)}
 	for _, channel := range channels {
 		result.channels = append(result.channels, storage.Channel{ID: channel.ID, SiteURL: channel.SiteURL, SiteAliases: append([]string(nil), channel.SiteAliases...), BalanceMode: channel.BalanceMode, MonitorEnabled: channel.MonitorEnabled})
@@ -83,6 +90,13 @@ func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []stora
 	if err != nil {
 		return result, errChannelStatisticsPrepare
 	}
+	financialByStation := make(map[uint][]storage.RelayAccountFinancialBinding)
+	if s.accountFinancialStore != nil {
+		financialByStation, err = s.accountFinancialStore.ListAccountFinancialBindings(ctx, stationIDs)
+		if err != nil {
+			return result, errChannelStatisticsPrepare
+		}
+	}
 	if s.rates != nil {
 		ids := make([]uint, 0, len(channels))
 		for _, channel := range channels {
@@ -98,6 +112,9 @@ func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []stora
 		if err := ctx.Err(); err != nil {
 			return ChannelStatisticsInputs{}, err
 		}
+		if s.accountFinancialStore != nil && station.FinancialSourceKey != "" && station.FinancialSourceKey != accountFinancialSourceKey(station.BaseURL) {
+			return ChannelStatisticsInputs{}, errChannelStatisticsPrepare
+		}
 		apiKey := station.APIKeyCipher
 		if s.cipher == nil && apiKey != "" {
 			return ChannelStatisticsInputs{}, errChannelStatisticsPrepare
@@ -110,8 +127,9 @@ func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []stora
 		}
 		result.stations = append(result.stations, channelStatisticsStation{
 			id: station.ID, baseURL: station.BaseURL, apiKey: apiKey,
-			accounts:  relayAccountsFromStatistics(accountsByStation[station.ID]),
-			overrides: relayOverridesFromStatistics(overridesByStation[station.ID]),
+			accounts:          relayAccountsFromStatistics(accountsByStation[station.ID]),
+			overrides:         relayOverridesFromStatistics(overridesByStation[station.ID]),
+			financialBindings: financialByStation[station.ID],
 		})
 	}
 	result.ScopeHash, err = channelStatisticsScopeHash(result.channels, result.stations, result.rates)
@@ -182,6 +200,14 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 	if err != nil {
 		return result, errChannelStatisticsCollect
 	}
+	location, err := time.LoadLocation(query.Get("timezone"))
+	if err != nil {
+		return result, errChannelStatisticsCollect
+	}
+	archiveSince, err := time.ParseInLocation(time.DateOnly, query.Get("start_date"), location)
+	if err != nil {
+		return result, errChannelStatisticsCollect
+	}
 	if s == nil || s.client == nil {
 		return result, errChannelStatisticsCollect
 	}
@@ -201,14 +227,8 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 	}
 	plans := make([]stationPlan, 0, len(inputs.stations))
 	for _, station := range inputs.stations {
-		accounts := station.accounts
 		bindings := channelStatisticsStationBindings(inputs.channels, station, inputs.rates)
-		excluded := make(map[int64]struct{})
-		for _, account := range accounts {
-			if account.UserChargeExcluded {
-				excluded[account.ExternalID] = struct{}{}
-			}
-		}
+		excluded := stationFinancialExclusions(station)
 		plans = append(plans, stationPlan{station: station, bindings: bindings, excluded: excluded})
 		aggregateTasks = append(aggregateTasks, requestTask{stationID: station.id, baseURL: station.baseURL, apiKey: station.apiKey})
 		ids := make(map[int64]struct{}, len(bindings)+len(excluded))
@@ -231,10 +251,12 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 	}
 
 	type response struct {
-		task  requestTask
-		stats channelStatisticsRemote
-		err   error
+		task       requestTask
+		stats      channelStatisticsRemote
+		err        error
+		capturedAt time.Time
 	}
+	var archives []storage.RelayAccountUsageArchive
 	runTasks := func(tasks []requestTask) ([]response, error) {
 		if len(tasks) == 0 {
 			return nil, ctx.Err()
@@ -256,7 +278,7 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 					stats := channelStatisticsRemote{requireCosts: task.requireCosts}
 					endpoint := channelStatisticsUsageStatsURL(task.baseURL, task.accountID, query)
 					err := s.getMonitorPageData(workCtx, endpoint, task.apiKey, &stats)
-					results <- response{task: task, stats: stats, err: err}
+					results <- response{task: task, stats: stats, err: err, capturedAt: time.Now().UTC()}
 					if err != nil {
 						cancel()
 					}
@@ -355,6 +377,30 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 			total.CostBasis = channelUsageCostBasis(basisEntries[channelID])
 			result.Channels[channelID] = total
 		}
+		if s.accountFinancialStore != nil {
+			queryKey, keyErr := storage.AccountUsageArchiveQueryKey(query.Get("timezone"), query.Get("start_date"), query.Get("end_date"))
+			if keyErr != nil {
+				return result, errChannelStatisticsCollect
+			}
+			plansByStation := make(map[uint]stationPlan, len(plans))
+			for _, plan := range plans {
+				plansByStation[plan.station.id] = plan
+			}
+			for _, sample := range accountResults {
+				plan := plansByStation[sample.task.stationID]
+				accountID := *sample.task.accountID
+				binding, bound := plan.bindings[accountID]
+				_, excluded := plan.excluded[accountID]
+				record := financialBindingRecord(plan.station, accountID, binding, bound, excluded)
+				record.QueryKey = queryKey
+				record.Since, record.Until = archiveSince, until
+				record.QueryTimezone, record.QueryStartDate, record.QueryEndDate = query.Get("timezone"), query.Get("start_date"), query.Get("end_date")
+				record.CapturedAt = sample.capturedAt
+				record.UserCharge, record.BaseCost, record.AccountCost = sample.stats.totalActualCost, sample.stats.totalCost, sample.stats.totalAccountCost
+				record.CostsComplete = sample.stats.costsComplete
+				archives = append(archives, record)
+			}
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
@@ -364,6 +410,11 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 	}
 	for _, total := range result.Channels {
 		if !validChannelUsageAmount(total.Cost) || !validChannelUsageAmount(total.UserCharge) {
+			return result, errChannelStatisticsCollect
+		}
+	}
+	if s.accountFinancialStore != nil && len(archives) > 0 {
+		if err := s.accountFinancialStore.SaveAccountUsageArchives(ctx, archives); err != nil {
 			return result, errChannelStatisticsCollect
 		}
 	}
@@ -511,11 +562,11 @@ func channelStatisticsStationBindings(channels []storage.Channel, station channe
 			stationRates[channelID] = append(stationRates[channelID], rate)
 		}
 	}
-	bindings := resolveChannelUsageCostBindings(channels, station.accounts, station.overrides, stationRates)
+	bindings := resolveChannelUsageCostBindings(channels, financialLiveAccounts(station), station.overrides, stationRates)
 	for accountID, binding := range explicit {
 		bindings[accountID] = binding
 	}
-	return bindings
+	return withHistoricalFinancialBindings(channels, station, bindings)
 }
 
 // channelStatisticsRemote requires user charge for every request, and both
@@ -527,10 +578,12 @@ type channelStatisticsRemote struct {
 	totalAccountCost float64
 	valid            bool
 	requireCosts     bool
+	costsComplete    bool
 }
 
 func (r *channelStatisticsRemote) UnmarshalJSON(data []byte) error {
 	r.valid = false
+	r.costsComplete = false
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -560,6 +613,9 @@ func (r *channelStatisticsRemote) UnmarshalJSON(data []byte) error {
 			return err
 		}
 	}
+	_, hasBase := raw["total_cost"]
+	_, hasAccount := raw["total_account_cost"]
+	r.costsComplete = hasBase && hasAccount
 	r.valid = true
 	return nil
 }
@@ -570,7 +626,7 @@ func (r *channelStatisticsRemote) monitorPageValid() bool { return r != nil && r
 // values are reduced to SHA-256 digests before JSON encoding and never leave
 // this process as JSON or logs.
 func channelStatisticsScopeHash(channels []storage.Channel, stations []channelStatisticsStation, rates map[uint][]storage.RateSnapshot) (string, error) {
-	return channelStatisticsScopeHashVersion(channels, stations, rates, 4, false)
+	return channelStatisticsScopeHashVersion(channels, stations, rates, 5, false)
 }
 
 func channelStatisticsScopeHashVersion(channels []storage.Channel, stations []channelStatisticsStation, rates map[uint][]storage.RateSnapshot, version int, omitAliases bool) (string, error) {
@@ -586,6 +642,7 @@ func channelStatisticsScopeHashVersion(channels []storage.Channel, stations []ch
 		BaseURL, CredentialDigest string
 		Accounts                  []any
 		Overrides                 []any
+		FinancialBindings         []any `json:",omitempty"`
 	}
 	type ratePart struct {
 		ChannelID              uint
@@ -606,7 +663,11 @@ func channelStatisticsScopeHashVersion(channels []storage.Channel, stations []ch
 	sp := make([]stationPart, 0, len(stations))
 	for _, station := range stations {
 		sum := sha256.Sum256([]byte(station.apiKey))
-		orderedAccounts := append([]storage.RelayAccount(nil), station.accounts...)
+		accountInputs := station.accounts
+		if version >= 5 {
+			accountInputs = financialLiveAccounts(station)
+		}
+		orderedAccounts := append([]storage.RelayAccount(nil), accountInputs...)
 		sort.Slice(orderedAccounts, func(i, j int) bool { return orderedAccounts[i].ExternalID < orderedAccounts[j].ExternalID })
 		accounts := make([]any, 0, len(orderedAccounts))
 		for _, a := range orderedAccounts {
@@ -632,7 +693,27 @@ func channelStatisticsScopeHashVersion(channels []storage.Channel, stations []ch
 				Manual  *float64
 			}{o.RelayAccountExternalID, o.Mode, o.MonitorChannelID, o.UpstreamGroup, o.ManualMultiplier})
 		}
-		sp = append(sp, stationPart{station.id, station.baseURL, hex.EncodeToString(sum[:]), accounts, overrides})
+		var financial []any
+		if version >= 5 {
+			live := make(map[int64]bool, len(station.accounts))
+			for _, account := range financialLiveAccounts(station) {
+				live[account.ExternalID] = true
+			}
+			for _, record := range financialBindingsForStation(station) {
+				if live[record.AccountExternalID] {
+					continue
+				}
+				financial = append(financial, struct {
+					AccountID  int64
+					ChannelID  *uint
+					Group      string
+					Multiplier *float64
+					Excluded   bool
+					Evidence   string
+				}{record.AccountExternalID, record.MonitorChannelID, record.UpstreamGroup, record.CostMultiplier, record.UserChargeExcluded, record.Evidence})
+			}
+		}
+		sp = append(sp, stationPart{station.id, station.baseURL, hex.EncodeToString(sum[:]), accounts, overrides, financial})
 	}
 	sort.Slice(sp, func(i, j int) bool { return sp[i].ID < sp[j].ID })
 	rp := make([]ratePart, 0)

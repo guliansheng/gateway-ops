@@ -211,6 +211,15 @@ try {
   await page.getByRole("dialog").waitFor({ state: "hidden" })
   console.log("PASS: narrow-screen account filtering, selection, sorting and action-column configuration")
 
+  await firstAccountRow.getByRole("button", { name: `删除账号${accounts[0].name}`, exact: true }).click()
+  const deleteConfirmation = page.getByRole("alertdialog", { name: `删除账号“${accounts[0].name}”？`, exact: true })
+  await deleteConfirmation.getByText("将从当前中转站真实删除该账号及其调度配置，操作不可恢复；运维系统保留已确认的渠道财务关联、用户扣费排除标记和已归档的历史金额。", { exact: true }).waitFor()
+  assert.equal(await deleteConfirmation.getByText("历史使用记录不会被删除", { exact: false }).count(), 0, "do not promise upstream log retention")
+  await deleteConfirmation.getByRole("button", { name: "取消", exact: true }).click()
+  await deleteConfirmation.waitFor({ state: "hidden" })
+  assert.equal(writes.length, 0, "canceling account deletion must not mutate data")
+  console.log("PASS: account deletion warns of irreversibility, retains archived financial data and cancels without writes")
+
   await switchModule(page, "groups")
   const groupRows = page.locator("[data-group-management-row]")
   await page.getByRole("combobox", { name: "筛选分组类型", exact: true }).click()

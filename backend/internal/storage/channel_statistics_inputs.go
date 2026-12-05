@@ -6,9 +6,10 @@ import "context"
 // collector. JSON serialization is disabled, including the encrypted admin key.
 // Runtime JSON is never selected.
 type ChannelStatisticsStationInput struct {
-	ID           uint   `json:"-"`
-	BaseURL      string `json:"-"`
-	APIKeyCipher string `json:"-"`
+	ID                 uint   `json:"-"`
+	BaseURL            string `json:"-"`
+	APIKeyCipher       string `json:"-"`
+	FinancialSourceKey string `json:"-"`
 }
 
 // ChannelStatisticsAccountInput contains stable accounting fields only. The
@@ -37,7 +38,7 @@ type ChannelStatisticsOverrideInput struct {
 func (r *RelayStations) ListChannelStatisticsStations(ctx context.Context) ([]ChannelStatisticsStationInput, error) {
 	var rows []ChannelStatisticsStationInput
 	err := r.db.WithContext(ctx).Model(&RelayStation{}).
-		Select("id, base_url, api_key_cipher").Order("id ASC").Find(&rows).Error
+		Select("id, base_url, api_key_cipher, financial_source_key").Order("id ASC").Find(&rows).Error
 	return rows, err
 }
 

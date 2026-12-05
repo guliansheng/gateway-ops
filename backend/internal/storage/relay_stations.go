@@ -401,8 +401,30 @@ func (r *RelayStations) ReplaceSnapshot(
 	newAccountMatchMode string,
 	newAccountMatchPattern string,
 	syncedAt time.Time,
+	financialSourceKeys ...string,
 ) error {
+	if len(financialSourceKeys) > 1 || (len(financialSourceKeys) == 1 && !validAccountFinancialKey(financialSourceKeys[0])) {
+		return errors.New("invalid account snapshot financial source")
+	}
 	return r.db.Transaction(func(tx *gorm.DB) error {
+		sourceChanged := false
+		if len(financialSourceKeys) == 1 {
+			var station RelayStation
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id, financial_source_key").First(&station, stationID).Error; err != nil {
+				return err
+			}
+			sourceChanged = station.FinancialSourceKey != "" && station.FinancialSourceKey != financialSourceKeys[0]
+			if sourceChanged {
+				// Current overrides/rates refer to the previous endpoint. Durable
+				// financial identities and archives are deliberately not touched.
+				if err := tx.Where("relay_station_id = ?", stationID).Delete(&RelayAccountCostOverride{}).Error; err != nil {
+					return err
+				}
+				if err := tx.Where("relay_station_id = ? AND source = ?", stationID, RateSnapshotSourceRelayAccount).Delete(&RateSnapshot{}).Error; err != nil {
+					return err
+				}
+			}
+		}
 		if err := trackNewAccountTests(tx, stationID, accounts, syncedAt); err != nil {
 			return err
 		}
@@ -412,7 +434,9 @@ func (r *RelayStations) ReplaceSnapshot(
 		}
 		previousByExternalID := make(map[int64]RelayChannel, len(previous))
 		for _, channel := range previous {
-			previousByExternalID[channel.ExternalID] = channel
+			if !sourceChanged {
+				previousByExternalID[channel.ExternalID] = channel
+			}
 		}
 		var previousGroups []RelayGroup
 		if err := tx.Where("relay_station_id = ?", stationID).Find(&previousGroups).Error; err != nil {
@@ -420,7 +444,9 @@ func (r *RelayStations) ReplaceSnapshot(
 		}
 		previousGroupByExternalID := make(map[int64]RelayGroup, len(previousGroups))
 		for _, item := range previousGroups {
-			previousGroupByExternalID[item.ExternalID] = item
+			if !sourceChanged {
+				previousGroupByExternalID[item.ExternalID] = item
+			}
 		}
 		var previousAccounts []RelayAccount
 		if err := tx.Where("relay_station_id = ?", stationID).Find(&previousAccounts).Error; err != nil {
@@ -428,7 +454,9 @@ func (r *RelayStations) ReplaceSnapshot(
 		}
 		previousAccountByExternalID := make(map[int64]RelayAccount, len(previousAccounts))
 		for _, item := range previousAccounts {
-			previousAccountByExternalID[item.ExternalID] = item
+			if !sourceChanged {
+				previousAccountByExternalID[item.ExternalID] = item
+			}
 		}
 		if err := tx.Where("relay_account_id IN (?)", tx.Model(&RelayAccount{}).Select("id").Where("relay_station_id = ?", stationID)).Delete(&RelayAccountGroup{}).Error; err != nil {
 			return err
@@ -587,10 +615,13 @@ func (r *RelayStations) ReplaceSnapshot(
 				}
 			}
 		}
-		return tx.Model(&RelayStation{}).Where("id = ?", stationID).Updates(map[string]any{
-			"last_synced_at": syncedAt,
-			"last_error":     "",
-		}).Error
+		stationUpdates := map[string]any{
+			"last_synced_at": syncedAt, "last_error": "",
+		}
+		if len(financialSourceKeys) == 1 {
+			stationUpdates["financial_source_key"] = financialSourceKeys[0]
+		}
+		return tx.Model(&RelayStation{}).Where("id = ?", stationID).Updates(stationUpdates).Error
 	})
 }
 

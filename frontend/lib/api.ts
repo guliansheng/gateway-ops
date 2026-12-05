@@ -9,6 +9,7 @@
  */
 
 import { getAccessHeaders, isSameOriginRequest } from "@/lib/access-tracking"
+import type { RelayAccountUsageArchive } from "@/lib/api-types"
 
 const TOKEN_KEY = "uh_token"
 
@@ -140,6 +141,25 @@ export async function apiFetch<T = unknown>(
     return (body as { data: T }).data
   }
   return body as T
+}
+
+/** Reads local archived captures only, including for removed upstream accounts. */
+export function fetchRelayAccountUsageArchives(
+  stationID: number,
+  accountID: number,
+  limit = 50,
+  signal?: AbortSignal,
+): Promise<RelayAccountUsageArchive[]> {
+  if (!Number.isSafeInteger(stationID) || stationID <= 0 || !Number.isSafeInteger(accountID) || accountID <= 0) {
+    throw new RangeError("中转站或账号 ID 无效")
+  }
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+    throw new RangeError("limit 必须是 1 到 200 的正整数")
+  }
+  return apiFetch<RelayAccountUsageArchive[]>(
+    `/relay-stations/${stationID}/accounts/${accountID}/usage-archives?limit=${limit}`,
+    { method: "GET", cache: "no-store", signal },
+  )
 }
 
 export const TOKEN_STORAGE_KEY = TOKEN_KEY

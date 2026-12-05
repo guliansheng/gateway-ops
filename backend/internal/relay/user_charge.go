@@ -14,7 +14,13 @@ import (
 // 运营口径：远端中转站和账号自身的扣费明细保持不变，只有首页 KPI、运营收支等
 // 汇总会剔除这些账号，用于“账号 A 实际走已关联渠道 B，避免重复统计”的场景。
 func (s *Service) SetUserChargeExcludedBatch(stationID uint, accountExternalIDs []int64, excluded bool) (AccountBatchActionResult, error) {
-	if _, err := s.stations.FindByID(stationID); err != nil {
+	s.dynamicMonitorMu.Lock()
+	defer s.dynamicMonitorMu.Unlock()
+	station, err := s.stations.FindByID(stationID)
+	if err != nil {
+		return AccountBatchActionResult{}, err
+	}
+	if err := s.checkAccountFinancialSource(*station); err != nil {
 		return AccountBatchActionResult{}, err
 	}
 	accounts, err := s.stations.ListAccounts(stationID)
@@ -44,10 +50,21 @@ func (s *Service) SetUserChargeExcludedBatch(stationID uint, accountExternalIDs 
 	if len(changed) == 0 {
 		return result, nil
 	}
-	if err := s.stations.SetAccountsUserChargeExcluded(stationID, changed, excluded); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := s.observeStationFinancialBindings(ctx, stationID); err != nil {
+		return result, errors.New("保存原历史财务口径失败，未修改排除设置")
+	}
+	s.accountFinancialMu.Lock()
+	err = s.stations.SetAccountsUserChargeExcluded(stationID, changed, excluded)
+	s.accountFinancialMu.Unlock()
+	if err != nil {
 		return result, err
 	}
 	result.Applied += len(changed)
+	if err := s.observeStationFinancialBindings(ctx, stationID); err != nil {
+		return result, errors.New("排除设置已更新，但保存历史财务口径失败，请重试同步")
+	}
 	return result, nil
 }
 
@@ -65,28 +82,25 @@ type ExcludedUserChargeSum struct {
 //
 // 扣费数据仍按账号原样保存，这里只是为汇总口径重新计算一遍可剔除的金额。
 func (s *Service) ExcludedUserCharge(ctx context.Context, rangeName string, since time.Time) (ExcludedUserChargeSum, error) {
-	stations, err := s.stations.List()
+	projection, err := s.readChannelFinancialMetricInputs(ctx, nil, false)
 	if err != nil {
 		return ExcludedUserChargeSum{}, err
 	}
+	stations, financialByStation := projection.stations, projection.history
 	result := ExcludedUserChargeSum{}
 	var failures []error
 	for _, station := range stations {
-		accounts, err := s.stations.ListAccounts(station.ID)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("station %d: %w", station.ID, err))
-			continue
-		}
+		accounts := projection.accounts[station.ID]
 		excludedIDs := make([]int64, 0)
-		for _, account := range accounts {
-			if account.UserChargeExcluded {
-				excludedIDs = append(excludedIDs, account.ExternalID)
-			}
+		input := channelStatisticsStation{id: station.ID, baseURL: station.BaseURL, accounts: accounts, financialBindings: financialByStation[station.ID]}
+		for accountID := range stationFinancialExclusions(input) {
+			excludedIDs = append(excludedIDs, accountID)
 		}
+		sort.Slice(excludedIDs, func(i, j int) bool { return excludedIDs[i] < excludedIDs[j] })
 		if len(excludedIDs) == 0 {
 			continue
 		}
-		usage, usageErr := s.usageStatsForAccountIDs(ctx, station.ID, rangeName, since, excludedIDs)
+		usage, usageErr := s.usageStatsForStationAccountIDs(ctx, station, rangeName, since, excludedIDs)
 		if usageErr != nil {
 			failures = append(failures, fmt.Errorf("station %d: %w", station.ID, usageErr))
 		}
@@ -118,25 +132,30 @@ type UnlinkedAccountCharge struct {
 // 首页拆分中的“未关联渠道账号扣费”。返回值在部分账号读取失败时仍可用，
 // 失败项用 Failed 标记，同时以 error 汇总原因。
 func (s *Service) UnlinkedAccounts(ctx context.Context, channels []storage.Channel, rangeName string, since time.Time) ([]UnlinkedAccountCharge, error) {
-	stations, err := s.stations.List()
+	projection, err := s.readChannelFinancialMetricInputs(ctx, channels, true)
 	if err != nil {
 		return nil, err
 	}
+	stations, financialByStation := projection.stations, projection.history
+	candidates, rates := projection.candidates, projection.rates
 	result := make([]UnlinkedAccountCharge, 0)
 	var failures []error
 	for _, station := range stations {
-		overrides, err := s.stations.ListCostOverrides(station.ID)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("station %d: %w", station.ID, err))
-			continue
+		overrides, accounts := projection.overrides[station.ID], projection.accounts[station.ID]
+		input := channelStatisticsStation{id: station.ID, baseURL: station.BaseURL, accounts: accounts, overrides: overrides, financialBindings: financialByStation[station.ID]}
+		bindings := channelStatisticsStationBindings(candidates, input, rates)
+		liveAccounts := financialLiveAccounts(input)
+		seen := make(map[int64]bool, len(liveAccounts))
+		for _, account := range liveAccounts {
+			seen[account.ExternalID] = true
 		}
-		accounts, err := s.stations.ListAccounts(station.ID)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("station %d: %w", station.ID, err))
-			continue
+		for _, record := range financialBindingsForStation(input) {
+			if !seen[record.AccountExternalID] {
+				liveAccounts = append(liveAccounts, storage.RelayAccount{ExternalID: record.AccountExternalID, Name: fmt.Sprintf("已删除账号 #%d", record.AccountExternalID), UserChargeExcluded: record.UserChargeExcluded})
+				seen[record.AccountExternalID] = true
+			}
 		}
-		bindings := resolveChannelUsageCostBindings(channels, accounts, overrides, nil)
-		unlinked := unlinkedAccounts(accounts, bindings)
+		unlinked := unlinkedAccounts(liveAccounts, bindings)
 		if len(unlinked) == 0 {
 			continue
 		}
@@ -144,7 +163,7 @@ func (s *Service) UnlinkedAccounts(ctx context.Context, channels []storage.Chann
 		for _, account := range unlinked {
 			unlinkedIDs = append(unlinkedIDs, account.ExternalID)
 		}
-		usage, usageErr := s.usageStatsForAccountIDs(ctx, station.ID, rangeName, since, unlinkedIDs)
+		usage, usageErr := s.usageStatsForStationAccountIDs(ctx, station, rangeName, since, unlinkedIDs)
 		if usageErr != nil {
 			failures = append(failures, fmt.Errorf("station %d: %w", station.ID, usageErr))
 		}

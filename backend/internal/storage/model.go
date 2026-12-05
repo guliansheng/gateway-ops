@@ -439,9 +439,12 @@ func (OperationLedgerEntry) TableName() string { return "operation_ledger_entrie
 // RelayStation 是要分析的 Sub2API 中转站。管理员 API Key 仅以密文保存，
 // 不会从 API 返回给前端。
 type RelayStation struct {
-	ID                              uint   `gorm:"primaryKey" json:"id"`
-	Name                            string `gorm:"size:128;not null;uniqueIndex" json:"name"`
-	BaseURL                         string `gorm:"size:512;not null" json:"base_url"`
+	ID      uint   `gorm:"primaryKey" json:"id"`
+	Name    string `gorm:"size:128;not null;uniqueIndex" json:"name"`
+	BaseURL string `gorm:"size:512;not null" json:"base_url"`
+	// FinancialSourceKey identifies the endpoint represented by the local mirror.
+	// A URL switch must not reattribute the old mirror before a successful sync.
+	FinancialSourceKey              string `gorm:"size:64;not null;default:'';check:chk_relay_station_financial_source,financial_source_key = '' OR financial_source_key ~ '^[0-9a-f]{64}$'" json:"-"`
 	APIKeyCipher                    string `gorm:"type:text;not null" json:"-"`
 	AutoAdjustEnabled               bool   `gorm:"default:false" json:"auto_adjust_enabled"`
 	AutoAdjustNoProfitEnabled       bool   `gorm:"default:false" json:"auto_adjust_no_profit_enabled"`

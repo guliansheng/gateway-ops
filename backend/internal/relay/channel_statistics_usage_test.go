@@ -526,7 +526,7 @@ func TestChannelStatisticsPrepareLocalProjectionAndPrivateJSON(t *testing.T) {
 		}
 	}
 	repo, _ := newDegradationRunSQL(t,
-		degradationRunSQLStep{contains: `SELECT id, base_url, api_key_cipher FROM "relay_stations"`, columns: []string{"id", "base_url", "api_key_cipher"}, rows: [][]driver.Value{{int64(1), "https://no-network.fixture", key}}, check: check},
+		degradationRunSQLStep{contains: `SELECT id, base_url, api_key_cipher, financial_source_key FROM "relay_stations"`, columns: []string{"id", "base_url", "api_key_cipher", "financial_source_key"}, rows: [][]driver.Value{{int64(1), "https://no-network.fixture", key, ""}}, check: check},
 		degradationRunSQLStep{contains: `SELECT relay_station_id, external_id, base_url, user_charge_excluded, rate_multiplier, rate_source FROM "relay_accounts"`, columns: []string{"relay_station_id", "external_id", "base_url", "user_charge_excluded", "rate_multiplier", "rate_source"}, rows: [][]driver.Value{{int64(1), int64(11), "https://channel.example.test", true, .25, "fixture"}}, check: check},
 		degradationRunSQLStep{contains: `SELECT relay_station_id, relay_account_external_id, mode, monitor_channel_id, upstream_group, manual_multiplier FROM "relay_account_cost_overrides"`, columns: []string{"relay_station_id", "relay_account_external_id", "mode", "monitor_channel_id", "upstream_group", "manual_multiplier"}, rows: [][]driver.Value{{int64(1), int64(11), "channel_group", int64(1), "group", .25}}, check: check},
 	)

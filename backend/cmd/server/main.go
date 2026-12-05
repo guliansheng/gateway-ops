@@ -146,6 +146,14 @@ func main() {
 		log.Info("initialized channel site alias suggestions from linked relay accounts", "count", count)
 	}
 	aliasInitCancel()
+	relaySvc.EnableAccountFinancialHistory()
+	financialInitCtx, financialInitCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	financialInitErr := relaySvc.ObserveAccountFinancialHistory(financialInitCtx)
+	financialInitCancel()
+	if financialInitErr != nil {
+		log.Error("preserve account financial history failed; refusing to start collectors")
+		os.Exit(1)
+	}
 	// Rebuild only derived local links/rates before any balance or financial
 	// refresh can consume links created by an older attribution rule.
 	if err := relaySvc.ReconcileManualChannelLinks(); err != nil {

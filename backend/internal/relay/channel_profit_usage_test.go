@@ -40,7 +40,7 @@ func TestChannelProfitUsageAggregationPartialAndInvalidAmounts(t *testing.T) {
 			s := NewService(repo, nil)
 			s.client = &http.Client{Transport: profitNoNetworkTransport{t}}
 			since := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
-			s.usageCache[accountUsageCacheKey(1, "today", since, []int64{11, 12})] = usageCacheEntry{ExpiresAt: time.Now().Add(time.Minute), Summary: UsageSummary{Accounts: tc.stats}}
+			s.usageCache[stationUsageCacheKey(storage.RelayStation{ID: 1}, accountUsageCacheKey(1, "today", since, []int64{11, 12}))] = usageCacheEntry{ExpiresAt: time.Now().Add(time.Minute), Summary: UsageSummary{Accounts: tc.stats}}
 			got, err := s.MonitoredChannelUsageTotals(context.Background(), []storage.Channel{{ID: 7, MonitorEnabled: true, BalanceMode: storage.BalanceModeAuto, SiteURL: "https://channel.invalid"}}, "today", since)
 			if err != nil || got[7].MatchedAccountCount != 2 || got[7].Complete != tc.complete || got[7].UserCharge != tc.wantRevenue || got[7].Cost != tc.wantCost {
 				t.Fatalf("got=%+v err=%v", got, err)
@@ -66,7 +66,7 @@ func TestChannelProfitUsageOnlyFetchesEnabledBindingsAndPreservesPausedAmbiguity
 	since := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
 	// Only ID 11 has a cached response. Fetching paused/ambiguously-bound IDs
 	// would hit an unexpected SQL step before reaching the forbidden transport.
-	s.usageCache[accountUsageCacheKey(1, "today", since, []int64{11})] = usageCacheEntry{ExpiresAt: time.Now().Add(time.Minute), Summary: UsageSummary{Accounts: map[int64]AccountUsageStats{11: {UserCharge: 1, AccountCost: 2}}}}
+	s.usageCache[stationUsageCacheKey(storage.RelayStation{ID: 1}, accountUsageCacheKey(1, "today", since, []int64{11}))] = usageCacheEntry{ExpiresAt: time.Now().Add(time.Minute), Summary: UsageSummary{Accounts: map[int64]AccountUsageStats{11: {UserCharge: 1, AccountCost: 2}}}}
 	got, err := s.MonitoredChannelUsageTotals(context.Background(), channels, "today", since)
 	if err != nil || got[1].MatchedAccountCount != 1 || got[2].MatchedAccountCount != 0 || got[3].MatchedAccountCount != 0 || got[4].MatchedAccountCount != 0 {
 		t.Fatalf("got=%+v err=%v", got, err)

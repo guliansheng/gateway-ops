@@ -126,7 +126,11 @@ type Service struct {
 	// usageSync records the Sub2API charge of a finished detection run. It is
 	// wired by NewService so unit tests that build a bare Service never issue
 	// background SQL against a scripted driver.
-	usageSync func(context.Context, degradationUsageJob)
+	usageSync             func(context.Context, degradationUsageJob)
+	accountFinancialStore accountFinancialHistoryStore
+	// Short local source/mirror/financial projection lock. Never hold during
+	// upstream I/O. Lock order: dynamicMonitorMu -> publicPricingConfigMu -> this.
+	accountFinancialMu sync.Mutex
 }
 
 func NewService(stations *storage.RelayStations, cipher *crypto.Cipher, deps ...any) *Service {
@@ -388,6 +392,9 @@ func (s *Service) Create(in CreateInput) (*storage.RelayStation, error) {
 }
 
 func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error) {
+	// Serialize endpoint changes with account deletion and snapshot commits.
+	s.dynamicMonitorMu.Lock()
+	defer s.dynamicMonitorMu.Unlock()
 	s.publicPricingConfigMu.Lock()
 	defer s.publicPricingConfigMu.Unlock()
 	station, err := s.stations.FindByID(id)
@@ -405,6 +412,16 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error)
 		baseURL, err := normalizeBaseURL(*in.BaseURL)
 		if err != nil {
 			return nil, err
+		}
+		if accountFinancialSourceKey(baseURL) != accountFinancialSourceKey(station.BaseURL) && s.accountFinancialStore != nil {
+			// Capture the old source before the endpoint changes. A mismatched
+			// marker means it was already switched and must not be observed again.
+			if s.checkAccountFinancialSource(*station) == nil {
+				if err := s.observeStationFinancialBindings(context.Background(), id); err != nil {
+					return nil, errors.New("保存原中转站历史财务关联失败，来源未修改")
+				}
+				station.FinancialSourceKey = accountFinancialSourceKey(station.BaseURL)
+			}
 		}
 		station.BaseURL = baseURL
 	}
@@ -451,7 +468,10 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error)
 		station.NewAccountModelTypeMatchMode = mode
 		station.NewAccountModelTypeMatchPattern = pattern
 	}
-	if err := s.stations.Update(station); err != nil {
+	s.accountFinancialMu.Lock()
+	err = s.stations.Update(station)
+	s.accountFinancialMu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	s.invalidatePublicModelPricing(id)
@@ -460,9 +480,14 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error)
 }
 
 func (s *Service) Delete(id uint) error {
+	s.dynamicMonitorMu.Lock()
+	defer s.dynamicMonitorMu.Unlock()
 	s.publicPricingConfigMu.Lock()
 	defer s.publicPricingConfigMu.Unlock()
-	if err := s.stations.Delete(id); err != nil {
+	s.accountFinancialMu.Lock()
+	err := s.stations.Delete(id)
+	s.accountFinancialMu.Unlock()
+	if err != nil {
 		return err
 	}
 	s.invalidatePublicModelPricing(id)
@@ -470,11 +495,13 @@ func (s *Service) Delete(id uint) error {
 	return nil
 }
 
-// DeleteAccount removes the real Sub2API account, clears Hub-only account
-// overrides, and refreshes the remaining snapshot without running a billing
-// probe. The local lookup protects against deleting an ID from a stale or
-// different relay station.
+// DeleteAccount removes the real Sub2API account and refreshes the remaining
+// snapshot without a billing probe. Production Services preserve financial
+// attribution before deletion and keep it independent of the live account list.
+// The local lookup protects against deleting an ID from a different station.
 func (s *Service) DeleteAccount(ctx context.Context, stationID uint, externalID int64) error {
+	s.dynamicMonitorMu.Lock()
+	defer s.dynamicMonitorMu.Unlock()
 	if externalID <= 0 {
 		return errors.New("无效的账号 ID")
 	}
@@ -489,14 +516,22 @@ func (s *Service) DeleteAccount(ctx context.Context, stationID uint, externalID 
 	if err != nil {
 		return fmt.Errorf("decrypt admin API key: %w", err)
 	}
+	if err := s.observeStationFinancialBindings(ctx, stationID); err != nil {
+		return errors.New("保存账号历史财务关联失败，未执行删除")
+	}
 	endpoint := fmt.Sprintf("%s/api/v1/admin/accounts/%d", station.BaseURL, externalID)
 	if err := s.deleteRemote(ctx, endpoint, apiKey); err != nil {
 		return fmt.Errorf("删除中转站账号失败: %w", err)
 	}
-	if err := s.stations.DeleteCostOverride(stationID, externalID); err != nil {
-		return fmt.Errorf("账号已从中转站删除，但清理本地成本覆盖失败: %w", err)
+	if err := s.markAccountFinancialDeleted(ctx, *station, externalID); err != nil {
+		return errors.New("账号已从中转站删除，但保存本地删除标记失败；历史财务关联已保留")
 	}
-	if err := s.SyncSnapshot(ctx, stationID); err != nil {
+	if s.accountFinancialStore == nil {
+		if err := s.stations.DeleteCostOverride(stationID, externalID); err != nil {
+			return fmt.Errorf("账号已从中转站删除，但清理本地成本覆盖失败: %w", err)
+		}
+	}
+	if err := s.syncSnapshotLocked(ctx, stationID, false); err != nil {
 		return fmt.Errorf("账号已从中转站删除，但刷新本地快照失败: %w", err)
 	}
 	return nil
@@ -754,6 +789,8 @@ func sanitizeBatchCloneError(err error, credentials ...string) string {
 // DeleteAllAccounts removes every account in one remote workflow and refreshes
 // the local snapshot once at the end.
 func (s *Service) DeleteAllAccounts(ctx context.Context, stationID uint) (int, error) {
+	s.dynamicMonitorMu.Lock()
+	defer s.dynamicMonitorMu.Unlock()
 	station, err := s.stations.FindByID(stationID)
 	if err != nil {
 		return 0, err
@@ -766,17 +803,25 @@ func (s *Service) DeleteAllAccounts(ctx context.Context, stationID uint) (int, e
 	if err != nil {
 		return 0, fmt.Errorf("decrypt admin API key: %w", err)
 	}
+	if err := s.observeStationFinancialBindings(ctx, stationID); err != nil {
+		return 0, errors.New("保存账号历史财务关联失败，未执行删除")
+	}
 	deleted := 0
 	for _, account := range accounts {
 		if err := s.deleteRemote(ctx, fmt.Sprintf("%s/api/v1/admin/accounts/%d", station.BaseURL, account.ExternalID), apiKey); err != nil {
 			return deleted, fmt.Errorf("删除账号“%s”失败: %w", account.Name, err)
 		}
-		if err := s.stations.DeleteCostOverride(stationID, account.ExternalID); err != nil {
-			return deleted, fmt.Errorf("清理账号“%s”成本覆盖失败: %w", account.Name, err)
-		}
 		deleted++
+		if err := s.markAccountFinancialDeleted(ctx, *station, account.ExternalID); err != nil {
+			return deleted, errors.New("账号已从中转站删除，但保存本地删除标记失败；历史财务关联已保留")
+		}
+		if s.accountFinancialStore == nil {
+			if err := s.stations.DeleteCostOverride(stationID, account.ExternalID); err != nil {
+				return deleted, fmt.Errorf("清理账号“%s”成本覆盖失败: %w", account.Name, err)
+			}
+		}
 	}
-	if err := s.SyncSnapshot(ctx, stationID); err != nil {
+	if err := s.syncSnapshotLocked(ctx, stationID, false); err != nil {
 		return deleted, fmt.Errorf("账号已删除，但刷新本地快照失败: %w", err)
 	}
 	return deleted, nil
@@ -1910,12 +1955,27 @@ func (s *Service) UsageStats(ctx context.Context, stationID uint, rangeName stri
 // accounts. Channel metrics use this narrower path so a few explicit cost
 // bindings never trigger a fan-out over every account in a relay station.
 func (s *Service) usageStatsForAccountIDs(ctx context.Context, stationID uint, rangeName string, since time.Time, accountIDs []int64) (UsageSummary, error) {
+	s.accountFinancialMu.Lock()
+	station, err := s.stations.FindByIDContext(ctx, stationID)
+	if err == nil {
+		err = s.checkAccountFinancialSource(*station)
+	}
+	s.accountFinancialMu.Unlock()
+	if err != nil {
+		return UsageSummary{}, err
+	}
+	return s.usageStatsForStationAccountIDs(ctx, *station, rangeName, since, accountIDs)
+}
+
+// The caller freezes the endpoint and attribution in one local projection. Never
+// reread an endpoint after that projection: a source edit may have happened.
+func (s *Service) usageStatsForStationAccountIDs(ctx context.Context, station storage.RelayStation, rangeName string, since time.Time, accountIDs []int64) (UsageSummary, error) {
 	accountIDs = normalizedUsageAccountIDs(accountIDs)
 	result := UsageSummary{Accounts: make(map[int64]AccountUsageStats, len(accountIDs))}
 	if len(accountIDs) == 0 {
 		return result, nil
 	}
-	cacheKey := accountUsageCacheKey(stationID, rangeName, since, accountIDs)
+	cacheKey := stationUsageCacheKey(station, accountUsageCacheKey(station.ID, rangeName, since, accountIDs))
 	s.usageMu.Lock()
 	if cached, ok := s.usageCache[cacheKey]; ok && time.Now().Before(cached.ExpiresAt) {
 		s.usageMu.Unlock()
@@ -1923,10 +1983,6 @@ func (s *Service) usageStatsForAccountIDs(ctx context.Context, stationID uint, r
 	}
 	s.usageMu.Unlock()
 
-	station, err := s.stations.FindByID(stationID)
-	if err != nil {
-		return UsageSummary{}, err
-	}
 	apiKey, err := s.cipher.Decrypt(station.APIKeyCipher)
 	if err != nil {
 		return UsageSummary{}, fmt.Errorf("decrypt admin API key: %w", err)
@@ -2020,34 +2076,21 @@ func (s *Service) channelUsageTotals(ctx context.Context, channels []storage.Cha
 	if len(channels) == 0 {
 		return map[uint]ChannelUsageTotal{}, nil
 	}
-	stations, err := s.stations.List()
+	projection, err := s.readChannelFinancialMetricInputs(ctx, channels, true)
 	if err != nil {
 		return nil, err
 	}
-	candidates, err := s.channelBindingCandidates(ctx, channels)
-	if err != nil {
-		return nil, err
-	}
-	rateByChannel, err := s.channelMetricRates(candidates)
-	if err != nil {
-		return nil, err
-	}
+	stations, candidates, rateByChannel := projection.stations, projection.candidates, projection.rates
+	accountsByStation, overridesByStation, financialByStation := projection.accounts, projection.overrides, projection.history
 	totals := make(map[uint]ChannelUsageTotal, len(channels))
 	basisEntries := make(map[uint][]channelUsageCostBasisEntry, len(channels))
 	for _, channel := range channels {
 		totals[channel.ID] = ChannelUsageTotal{Complete: true}
 	}
-	accountsByStation, overridesByStation, err := s.channelMetricSnapshots(stations)
-	if err != nil {
-		return nil, err
-	}
 	for _, station := range stations {
-		accounts, overrides := accountsByStation[station.ID], overridesByStation[station.ID]
-		accountByExternalID := make(map[int64]storage.RelayAccount, len(accounts))
-		for _, account := range accounts {
-			accountByExternalID[account.ExternalID] = account
-		}
-		bindings := channelStatisticsStationBindings(candidates, channelStatisticsStation{id: station.ID, accounts: accounts, overrides: overrides}, rateByChannel)
+		input := channelStatisticsStation{id: station.ID, baseURL: station.BaseURL, accounts: accountsByStation[station.ID], overrides: overridesByStation[station.ID], financialBindings: financialByStation[station.ID]}
+		excluded := stationFinancialExclusions(input)
+		bindings := channelStatisticsStationBindings(candidates, input, rateByChannel)
 		bindings = requestedChannelUsageBindings(channels, bindings)
 		if monitoredOnly {
 			bindings = monitoredChannelUsageBindings(channels, bindings)
@@ -2059,7 +2102,7 @@ func (s *Service) channelUsageTotals(ctx context.Context, channels []storage.Cha
 		for accountID := range bindings {
 			accountIDs = append(accountIDs, accountID)
 		}
-		usage, usageErr := s.usageStatsForAccountIDs(ctx, station.ID, rangeName, since, accountIDs)
+		usage, usageErr := s.usageStatsForStationAccountIDs(ctx, station, rangeName, since, accountIDs)
 		for accountID, binding := range bindings {
 			channelID := binding.ChannelID
 			total, exists := totals[channelID]
@@ -2080,7 +2123,7 @@ func (s *Service) channelUsageTotals(ctx context.Context, channels []storage.Cha
 				total.Cost += cost
 				// 运营标记为“不计入用户扣费统计”的账号只从收入侧剔除：成本、
 				// 账号归属和完整性判定保持原样，余额结算与利润判断不受影响。
-				if account := accountByExternalID[accountID]; !account.UserChargeExcluded {
+				if _, isExcluded := excluded[accountID]; !isExcluded {
 					total.UserCharge += stats.UserCharge
 				}
 				basisEntries[channelID] = append(basisEntries[channelID], channelUsageCostBasisEntry{
@@ -2407,6 +2450,13 @@ func (s *Service) ChannelCostTotals(ctx context.Context, channels []storage.Chan
 		totals[channelID] = ChannelCostTotal{Cost: item.Cost, MatchedAccountCount: item.MatchedAccountCount, Complete: item.Complete}
 	}
 	return totals, nil
+}
+
+// Cache scope changes for endpoint and credential edits. Older in-flight reads
+// can only fill their own scope and can never be reused for the new source.
+func stationUsageCacheKey(station storage.RelayStation, key string) string {
+	sum := sha256.Sum256([]byte(accountFinancialSourceKey(station.BaseURL) + "\n" + station.APIKeyCipher))
+	return key + ":" + hex.EncodeToString(sum[:])
 }
 
 func usageCacheKey(kind string, stationID uint, rangeName string, since time.Time) string {
@@ -4444,7 +4494,16 @@ func sanitizeGatewayMessage(message, credential string) string {
 // UsageTotal reads the aggregate usage directly from Sub2API. The dashboard
 // only needs this total, so it should not fan out one request per account.
 func (s *Service) UsageTotal(ctx context.Context, stationID uint, rangeName string, since time.Time) (UsageSummary, error) {
-	cacheKey := usageCacheKey("total", stationID, rangeName, since)
+	s.accountFinancialMu.Lock()
+	station, err := s.stations.FindByIDContext(ctx, stationID)
+	if err == nil {
+		err = s.checkAccountFinancialSource(*station)
+	}
+	s.accountFinancialMu.Unlock()
+	if err != nil {
+		return UsageSummary{}, err
+	}
+	cacheKey := stationUsageCacheKey(*station, usageCacheKey("total", stationID, rangeName, since))
 	s.usageMu.Lock()
 	if cached, ok := s.usageCache[cacheKey]; ok && time.Now().Before(cached.ExpiresAt) {
 		s.usageMu.Unlock()
@@ -4452,10 +4511,6 @@ func (s *Service) UsageTotal(ctx context.Context, stationID uint, rangeName stri
 	}
 	s.usageMu.Unlock()
 
-	station, err := s.stations.FindByID(stationID)
-	if err != nil {
-		return UsageSummary{}, err
-	}
 	apiKey, err := s.cipher.Decrypt(station.APIKeyCipher)
 	if err != nil {
 		return UsageSummary{}, fmt.Errorf("decrypt admin API key: %w", err)
@@ -4540,6 +4595,19 @@ func (s *Service) Sync(ctx context.Context, stationID uint) error {
 // manually managed channels. A matching account must have a successfully
 // probed multiplier, and an existing user-created binding always wins.
 func (s *Service) ReconcileManualChannelLinks() error {
+	s.accountFinancialMu.Lock()
+	err := s.reconcileManualChannelLinksLocked()
+	s.accountFinancialMu.Unlock()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return s.ObserveAccountFinancialHistory(ctx)
+}
+
+// Caller holds accountFinancialMu for this local read/derived-write projection.
+func (s *Service) reconcileManualChannelLinksLocked() error {
 	if s.channels == nil {
 		return nil
 	}
@@ -4559,6 +4627,9 @@ func (s *Service) ReconcileManualChannelLinks() error {
 	}
 	bindings := make([]storage.AutomaticChannelAccountBinding, 0)
 	for _, station := range stations {
+		if s.checkAccountFinancialSource(station) != nil {
+			continue
+		}
 		accounts, err := s.stations.ListAccounts(station.ID)
 		if err != nil {
 			return err
@@ -4613,12 +4684,22 @@ func (s *Service) SyncSnapshot(ctx context.Context, stationID uint) error {
 }
 
 func (s *Service) syncSnapshot(ctx context.Context, stationID uint, probeRates bool) error {
-	// 包含远端读取到本地落库的整个窗口，防止旧快照覆盖刚重开的调度状态。
+	// Serialize complete snapshot reads with explicit deletion and source edits.
 	s.dynamicMonitorMu.Lock()
 	defer s.dynamicMonitorMu.Unlock()
+	return s.syncSnapshotLocked(ctx, stationID, probeRates)
+}
+
+func (s *Service) syncSnapshotLocked(ctx context.Context, stationID uint, probeRates bool) error {
 	station, err := s.stations.FindByID(stationID)
 	if err != nil {
 		return err
+	}
+	sourceChanged := s.checkAccountFinancialSource(*station) != nil
+	if !sourceChanged {
+		if err := s.observeStationFinancialBindings(ctx, stationID); err != nil {
+			return errors.New("保存账号历史财务关联失败，本地账号快照未替换")
+		}
 	}
 	apiKey, err := s.cipher.Decrypt(station.APIKeyCipher)
 	if err != nil {
@@ -4661,6 +4742,10 @@ func (s *Service) syncSnapshot(ctx context.Context, stationID uint, probeRates b
 	previousAccountByExternalID := make(map[int64]storage.RelayAccount, len(previousAccounts))
 	previousLatency := make(map[int64]string, len(previousAccounts))
 	for _, account := range previousAccounts {
+		if sourceChanged {
+			continue
+		}
+		previousAccountByExternalID[account.ExternalID] = account
 		if account.LatencySamplesJSON != "" {
 			previousLatency[account.ExternalID] = account.LatencySamplesJSON
 		}
@@ -4737,11 +4822,25 @@ func (s *Service) syncSnapshot(ctx context.Context, stationID uint, probeRates b
 			accountLinks = append(accountLinks, storage.RelayAccountSnapshotLink{AccountExternalID: account.ID, GroupExternalID: groupID})
 		}
 	}
+	// Preserve confirmed finance inputs before replacing the disposable mirror;
+	// an upstream deletion may otherwise erase the only attribution evidence.
+	if !sourceChanged {
+		if err := s.observeStationFinancialBindings(ctx, station.ID); err != nil {
+			return errors.New("保存账号历史财务关联失败，本地账号快照未替换")
+		}
+	}
 	// Lock order: dynamicMonitorMu -> publicPricingConfigMu -> publicPricingMu.
 	// The configuration and its invalidation become one local commit relative
 	// to pricing collectors, while all upstream requests stay outside this lock.
 	s.publicPricingConfigMu.Lock()
-	if err := s.stations.ReplaceSnapshot(station.ID, localGroups, localChannels, links, localAccounts, accountLinks, station.NewAccountModelTypeMatchMode, station.NewAccountModelTypeMatchPattern, now); err != nil {
+	var financialSources []string
+	if s.accountFinancialStore != nil {
+		financialSources = []string{accountFinancialSourceKey(station.BaseURL)}
+	}
+	s.accountFinancialMu.Lock()
+	err = s.stations.ReplaceSnapshot(station.ID, localGroups, localChannels, links, localAccounts, accountLinks, station.NewAccountModelTypeMatchMode, station.NewAccountModelTypeMatchPattern, now, financialSources...)
+	s.accountFinancialMu.Unlock()
+	if err != nil {
 		s.publicPricingConfigMu.Unlock()
 		_ = s.stations.SetSyncError(station.ID, err.Error())
 		return err
@@ -4757,6 +4856,9 @@ func (s *Service) syncSnapshot(ctx context.Context, stationID uint, probeRates b
 	if err := s.ReconcileManualChannelLinks(); err != nil {
 		_ = s.stations.SetSyncError(station.ID, err.Error())
 		return fmt.Errorf("同步手动渠道账号关联失败: %w", err)
+	}
+	if err := s.observeStationFinancialBindingsConfirmed(ctx, station.ID, true); err != nil {
+		return errors.New("账号同步完成，但更新历史财务关联失败")
 	}
 	if station.AutoAdjustEnabled || station.AutoAdjustNoProfitEnabled {
 		if err := s.applyAutomaticAdjustments(ctx, station); err != nil {
@@ -4781,9 +4883,17 @@ func (s *Service) syncSnapshot(ctx context.Context, stationID uint, probeRates b
 // SyncRates probes billing declarations and updates only the local account
 // multiplier fields. Snapshot membership and latency data remain untouched.
 func (s *Service) SyncRates(ctx context.Context, stationID uint) error {
+	s.dynamicMonitorMu.Lock()
+	defer s.dynamicMonitorMu.Unlock()
 	station, err := s.stations.FindByID(stationID)
 	if err != nil {
 		return err
+	}
+	if err := s.checkAccountFinancialSource(*station); err != nil {
+		return err
+	}
+	if err := s.observeStationFinancialBindings(ctx, stationID); err != nil {
+		return errors.New("保存账号历史财务关联失败，未更新倍率")
 	}
 	apiKey, err := s.cipher.Decrypt(station.APIKeyCipher)
 	if err != nil {
@@ -4828,7 +4938,10 @@ func (s *Service) SyncRates(ctx context.Context, stationID uint) error {
 			RateSource: source, RateObservedAt: observed,
 		})
 	}
-	if err := s.stations.UpdateAccountRates(station.ID, updates, now); err != nil {
+	s.accountFinancialMu.Lock()
+	err = s.stations.UpdateAccountRates(station.ID, updates, now)
+	s.accountFinancialMu.Unlock()
+	if err != nil {
 		_ = s.stations.SetSyncError(station.ID, err.Error())
 		return err
 	}
@@ -4944,9 +5057,17 @@ func (s *Service) syncAll(ctx context.Context, syncStation func(context.Context,
 // running the station-wide probe. Account groups and latency history are left
 // untouched because the operation only targets the billing declaration.
 func (s *Service) ProbeAccount(ctx context.Context, stationID uint, accountExternalID int64) error {
+	s.dynamicMonitorMu.Lock()
+	defer s.dynamicMonitorMu.Unlock()
 	station, err := s.stations.FindByID(stationID)
 	if err != nil {
 		return errors.New("中转站不存在")
+	}
+	if err := s.checkAccountFinancialSource(*station); err != nil {
+		return err
+	}
+	if err := s.observeStationFinancialBindings(ctx, stationID); err != nil {
+		return errors.New("保存账号历史财务关联失败，未更新倍率")
 	}
 	account, err := s.stations.FindAccountByExternalID(stationID, accountExternalID)
 	if err != nil {
@@ -4980,13 +5101,16 @@ func (s *Service) ProbeAccount(ctx context.Context, stationID uint, accountExter
 		if cost != nil {
 			source = "upstream_probe"
 		}
-		if err := s.stations.UpdateAccountProbe(stationID, accountExternalID, storage.RelayAccount{
+		s.accountFinancialMu.Lock()
+		err = s.stations.UpdateAccountProbe(stationID, accountExternalID, storage.RelayAccount{
 			Name: remote.Name, BaseURL: remote.Credentials.BaseURL,
 			Platform: remote.Platform, Type: remote.Type, Status: remote.Status,
 			Schedulable: remote.Schedulable, Concurrency: remote.Concurrency, Priority: remote.Priority,
 			RateMultiplier: cost, RateSource: source,
 			RateObservedAt: observedAt, SyncedAt: time.Now().UTC(),
-		}); err != nil {
+		})
+		s.accountFinancialMu.Unlock()
+		if err != nil {
 			return err
 		}
 		return s.ReconcileManualChannelLinks()

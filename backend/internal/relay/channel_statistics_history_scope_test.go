@@ -40,7 +40,7 @@ func TestChannelStatisticsHistoryScopeMatchesRealVersion3Fixture(t *testing.T) {
 
 func TestChannelStatisticsHistoryLegacyIdentityOnlyOfferedWithoutAliases(t *testing.T) {
 	for _, aliases := range [][]string{nil, {"https://alias.example.test"}} {
-		repo, _ := newDegradationRunSQL(t, degradationRunSQLStep{contains: `SELECT id, base_url, api_key_cipher FROM "relay_stations"`, columns: []string{"id", "base_url", "api_key_cipher"}})
+		repo, _ := newDegradationRunSQL(t, degradationRunSQLStep{contains: `SELECT id, base_url, api_key_cipher, financial_source_key FROM "relay_stations"`, columns: []string{"id", "base_url", "api_key_cipher", "financial_source_key"}})
 		service := NewService(repo, nil)
 		service.client.Transport = statisticsNoHTTPTransport{t}
 		inputs, err := service.PrepareChannelStatistics(context.Background(), []storage.Channel{{ID: 1, SiteURL: "https://channel.example.test", SiteAliases: aliases, BalanceMode: storage.BalanceModeAuto, MonitorEnabled: true}})
