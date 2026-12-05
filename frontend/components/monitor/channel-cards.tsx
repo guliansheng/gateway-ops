@@ -5,6 +5,7 @@ import { toast } from "sonner"
 import {
   CircleAlert,
   CheckCircle2,
+  Pin,
   ChevronDown,
   Loader2,
   LogIn,
@@ -35,6 +36,7 @@ import { useTriggerRefresh } from "@/lib/refresh-context"
 import { channelTypeLabel, cny, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { actualChannelBalance, rechargeMultiplier } from "@/lib/channel-amounts"
+import { PINNED_CHANNELS_STORAGE_KEY, parsePinnedChannelIds, prioritizePinnedChannels, togglePinnedChannelId } from "@/lib/channel-pins"
 import { statisticsRangeOptions } from "@/lib/time-ranges"
 import { syncChannelStream, testLoginStream, type ProgressEvent } from "@/lib/sync-stream"
 import type { Channel, ChannelAccount, RateBoundAccount, RateSnapshot, RelayLatencySample, RelayUsageRange } from "@/lib/api-types"
@@ -67,6 +69,15 @@ function readChannelSortMode(): ChannelSortMode {
     return stored === "balance_desc" || stored === "balance_asc" ? stored : "default"
   } catch {
     return "default"
+  }
+}
+
+function readPinnedChannelIds(): Set<number> {
+  try {
+    const stored = typeof window === "undefined" ? null : window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY)
+    return parsePinnedChannelIds(stored)
+  } catch {
+    return new Set()
   }
 }
 
@@ -699,11 +710,29 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
   const [managementMode, setManagementMode] = useState<ManagementModeFilter>("all")
   const [accountCount, setAccountCount] = useState<AccountCountFilter>("all")
   const [sortMode, setSortMode] = useState<ChannelSortMode>("default")
+  const [pinnedChannelIds, setPinnedChannelIds] = useState<Set<number>>(() => new Set())
+  const [pinsLoaded, setPinsLoaded] = useState(false)
 
   // 排序偏好本地持久化：首帧用默认值渲染，挂载后再读取，避免 SSR 水合不一致。
   useEffect(() => {
     setSortMode(readChannelSortMode())
+    setPinnedChannelIds(readPinnedChannelIds())
+    setPinsLoaded(true)
   }, [])
+
+  useEffect(() => {
+    // 首次读取之前不能用空集合覆盖已有偏好；updater 保持纯函数以兼容 StrictMode。
+    if (!pinsLoaded) return
+    try {
+      window.localStorage.setItem(PINNED_CHANNELS_STORAGE_KEY, JSON.stringify([...pinnedChannelIds]))
+    } catch {
+      // 存储不可用时，本次会话内仍可置顶。
+    }
+  }, [pinnedChannelIds, pinsLoaded])
+
+  function togglePinnedChannel(id: number) {
+    setPinnedChannelIds((current) => togglePinnedChannelId(current, id))
+  }
 
   function changeSortMode(value: ChannelSortMode) {
     setSortMode(value)
@@ -737,10 +766,9 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
       const groupMatches = normalizedGroupNameQuery === "" || channel.group_names?.some((name) => name.toLocaleLowerCase().includes(normalizedGroupNameQuery))
       return statusMatches && managementMatches && accountCountMatches && nameMatches && remarkMatches && groupMatches
     })
-    if (sortMode === "default") return matched
-    // 余额排序：空余额（尚未采集）固定排在末尾，其余按数值比较。
-    const direction = sortMode === "balance_desc" ? -1 : 1
-    return [...matched].sort((a, b) => {
+    const sorted = sortMode === "default" ? [...matched] : matched.sort((a, b) => {
+      // 余额排序：空余额（尚未采集）固定排在末尾，其余按数值比较。
+      const direction = sortMode === "balance_desc" ? -1 : 1
       const left = actualChannelBalance(a)
       const right = actualChannelBalance(b)
       const leftMissing = left == null || !Number.isFinite(left)
@@ -751,7 +779,8 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
       if (left === right) return a.name.localeCompare(b.name)
       return (left - right) * direction
     })
-  }, [accountCount, channelNameQuery, channels, managementMode, monitorStatus, normalizedGroupNameQuery, remarkQuery, sortMode])
+    return prioritizePinnedChannels(sorted, pinnedChannelIds)
+  }, [accountCount, channelNameQuery, channels, managementMode, monitorStatus, normalizedGroupNameQuery, pinnedChannelIds, remarkQuery, sortMode])
   const refresh = useTriggerRefresh()
   const { confirm, dialog: confirmDialog } = useConfirm()
   const [editing, setEditing] = useState<Channel | null>(null)
@@ -1012,8 +1041,9 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
 			const accounts = channelAccounts(c).map((account) => ({ ...account, last_balance: account.last_balance == null ? null : account.last_balance * rechargeMultiplier(c) }))
             const status = statusOf(c, currentBalance)
             const meta = statusMap[status]
+            const isPinned = pinnedChannelIds.has(c.id)
             return (
-              <Card key={c.id} className="@container flex h-full flex-col gap-0 border border-border p-4 shadow-none">
+              <Card key={c.id} className={cn("@container flex h-full flex-col gap-0 border p-4 shadow-none", isPinned ? "border-amber-500 dark:border-amber-400" : "border-border")}>
                 <div className="flex flex-wrap items-center gap-2 border-b border-border pb-3">
                   <a
                     href={c.site_url}
@@ -1029,6 +1059,18 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
                     </span>
                   ) : null}
                   <div className="ml-auto flex shrink-0 items-center gap-2">
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      className={cn("size-11 sm:size-7", isPinned ? "text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300" : "text-muted-foreground")}
+                      aria-label={isPinned ? `取消置顶：${c.name}` : `置顶：${c.name}`}
+                      aria-pressed={isPinned}
+                      title={isPinned ? "取消置顶" : "置顶渠道"}
+                      onClick={() => togglePinnedChannel(c.id)}
+                    >
+                      <Pin className={cn("size-3.5", isPinned && "fill-current")} />
+                    </Button>
                     {accounts.length > 1 ? (
                       <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset bg-cyan-500/10 text-cyan-700 ring-cyan-500/20 dark:text-cyan-400">
                         多账号渠道
