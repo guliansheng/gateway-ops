@@ -89,6 +89,10 @@ export interface ChannelAccount {
 
 export interface ChannelMetric {
   channel_id: number
+  /** Backend-converted CNY before linked income; omitted by legacy snapshots. */
+  gross_consumption_amount?: number
+  /** Same-period income bound to this channel, already in CNY. */
+  linked_income_amount?: number
   consumption_amount: number
   cumulative_recharge_amount: number
   user_charge_amount: number
@@ -118,6 +122,8 @@ export interface ChannelStatisticsSnapshot {
   collection_issue?: ChannelStatisticsCollectionIssue
   metrics: ChannelMetric[]
   summary: {
+    gross_consumption_amount?: number
+    linked_income_amount?: number
     consumption_amount: number
     cumulative_recharge_amount: number
     user_charge_amount: number
@@ -253,6 +259,8 @@ export interface DashboardSummary {
   failed_channels: number
   total_balance: number
   cumulative_recharge_amount: number
+  gross_consumption_amount?: number
+  linked_income_amount?: number
   consumption_amount: number
   user_charge_amount: number
   excluded_user_charge_amount: number

@@ -232,7 +232,7 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
       iconBg: "bg-warning/10",
       iconColor: "text-warning",
       footer: <span className="relative block">
-        <span className={cn("text-muted-foreground", statisticsStatus && "invisible")} aria-hidden={Boolean(statisticsStatus)}>按各渠道充值倍率换算的实际消耗</span>
+        <span className={cn("text-muted-foreground", statisticsStatus && "invisible")} aria-hidden={Boolean(statisticsStatus)} title="原始消耗已按各渠道充值倍率换算为 CNY，再抵扣同期绑定该渠道的收入，净消耗最低为 0；未关联收入和支出方向的退款不参与抵扣。">已换算实际金额，扣除同期关联收入</span>
         {statisticsStatus ? <span data-kpi-statistics-status role="status" className={cn("absolute inset-0 truncate", statistics.error ? "text-warning" : "text-muted-foreground")} title={statisticsStatus}>{statisticsStatus}</span> : null}
       </span>,
     },

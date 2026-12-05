@@ -88,12 +88,12 @@ func statisticsAPIFixture() channelstats.Snapshot {
 	updated := end.Add(2 * time.Second)
 	unlinked := 1.5
 	return channelstats.Snapshot{
-		Range: "7d", ConfigurationKey: "fixture-configuration-key",
+		Range: "7d", AccountingVersion: 1, ConfigurationKey: "fixture-configuration-key",
 		RangeStart: &start, RangeEnd: &end, UpdatedAt: &updated,
 		Complete: true, Stale: false, Refreshing: false,
-		Metrics: []channelstats.Metric{{ChannelID: 41, ConsumptionAmount: 12.5, CumulativeRechargeAmount: 23.5, UserChargeAmount: 18.5, MatchedAccountCount: 2, UserChargeComplete: true, CurrentBalance: 11}},
+		Metrics: []channelstats.Metric{{ChannelID: 41, ConsumptionAmount: 12.5, GrossConsumptionAmount: 100, LinkedIncomeAmount: 87.5, CumulativeRechargeAmount: 23.5, UserChargeAmount: 18.5, MatchedAccountCount: 2, UserChargeComplete: true, CurrentBalance: 11}},
 		Summary: channelstats.StatisticsSummary{
-			ConsumptionAmount: 12.5, CumulativeRechargeAmount: 23.5, UserChargeAmount: 20,
+			ConsumptionAmount: 12.5, GrossConsumptionAmount: 100, LinkedIncomeAmount: 87.5, CumulativeRechargeAmount: 23.5, UserChargeAmount: 20,
 			ExcludedUserChargeAmount: 2, MatchedAccountCount: 2, UserChargeComplete: true,
 			UserChargeBreakdown: channelstats.UserChargeBreakdown{ChannelAmount: 18.5, ChannelComplete: true, UnlinkedAmount: &unlinked},
 		},

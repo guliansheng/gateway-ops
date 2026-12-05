@@ -21,10 +21,15 @@ const statisticsRetryAfter = 15 * time.Second
 const statisticsMaxEntries = 32
 const statisticsMaxBytes = 16 << 20
 
+// Version 1 deducts CNY income explicitly linked to each channel. Earlier
+// captures remain display-only history and cannot satisfy this generation.
+const statisticsAccountingVersion = 1
+
 // Complete describes the captured interval; Stale describes its current freshness.
 // Neither a read nor a failed refresh changes UpdatedAt or any captured amount.
 type Snapshot struct {
 	Range                   string            `json:"range"`
+	AccountingVersion       int               `json:"accounting_version,omitempty"`
 	ConfigurationKey        string            `json:"configuration_key"`
 	DisplayConfigurationKey string            `json:"display_configuration_key"`
 	RangeStart              *time.Time        `json:"range_start,omitempty"`
@@ -43,6 +48,8 @@ type Snapshot struct {
 
 type StatisticsSummary struct {
 	ConsumptionAmount        float64             `json:"consumption_amount"`
+	GrossConsumptionAmount   float64             `json:"gross_consumption_amount"`
+	LinkedIncomeAmount       float64             `json:"linked_income_amount"`
 	CumulativeRechargeAmount float64             `json:"cumulative_recharge_amount"`
 	UserChargeAmount         float64             `json:"user_charge_amount"`
 	ExcludedUserChargeAmount float64             `json:"excluded_user_charge_amount"`
@@ -104,6 +111,7 @@ type statisticsInputs struct {
 	since, until      time.Time
 	scope, key        string
 	configurationHash string
+	linkedIncome      map[uint]float64
 }
 
 type statisticsEntry struct {
@@ -189,6 +197,10 @@ func (s *Service) prepareStatistics(ctx context.Context, rawRange string) (stati
 	for _, ch := range inputs.channels {
 		config = append(config, channelConfiguration{ch.ID, ch.Name, string(ch.Type), ch.SiteURL, string(ch.BalanceMode), ch.RechargeMultiplier, ch.MonitorEnabled})
 	}
+	inputs.linkedIncome, err = s.incomeTotals(ctx, inputs.channels, inputs.since, localStatisticsCutoff(inputs.since, inputs.until, inputs.rangeName))
+	if err != nil {
+		return inputs, err
+	}
 	// Calendar scopes turn over at midnight. The closed 24h scope turns over
 	// at the UTC hour: a prior hour's amounts must never masquerade as this
 	// hour's window. Version 2 invalidates the earlier date/cutoff semantics.
@@ -197,7 +209,8 @@ func (s *Service) prepareStatistics(ctx context.Context, rawRange string) (stati
 		Version             int
 		Range, Zone, Source string
 		Channels            []channelConfiguration
-	}{1, inputs.rangeName, zone, inputs.usage.ScopeHash, config})
+		LinkedIncome        map[uint]float64
+	}{2, inputs.rangeName, zone, inputs.usage.ScopeHash, config, inputs.linkedIncome})
 	if err != nil {
 		return inputs, errors.New("invalid channel statistics configuration")
 	}
@@ -215,7 +228,8 @@ func (s *Service) prepareStatistics(ctx context.Context, rawRange string) (stati
 		Version                         int
 		Range, Start, End, Zone, Source string
 		Channels                        []channelConfiguration
-	}{2, inputs.rangeName, intervalStart, intervalEnd, zone, inputs.usage.ScopeHash, config})
+		LinkedIncome                    map[uint]float64
+	}{3, inputs.rangeName, intervalStart, intervalEnd, zone, inputs.usage.ScopeHash, config, inputs.linkedIncome})
 	if err != nil {
 		return inputs, errors.New("invalid channel statistics configuration")
 	}
@@ -249,11 +263,22 @@ func statisticsScopeForInterval(inputs statisticsInputs, since, until time.Time,
 	if inputs.rangeName == "24h" || inputs.rangeName == "yesterday" {
 		end = until.Format(time.RFC3339Nano)
 	}
-	raw, err := json.Marshal(struct {
-		Version                         int
-		Range, Start, End, Zone, Source string
-		Channels                        []channelConfiguration
-	}{version, inputs.rangeName, start, end, until.Location().String(), usageScope, config})
+	var raw []byte
+	var err error
+	if version >= 3 {
+		raw, err = json.Marshal(struct {
+			Version                         int
+			Range, Start, End, Zone, Source string
+			Channels                        []channelConfiguration
+			LinkedIncome                    map[uint]float64
+		}{version, inputs.rangeName, start, end, until.Location().String(), usageScope, config, inputs.linkedIncome})
+	} else {
+		raw, err = json.Marshal(struct {
+			Version                         int
+			Range, Start, End, Zone, Source string
+			Channels                        []channelConfiguration
+		}{version, inputs.rangeName, start, end, until.Location().String(), usageScope, config})
+	}
 	if err != nil {
 		return "", err
 	}
@@ -337,6 +362,9 @@ func (s *Service) statisticsSnapshot(ctx context.Context, rawRange string, reque
 				next := *previous
 				next.view = statisticsForDisplay(previous.view, inputs)
 				next.expiresAt = *previous.view.UpdatedAt
+				// A changed ledger/configuration must not inherit another
+				// generation's successful-refresh delay or failed retry timer.
+				next.nextAttempt, next.issue = time.Time{}, ""
 				next.lastUsed = now
 				if entry != nil {
 					next.nextAttempt, next.issue = entry.nextAttempt, entry.issue
@@ -499,10 +527,12 @@ func historyStatisticsInputs(view Snapshot, row *storage.ChannelStatisticsSnapsh
 		if source == "" {
 			continue
 		}
-		scope, err := statisticsScopeForInterval(historical, historical.since, historical.until, source, 2)
-		if err == nil && row.ScopeHash == scope && view.ConfigurationKey == statisticsConfigurationKey(scope) {
-			historical.scope, historical.key = scope, historical.rangeName+":"+scope
-			return historical, true
+		for _, version := range []int{3, 2} {
+			scope, err := statisticsScopeForInterval(historical, historical.since, historical.until, source, version)
+			if err == nil && row.ScopeHash == scope && view.ConfigurationKey == statisticsConfigurationKey(scope) {
+				historical.scope, historical.key = scope, historical.rangeName+":"+scope
+				return historical, true
+			}
 		}
 	}
 	return statisticsInputs{}, false
@@ -544,7 +574,7 @@ func decodeStatisticsDisplaySnapshot(row *storage.ChannelStatisticsSnapshot, inp
 }
 
 func validStatisticsSnapshot(view Snapshot, inputs statisticsInputs, now time.Time) bool {
-	if !view.Complete || view.Stale || view.Refreshing || view.CollectionIssue != "" || view.Range != inputs.rangeName || view.ConfigurationKey != statisticsConfigurationKey(inputs.scope) || view.UpdatedAt == nil || view.UpdatedAt.IsZero() || view.UpdatedAt.After(now) || (view.DisplayConfigurationKey != "" && view.DisplayConfigurationKey != inputs.configurationHash) || view.RangeEnd == nil || view.RangeEnd.IsZero() || view.CollectionStartedAt == nil || view.CollectionStartedAt.IsZero() || view.CollectionStartedAt.After(*view.UpdatedAt) || view.RangeEnd.After(*view.CollectionStartedAt) || view.IntervalKind != statisticsIntervalKind(inputs.rangeName) || len(view.Metrics) != len(inputs.channels) || !view.Summary.UserChargeComplete || !view.Summary.UserChargeBreakdown.ChannelComplete {
+	if !validIncomeAccounting(view) || !view.Complete || view.Stale || view.Refreshing || view.CollectionIssue != "" || view.Range != inputs.rangeName || view.ConfigurationKey != statisticsConfigurationKey(inputs.scope) || view.UpdatedAt == nil || view.UpdatedAt.IsZero() || view.UpdatedAt.After(now) || (view.DisplayConfigurationKey != "" && view.DisplayConfigurationKey != inputs.configurationHash) || view.RangeEnd == nil || view.RangeEnd.IsZero() || view.CollectionStartedAt == nil || view.CollectionStartedAt.IsZero() || view.CollectionStartedAt.After(*view.UpdatedAt) || view.RangeEnd.After(*view.CollectionStartedAt) || view.IntervalKind != statisticsIntervalKind(inputs.rangeName) || len(view.Metrics) != len(inputs.channels) || !view.Summary.UserChargeComplete || !view.Summary.UserChargeBreakdown.ChannelComplete {
 		return false
 	}
 	if inputs.rangeName == "all" {
@@ -725,7 +755,7 @@ func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs
 	if err != nil {
 		return Snapshot{}, err
 	}
-	view := Snapshot{Range: inputs.rangeName, ConfigurationKey: statisticsConfigurationKey(inputs.scope), DisplayConfigurationKey: inputs.configurationHash,
+	view := Snapshot{Range: inputs.rangeName, AccountingVersion: statisticsAccountingVersion, ConfigurationKey: statisticsConfigurationKey(inputs.scope), DisplayConfigurationKey: inputs.configurationHash,
 		RangeEnd: &inputs.until, CollectionStartedAt: &startedAt, IntervalKind: statisticsIntervalKind(inputs.rangeName),
 		Complete: true, Metrics: make([]Metric, 0, len(inputs.channels))}
 	if !inputs.since.IsZero() {
@@ -740,9 +770,11 @@ func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs
 		if !validAmount(ch.RechargeMultiplier) || !validAmount(interval.Cost) || !validAmount(interval.UserCharge) || !validAmount(consumption[ch.ID]) || !validAmount(recharges[ch.ID]) {
 			return Snapshot{}, errors.New("invalid channel amounts")
 		}
-		metric := Amounts(ch, interval, consumption[ch.ID], recharges[ch.ID])
+		metric := AmountsWithIncome(ch, interval, consumption[ch.ID], recharges[ch.ID], inputs.linkedIncome[ch.ID])
 		view.Metrics = append(view.Metrics, metric)
 		view.Summary.ConsumptionAmount += metric.ConsumptionAmount
+		view.Summary.GrossConsumptionAmount += metric.GrossConsumptionAmount
+		view.Summary.LinkedIncomeAmount += metric.LinkedIncomeAmount
 		view.Summary.CumulativeRechargeAmount += metric.CumulativeRechargeAmount
 		view.Summary.MatchedAccountCount += metric.MatchedAccountCount
 		channelCharges += metric.UserChargeAmount

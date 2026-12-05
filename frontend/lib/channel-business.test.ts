@@ -28,6 +28,22 @@ test("profit is interval user charge minus actual channel consumption, not recha
   assert.equal(loss.alertEligible, true)
 })
 
+test("linked income uses backend net CNY consumption without a second deduction or multiplier conversion", () => {
+  const refund = metric({ gross_consumption_amount: 100, linked_income_amount: 80, consumption_amount: 20, user_charge_amount: 30 })
+  const row = channelBusinessRow({ ...channel(), recharge_multiplier: 0.1 }, refund)
+  assert.equal(row.profit, 10, "100 CNY gross minus 80 CNY income leaves 20 CNY cost and 10 CNY profit")
+  assert.equal(row.negative, false)
+  assert.equal(row.alertEligible, false)
+
+  const unlinked = channelBusinessRow(channel(), metric({ gross_consumption_amount: 100, linked_income_amount: 0, consumption_amount: 100, user_charge_amount: 30 }))
+  assert.equal(unlinked.profit, -70, "unbound income is not deducted from this channel")
+  assert.equal(unlinked.alertEligible, true)
+
+  const clamped = channelBusinessRow(channel(), metric({ gross_consumption_amount: 100, linked_income_amount: 120, consumption_amount: 0, user_charge_amount: 30 }))
+  assert.equal(clamped.profit, 30, "backend-clamped zero consumption cannot become negative cost")
+  assert.equal(channelBusinessRow(channel(), metric()).profit, 2, "legacy snapshots without optional fields remain usable")
+})
+
 test("paused channels are excluded from report rows and negative-profit counts", () => {
   const paused = channelBusinessRow(channel(1, false), metric({ user_charge_amount: 0 }))
   assert.equal(paused.profit, -10)

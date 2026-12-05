@@ -59,6 +59,8 @@ func ValidRange(raw string) bool {
 type Metric struct {
 	ChannelID                uint    `json:"channel_id"`
 	ConsumptionAmount        float64 `json:"consumption_amount"`
+	GrossConsumptionAmount   float64 `json:"gross_consumption_amount"`
+	LinkedIncomeAmount       float64 `json:"linked_income_amount"`
 	CumulativeRechargeAmount float64 `json:"cumulative_recharge_amount"`
 	UserChargeAmount         float64 `json:"user_charge_amount"`
 	MatchedAccountCount      int     `json:"matched_account_count"`
@@ -66,9 +68,16 @@ type Metric struct {
 	CurrentBalance           float64 `json:"current_balance"`
 }
 
-// Amounts converts only channel consumption; recharges and user charges already
-// use paid currency. Manual channels consume the attributed relay cost ledger.
+// Amounts retains the unadjusted conversion for callers without an income ledger.
 func Amounts(item storage.Channel, interval relay.ChannelUsageTotal, balanceConsumption, recharge float64) Metric {
+	return AmountsWithIncome(item, interval, balanceConsumption, recharge, 0)
+}
+
+// AmountsWithIncome converts upstream consumption once, then deducts explicitly
+// linked ledger income in paid currency. A refund never increases a balance or
+// makes another channel's consumption negative. Manual channels retain their
+// attributed relay-cost basis rather than treating a manually cleared balance as usage.
+func AmountsWithIncome(item storage.Channel, interval relay.ChannelUsageTotal, balanceConsumption, recharge, linkedIncome float64) Metric {
 	currentBalance := float64(0)
 	if balance := item.CurrentBalanceAmount(); balance != nil {
 		currentBalance = *balance
@@ -76,8 +85,16 @@ func Amounts(item storage.Channel, interval relay.ChannelUsageTotal, balanceCons
 	if item.BalanceMode == storage.BalanceModeManual {
 		balanceConsumption = interval.Cost
 	}
+	gross := item.ActualAmount(balanceConsumption)
+	net := gross
+	if !validAmount(linkedIncome) {
+		// Do not turn corrupt input into an apparently valid profit or alert.
+		net = math.NaN()
+	} else if validAmount(gross) {
+		net = math.Max(0, gross-linkedIncome)
+	}
 	return Metric{
-		ChannelID: item.ID, ConsumptionAmount: item.ActualAmount(balanceConsumption), CumulativeRechargeAmount: recharge,
+		ChannelID: item.ID, ConsumptionAmount: net, GrossConsumptionAmount: gross, LinkedIncomeAmount: linkedIncome, CumulativeRechargeAmount: recharge,
 		UserChargeAmount: interval.UserCharge, MatchedAccountCount: interval.MatchedAccountCount,
 		UserChargeComplete: interval.Complete, CurrentBalance: currentBalance,
 	}
@@ -174,13 +191,17 @@ func (s *Service) Metrics(ctx context.Context, rawRange string) ([]Metric, error
 	if err != nil {
 		return nil, err
 	}
+	incomes, err := s.incomeTotals(ctx, channels, since, localStatisticsCutoff(since, s.now(), rangeName))
+	if err != nil {
+		return nil, err
+	}
 	usage, err := s.usage.ChannelUsageTotals(ctx, channels, rangeName, since)
 	if err != nil {
 		return nil, err
 	}
 	result := make([]Metric, 0, len(channels))
 	for _, item := range channels {
-		result = append(result, Amounts(item, usage[item.ID], consumption[item.ID], recharges[item.ID]))
+		result = append(result, AmountsWithIncome(item, usage[item.ID], consumption[item.ID], recharges[item.ID], incomes[item.ID]))
 	}
 	return result, nil
 }
@@ -223,6 +244,10 @@ func (s *Service) CheckProfitAlerts(ctx context.Context, rawRange string) (Profi
 	if err != nil {
 		return result, err
 	}
+	incomes, err := s.incomeTotals(ctx, channels, since, localStatisticsCutoff(since, now, rangeName))
+	if err != nil {
+		return result, err
+	}
 	// Preserve the full channel set for account attribution, but do not fetch
 	// usage for paused channels. Removing paused channels before attribution
 	// could turn an ambiguous URL into an incorrect match on an enabled channel.
@@ -232,7 +257,7 @@ func (s *Service) CheckProfitAlerts(ctx context.Context, rawRange string) (Profi
 	}
 	metrics := make([]Metric, 0, len(channels))
 	for _, item := range channels {
-		metrics = append(metrics, Amounts(item, usage[item.ID], consumption[item.ID], 0))
+		metrics = append(metrics, AmountsWithIncome(item, usage[item.ID], consumption[item.ID], 0, incomes[item.ID]))
 	}
 	until := now
 	if rangeName == "yesterday" {
@@ -317,6 +342,6 @@ func profitMessage(item storage.Channel, metric Metric, profit float64, rangeNam
 		Subject: fmt.Sprintf("【渠道负收益提醒】%s", item.Name),
 		Body: fmt.Sprintf("渠道：%s\n统计范围：%s\n区间：%s 至 %s\n用户扣费：%.6f\n渠道消耗：%.6f\n渠道收益：%.*f\n关联账号：%d（统计完整）",
 			item.Name, rangeName, start, until.Format("2006-01-02 15:04:05 -07:00"), metric.UserChargeAmount, metric.ConsumptionAmount, profitDigits, profit, metric.MatchedAccountCount),
-		Extra: map[string]any{"range": rangeName, "user_charge_amount": metric.UserChargeAmount, "consumption_amount": metric.ConsumptionAmount, "profit_amount": profit},
+		Extra: map[string]any{"range": rangeName, "user_charge_amount": metric.UserChargeAmount, "consumption_amount": metric.ConsumptionAmount, "gross_consumption_amount": metric.GrossConsumptionAmount, "linked_income_amount": metric.LinkedIncomeAmount, "profit_amount": profit},
 	}
 }

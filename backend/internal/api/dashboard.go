@@ -160,6 +160,8 @@ func dashboardSummary(c *gin.Context, d *Deps) {
 			"total_balance":               totalBalance,
 			"cumulative_recharge_amount":  finance.CumulativeRechargeAmount,
 			"consumption_amount":          finance.ConsumptionAmount,
+			"gross_consumption_amount":    finance.GrossConsumptionAmount,
+			"linked_income_amount":        finance.LinkedIncomeAmount,
 			"user_charge_amount":          finance.UserChargeAmount,
 			"excluded_user_charge_amount": finance.ExcludedUserChargeAmount,
 			"matched_account_count":       finance.MatchedAccountCount,
@@ -203,6 +205,14 @@ func dashboardStatistics(ctx context.Context, d *Deps, channels []storage.Channe
 	if err != nil {
 		return summary, nil, err
 	}
+	cutoff := time.Now()
+	if rangeName == "yesterday" {
+		cutoff = since.AddDate(0, 0, 1).Add(-time.Nanosecond)
+	}
+	incomes, err := d.Operations.ChannelIncomeTotalsAt(ctx, since, cutoff)
+	if err != nil {
+		return summary, nil, err
+	}
 	usage, err := d.Relay.ChannelUsageTotals(ctx, channels, rangeName, since)
 	if err != nil {
 		return summary, nil, err
@@ -210,7 +220,10 @@ func dashboardStatistics(ctx context.Context, d *Deps, channels []storage.Channe
 	summary.CumulativeRechargeAmount = dashboardCumulativeRecharge(channels, recharges)
 	for _, ch := range channels {
 		interval := usage[ch.ID]
-		summary.ConsumptionAmount += channelAmounts(ch, interval, consumption[ch.ID], recharges[ch.ID]).ConsumptionAmount
+		metric := channelstats.AmountsWithIncome(ch, interval, consumption[ch.ID], recharges[ch.ID], incomes[ch.ID])
+		summary.ConsumptionAmount += metric.ConsumptionAmount
+		summary.GrossConsumptionAmount += metric.GrossConsumptionAmount
+		summary.LinkedIncomeAmount += metric.LinkedIncomeAmount
 		summary.MatchedAccountCount += interval.MatchedAccountCount
 	}
 	total, totalErr := dashboardUserChargeTotal(ctx, d.Relay, stations, rangeName, since)
