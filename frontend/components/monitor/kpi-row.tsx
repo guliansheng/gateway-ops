@@ -16,11 +16,38 @@ import type { ReactNode } from "react"
 
 interface Kpi {
   label: string
+  labelHint?: ReactNode
   value: ReactNode
   icon: LucideIcon
   iconBg: string
   iconColor: string
   footer: ReactNode
+}
+
+function SnapshotUpdateHint({ snapshot }: { snapshot: ChannelStatisticsSnapshot | null }) {
+  const updatedAt = channelStatisticsHasDisplay(snapshot) ? snapshot.updated_at : undefined
+  const date = updatedAt ? new Date(updatedAt) : null
+  const formatted = date && Number.isFinite(date.getTime()) ? date.toLocaleString("zh-CN", {
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  }) : null
+
+  return (
+    <Tooltip delayDuration={150}>
+      <TooltipTrigger asChild>
+        <button type="button" className="-my-1 inline-flex size-6 shrink-0 items-center justify-center rounded-sm outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring" aria-label="查看当前快照更新时间">
+          <Info className="size-3.5" aria-hidden="true" />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" align="start" sideOffset={8} className="max-w-[calc(100vw-24px)] border border-border bg-popover p-3 text-popover-foreground shadow-lg">
+        <div className="space-y-1">
+          <div className="font-medium">当前快照更新时间</div>
+          {formatted ? <time dateTime={updatedAt} className="font-mono tabular-nums">{formatted}</time> : <div className="text-muted-foreground">暂无已完成快照</div>}
+          {formatted ? <div className="text-muted-foreground">按本地时区显示，与当前显示的收益金额对应。</div> : null}
+        </div>
+      </TooltipContent>
+    </Tooltip>
+  )
 }
 
 function UserChargeDetails({ snapshot, rangeLabel, onOpenUnlinked }: { snapshot: ChannelStatisticsSnapshot | null; rangeLabel: string; onOpenUnlinked: () => void }) {
@@ -249,6 +276,7 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
     ...(variant === "channels"
       ? [{
           label: `${rangeLabel}收益`,
+          labelHint: <SnapshotUpdateHint snapshot={snapshot} />,
           value: (
             <span className={cn(profitAmount == null ? "text-muted-foreground" : profitAmount < 0 ? "text-danger" : "text-success")} title={profitAmount == null ? undefined : `${rangeLabel}用户扣费 ${cny(userChargeAmount!)} − 渠道消耗 ${cny(consumptionAmount!)}`}>
               {profitAmount == null ? "—" : <>{profitAmount < 0 ? "-" : ""}{cny(Math.abs(profitAmount))}</>}
@@ -289,7 +317,10 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
             className="flex flex-row items-start justify-between gap-0 border border-border p-4 shadow-none"
           >
             <div className="flex min-w-0 flex-col">
-              <span className="text-xs text-muted-foreground">{k.label}</span>
+              <div className="flex items-center gap-1 text-xs text-muted-foreground">
+                <span>{k.label}</span>
+                {k.labelHint}
+              </div>
               <p className="mt-1 text-2xl font-bold tracking-tight text-foreground">{k.value}</p>
               <p className="mt-1 text-xs">{k.footer}</p>
             </div>

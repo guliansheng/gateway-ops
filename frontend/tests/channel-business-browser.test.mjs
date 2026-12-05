@@ -347,6 +347,31 @@ async function amount(locator, expected) {
 function profit(business, id) { return business.getByTestId(`channel-profit-${id}`) }
 function kpi(page, label) { return page.locator('[data-slot="card"]').filter({ has: page.getByText(label, { exact: true }) }).first() }
 function channelCard(page, name) { return page.locator('[data-slot="card"]').filter({ has: page.getByText(name, { exact: true }) }).last() }
+async function assertSnapshotUpdateHint(page, updatedAt) {
+  const trigger = page.getByRole("button", { name: "查看当前快照更新时间", exact: true })
+  assert.equal(await trigger.count(), 1, "only the profit KPI has a snapshot hint")
+  assert.ok(await trigger.evaluate((button) => button.parentElement.querySelector("span")?.textContent.endsWith("收益")), "the hint is beside the profit label")
+  await trigger.click()
+  await settle(page)
+  const tooltip = page.locator('[data-slot="tooltip-content"]').filter({ hasText: "当前快照更新时间" })
+  await tooltip.waitFor({ state: "visible" })
+  if (updatedAt) {
+    const timestamp = tooltip.locator("time").first()
+    assert.equal(await timestamp.getAttribute("datetime"), updatedAt, "hint keeps the original displayed snapshot timestamp")
+    const expected = await page.evaluate((iso) => new Date(iso).toLocaleString("zh-CN", {
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+    }), updatedAt)
+    assert.equal(await timestamp.innerText(), expected, "hint uses local date and time down to seconds")
+  } else {
+    assert.match(await tooltip.innerText(), /暂无已完成快照/)
+    assert.equal(await tooltip.locator("time").count(), 0, "cold/invalid data never invents an update time")
+  }
+  await page.keyboard.press("Escape")
+  await page.mouse.move(0, 0)
+  await trigger.evaluate((button) => button.blur())
+  await settle(page)
+}
 function row(business, id) { return business.locator(`li[data-channel-id="${id}"]`) }
 async function rowIDs(business) {
   return business.locator("li[data-channel-id]").evaluateAll((items) => items.map((item) => Number(item.dataset.channelId)))
@@ -670,6 +695,7 @@ try {
   assert.match(await channelCard(neverCompleted.page, "从无历史渠道").innerText(), /区间用户扣费\s*—/)
   assert.match(await channelCard(neverCompleted.page, "从无历史渠道").innerText(), /区间消耗\s*—/)
   assert.equal(countPosts(neverCompletedState), 0, "unvalidated partial zero on first load remains unavailable")
+  await assertSnapshotUpdateHint(neverCompleted.page, null)
   await closeScenario(neverCompleted.context)
   console.log("PASS: display-only history on cold mount/reload, mild configuration and channel-set changes, partial/HTTP failures, range-return retention, original provenance and no historical POST; no-history remains —")
 
@@ -1110,11 +1136,31 @@ try {
     return Object.fromEntries(["range", "configuration_key", "display_configuration_key", "range_start", "range_end", "collection_started_at", "updated_at", "metrics", "summary"].map((key) => [key, snapshot[key]]))
   })
   const originalProvenance = await displayedProvenance()
+  const requestsBeforeHint = snapshotState.requests.length
+  await assertSnapshotUpdateHint(saved.page, originalProvenance.updated_at)
+  for (const width of [320, 360, 390]) {
+    await saved.page.setViewportSize({ width, height: 844 })
+    const trigger = saved.page.getByRole("button", { name: "查看当前快照更新时间", exact: true })
+    await trigger.click()
+    await settle(saved.page)
+    const tooltip = saved.page.locator('[data-slot="tooltip-content"]').filter({ hasText: "当前快照更新时间" })
+    const box = await tooltip.boundingBox()
+    assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1, `${width}px snapshot tooltip stays within the viewport`)
+    assert.ok(await saved.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px snapshot hint does not overflow the page`)
+    await saved.page.keyboard.press("Escape")
+    await saved.page.mouse.move(0, 0)
+    await trigger.evaluate((button) => button.blur())
+    await settle(saved.page)
+  }
+  await saved.page.setViewportSize({ width: 1440, height: 1000 })
+  await saved.page.evaluate(() => window.scrollTo(0, 0))
+  assert.equal(snapshotState.requests.length, requestsBeforeHint, "reading the hint never collects statistics or sends notifications")
   snapshotState.configurationKeys.today = "next-calendar-day-same-private-configuration"
   snapshotState.snapshotOverrides.today = { display_configuration_key: "stable-display-scope-one", complete: false, stale: false, refreshing: true, collection_issue: "collecting", metrics: [], updated_at: undefined, range_start: new Date(now + 86400000).toISOString(), range_end: new Date(now + 86400000).toISOString() }
   await refreshScenario(saved.page)
   await saved.page.waitForFunction(() => window.__channelStatisticsState("today").data?.complete === true && window.__channelStatisticsState("today").data?.stale === true && !window.__channelStatisticsState("today").reading)
   assert.deepEqual(await displayedProvenance(), originalProvenance, "same stable configuration across midnight retains original money, exact token, actual bounds and capture timestamps")
+  await assertSnapshotUpdateHint(saved.page, originalProvenance.updated_at)
   await amount(profit(saved.business, 1), -20)
   assert.equal(countPosts(snapshotState), 0, "changed exact calendar token cannot qualify retained history for notifications")
   assert.equal(await saved.page.getByRole("status").count(), 0, "calendar rollover does not add a financial status row")
@@ -1148,10 +1194,14 @@ try {
   await freshPost
   await amount(profit(saved.business, 1), -20)
   assert.equal(countPosts(snapshotState), 1, "only a new current complete fresh snapshot can initiate the mocked check")
+  const freshTimestamp = (await displayedProvenance()).updated_at
+  assert.notEqual(freshTimestamp, originalProvenance.updated_at)
+  await assertSnapshotUpdateHint(saved.page, freshTimestamp)
   assert.equal(await saved.page.getByRole("status").count(), 0, "fresh snapshot needs no historical-state message")
   snapshotState.metricErrors.today = "模拟快照网络失败"
   await saved.page.getByRole("button", { name: "刷新测试数据", exact: true }).click()
   await saved.page.waitForFunction(() => window.__channelStatisticsState("today").error === "模拟快照网络失败")
+  await assertSnapshotUpdateHint(saved.page, freshTimestamp)
   assert.equal(await saved.business.getByRole("alert").count(), 0, "financial GET error stays silent")
   assert.equal(await saved.page.getByRole("status").count(), 0, "failed refresh does not add a KPI status line")
   await amount(profit(saved.business, 1), -20)
