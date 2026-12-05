@@ -60,6 +60,8 @@ export interface Channel {
   captcha_config_id?: number | null
   balance_threshold: number
   monitor_enabled: boolean
+  /** Shared backend preference; null means no preference has been saved yet. */
+  pinned?: boolean | null
   last_balance?: number | null
   last_balance_at?: string | null
   last_error?: string
@@ -68,6 +70,11 @@ export interface Channel {
   latest_ratio_changed_at?: string | null
 	group_names: string[]
 	accounts: ChannelAccount[]
+}
+
+export interface ChannelPin {
+  id: number
+  pinned: boolean
 }
 
 export interface ChannelAccount {

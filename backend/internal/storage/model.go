@@ -73,6 +73,9 @@ type Channel struct {
 	CaptchaConfigID  *uint   `json:"captcha_config_id,omitempty"`
 	BalanceThreshold float64 `gorm:"default:0" json:"balance_threshold"`
 	MonitorEnabled   bool    `gorm:"default:true" json:"monitor_enabled"`
+	// Pinned is nullable for legacy rows: NULL means the operator has not yet
+	// configured a preference and is treated as false when read.
+	Pinned *bool `gorm:"type:boolean" json:"pinned"`
 
 	// 最近一次采集结果（聚合视图，便于列表页直接展示）
 	LastBalance          *float64   `json:"last_balance,omitempty"`

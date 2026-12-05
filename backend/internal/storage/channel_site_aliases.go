@@ -85,7 +85,8 @@ func (r *Channels) SaveWithSiteAliases(c *Channel, create, resetBalance bool) er
 		}
 		now := time.Now().UTC()
 		updates := map[string]any{
-			// GORM map updates do not invoke the field's JSON serializer.
+			// GORM map updates do not invoke the field's JSON serializer. Keep
+			// the independent nullable pin out of this stale configuration write.
 			"site_aliases": gorm.Expr("?::jsonb", string(encoded)),
 			"site_url":     c.SiteURL, "name": c.Name, "type": c.Type,
 			"username": c.Username, "password_cipher": c.PasswordCipher,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 // @ts-expect-error -- Node's native TS runner needs a source extension.
-import { parsePinnedChannelIds, prioritizePinnedChannels, togglePinnedChannelId } from "./channel-pins.ts"
+import { backendPinnedChannelIds, legacyPinMigrationIds, parsePinnedChannelIds, prioritizePinnedChannels, togglePinnedChannelId } from "./channel-pins.ts"
 
 const channels = [
   { id: 8, name: "Z-first" }, { id: 2, name: "A-second" },
@@ -37,6 +37,17 @@ test("unpinning restores the original relative position and updater replay stays
   const unpinned = togglePinnedChannelId(first, 5)
   assert.deepEqual(ids(prioritizePinnedChannels(channels, unpinned)), [8, 2, 5, 1])
   assert.deepEqual([...first], [5])
+})
+
+test("backend pins and legacy migration respect explicit false, null and missing fields", () => {
+  const source = [
+    { id: 8, pinned: null }, { id: 2, pinned: true },
+    { id: 5, pinned: false }, { id: 1 }, { id: 6, pinned: null },
+  ]
+  assert.deepEqual([...backendPinnedChannelIds(source)], [2])
+  assert.deepEqual(legacyPinMigrationIds(source, "[5,2,8,1,6,999]"), [8, 6])
+  assert.deepEqual(legacyPinMigrationIds(source, "bad-json"), [])
+  assert.deepEqual(source[2], { id: 5, pinned: false }, "local pins cannot revive a saved false")
 })
 
 test("saved pins accept only unique positive safe-integer IDs and tolerate invalid storage", () => {

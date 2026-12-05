@@ -99,7 +99,11 @@ function fetchShared<T>(path: string, key: string): Promise<T> {
  * - 请求路径变化：清空旧 data，避免把上一条查询的结果展示成新查询
  * - 同 URL + 同 tick 的并发调用共享一次请求
  */
-function useApi<T>(path: string | null): QueryState<T> {
+interface MutableQueryState<T> extends QueryState<T> {
+  updateData: (update: (current: T | null) => T | null) => void
+}
+
+function useApi<T>(path: string | null): MutableQueryState<T> {
   const [state, setState] = useState<ApiState<T>>({
     path,
     data: null,
@@ -138,14 +142,14 @@ function useApi<T>(path: string | null): QueryState<T> {
     })
     fetchShared<T>(path, cacheKey(path, globalTick, bump))
       .then((d) => {
-        if (cancelled) return
+        if (cancelled || requestBump !== bumpRef.current) return
         setState({ path, data: d, loading: false, refreshing: false, error: null })
         const waiters = refetchWaiters.current.filter((waiter) => waiter.path === path && waiter.bump <= requestBump)
         refetchWaiters.current = refetchWaiters.current.filter((waiter) => waiter.path !== path || waiter.bump > requestBump)
         waiters.forEach(({ resolve }) => resolve())
       })
       .catch((e: Error) => {
-        if (cancelled) return
+        if (cancelled || requestBump !== bumpRef.current) return
         setState((previous) => (
           previous.path === path
             ? { ...previous, loading: false, refreshing: false, error: e.message }
@@ -169,6 +173,14 @@ function useApi<T>(path: string | null): QueryState<T> {
     loading: current.loading,
     refreshing: current.refreshing,
     error: current.error,
+    updateData: useCallback((update: (data: T | null) => T | null) => {
+      // An acknowledged write is newer than any GET already in flight. Invalidate
+      // those results synchronously, before React runs the next effect cleanup.
+      bumpRef.current += 1
+      setState((previous) => previous.path === path
+        ? { ...previous, data: update(previous.data) }
+        : previous)
+    }, [path]),
     refetch: useCallback(() => {
       if (path === null) return Promise.resolve()
       const nextBump = bumpRef.current + 1
@@ -197,7 +209,11 @@ export function useBalanceTrend(range: BalanceTrendRange = "7d") {
 }
 
 export function useChannels() {
-  return useApi<Channel[]>("/channels")
+  const query = useApi<Channel[]>("/channels")
+  const acceptPinned = useCallback((id: number, pinned: boolean) => {
+    query.updateData((current) => current?.map((item) => item.id === id ? { ...item, pinned } : item) ?? null)
+  }, [query.updateData])
+  return { ...query, acceptPinned }
 }
 
 export interface ChannelStatisticsQueryState extends QueryState<ChannelStatisticsSnapshot> {

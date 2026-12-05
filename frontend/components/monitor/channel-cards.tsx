@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 import {
   CircleAlert,
@@ -36,7 +36,8 @@ import { useTriggerRefresh } from "@/lib/refresh-context"
 import { channelTypeLabel, cny, relativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { actualChannelBalance, rechargeMultiplier } from "@/lib/channel-amounts"
-import { PINNED_CHANNELS_STORAGE_KEY, parsePinnedChannelIds, prioritizePinnedChannels, togglePinnedChannelId } from "@/lib/channel-pins"
+import { prioritizePinnedChannels } from "@/lib/channel-pins"
+import { useChannelPins } from "@/lib/use-channel-pins"
 import { statisticsRangeOptions } from "@/lib/time-ranges"
 import { syncChannelStream, testLoginStream, type ProgressEvent } from "@/lib/sync-stream"
 import type { Channel, ChannelAccount, RateBoundAccount, RateSnapshot, RelayLatencySample, RelayUsageRange } from "@/lib/api-types"
@@ -69,15 +70,6 @@ function readChannelSortMode(): ChannelSortMode {
     return stored === "balance_desc" || stored === "balance_asc" ? stored : "default"
   } catch {
     return "default"
-  }
-}
-
-function readPinnedChannelIds(): Set<number> {
-  try {
-    const stored = typeof window === "undefined" ? null : window.localStorage.getItem(PINNED_CHANNELS_STORAGE_KEY)
-    return parsePinnedChannelIds(stored)
-  } catch {
-    return new Set()
   }
 }
 
@@ -704,35 +696,65 @@ function SyncProgressStrip({ state }: { state: ChannelSyncState }) {
   )
 }
 
+function ChannelPinButton({ name, pinned, saving, onToggle }: { name: string; pinned: boolean; saving: boolean; onToggle: () => void }) {
+  const button = useRef<HTMLButtonElement>(null)
+  const restoreFocus = useRef(false)
+
+  useEffect(() => {
+    // Native disabled buttons lose focus. Restore only the initiating keyboard
+    // focus, and never steal it after the user focuses/clicks something else.
+    const movedFocus = (event: Event) => {
+      if (event.target !== button.current && event.target !== document.body) restoreFocus.current = false
+    }
+    const pointerMoved = (event: Event) => {
+      if (event.target !== button.current && !button.current?.contains(event.target as Node)) restoreFocus.current = false
+    }
+    document.addEventListener("focusin", movedFocus)
+    document.addEventListener("pointerdown", pointerMoved)
+    return () => {
+      document.removeEventListener("focusin", movedFocus)
+      document.removeEventListener("pointerdown", pointerMoved)
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    if (saving || !restoreFocus.current) return
+    if (document.activeElement === document.body || document.activeElement === button.current) button.current?.focus({ preventScroll: true })
+    restoreFocus.current = false
+  }, [saving])
+
+  return (
+    <Button
+      ref={button}
+      type="button"
+      size="icon"
+      variant="ghost"
+      className={cn("size-11 sm:size-7", pinned ? "text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300" : "text-muted-foreground")}
+      aria-label={pinned ? `取消置顶：${name}` : `置顶：${name}`}
+      aria-pressed={pinned}
+      aria-busy={saving}
+      disabled={saving}
+      title={saving ? "正在保存置顶状态" : pinned ? "取消置顶" : "置顶渠道"}
+      onClick={(event) => {
+        restoreFocus.current = document.activeElement === event.currentTarget && event.currentTarget.matches(":focus-visible")
+        onToggle()
+      }}
+    >
+      {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Pin className={cn("size-3.5", pinned && "fill-current")} />}
+    </Button>
+  )
+}
+
 export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsageRange }) {
-  const { data: channels, loading, error, refetch } = useChannels()
+  const { data: channels, loading, error, refetch, acceptPinned } = useChannels()
+  const { pinnedIds: pinnedChannelIds, savingIds: pinSavingIds, togglePinned: togglePinnedChannel } = useChannelPins(channels, acceptPinned, refetch)
   const [monitorStatus, setMonitorStatus] = useState<MonitorStatusFilter>("enabled")
   const [managementMode, setManagementMode] = useState<ManagementModeFilter>("all")
   const [accountCount, setAccountCount] = useState<AccountCountFilter>("all")
   const [sortMode, setSortMode] = useState<ChannelSortMode>("default")
-  const [pinnedChannelIds, setPinnedChannelIds] = useState<Set<number>>(() => new Set())
-  const [pinsLoaded, setPinsLoaded] = useState(false)
 
-  // 排序偏好本地持久化：首帧用默认值渲染，挂载后再读取，避免 SSR 水合不一致。
-  useEffect(() => {
-    setSortMode(readChannelSortMode())
-    setPinnedChannelIds(readPinnedChannelIds())
-    setPinsLoaded(true)
-  }, [])
-
-  useEffect(() => {
-    // 首次读取之前不能用空集合覆盖已有偏好；updater 保持纯函数以兼容 StrictMode。
-    if (!pinsLoaded) return
-    try {
-      window.localStorage.setItem(PINNED_CHANNELS_STORAGE_KEY, JSON.stringify([...pinnedChannelIds]))
-    } catch {
-      // 存储不可用时，本次会话内仍可置顶。
-    }
-  }, [pinnedChannelIds, pinsLoaded])
-
-  function togglePinnedChannel(id: number) {
-    setPinnedChannelIds((current) => togglePinnedChannelId(current, id))
-  }
+  // 余额排序仍是本机显示偏好；置顶以后端返回的共享状态为准。
+  useEffect(() => { setSortMode(readChannelSortMode()) }, [])
 
   function changeSortMode(value: ChannelSortMode) {
     setSortMode(value)
@@ -1001,13 +1023,15 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
           <AlertTitle>{"渠道信息读取失败"}</AlertTitle>
           <AlertDescription>
             <p>{error}</p>
-            <Button type="button" size="sm" variant="outline" className="mt-2 h-11 sm:h-9" onClick={refetch}>
+            <Button type="button" size="sm" variant="outline" className="mt-2 h-11 sm:h-9" onClick={() => void refetch().catch(() => {})}>
               <RefreshCw className="size-3.5" />
               {"重新读取"}
             </Button>
           </AlertDescription>
         </Alert>
-      ) : loading ? (
+      ) : null}
+
+      {error && channels === null ? null : loading ? (
         <p className="rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
           {"加载中…"}
         </p>
@@ -1059,18 +1083,7 @@ export function ChannelCards({ usageRange = "today" }: { usageRange?: RelayUsage
                     </span>
                   ) : null}
                   <div className="ml-auto flex shrink-0 items-center gap-2">
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="ghost"
-                      className={cn("size-11 sm:size-7", isPinned ? "text-amber-600 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300" : "text-muted-foreground")}
-                      aria-label={isPinned ? `取消置顶：${c.name}` : `置顶：${c.name}`}
-                      aria-pressed={isPinned}
-                      title={isPinned ? "取消置顶" : "置顶渠道"}
-                      onClick={() => togglePinnedChannel(c.id)}
-                    >
-                      <Pin className={cn("size-3.5", isPinned && "fill-current")} />
-                    </Button>
+                    <ChannelPinButton name={c.name} pinned={isPinned} saving={pinSavingIds.has(c.id)} onToggle={() => togglePinnedChannel(c.id)} />
                     {accounts.length > 1 ? (
                       <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset bg-cyan-500/10 text-cyan-700 ring-cyan-500/20 dark:text-cyan-400">
                         多账号渠道

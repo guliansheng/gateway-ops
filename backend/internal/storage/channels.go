@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"math"
 
 	"gorm.io/gorm"
@@ -13,7 +14,39 @@ type Channels struct{ db *gorm.DB }
 func NewChannels(db *gorm.DB) *Channels { return &Channels{db: db} }
 
 func (r *Channels) Create(c *Channel) error { return r.db.Create(c).Error }
-func (r *Channels) Update(c *Channel) error { return r.db.Save(c).Error }
+
+// Update persists editable channel configuration without allowing a stale
+// in-memory projection to change the independent pin preference.
+func (r *Channels) Update(c *Channel) error { return r.db.Omit("pinned").Save(c).Error }
+
+// SetPinned changes only the pin column. Legacy browser migration may claim a
+// value exactly once, while a normal write always replaces the current value.
+func (r *Channels) SetPinned(ctx context.Context, id uint, pinned bool, onlyIfUnset bool) (bool, error) {
+	var current Channel
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("id", "pinned").First(&current, id).Error; err != nil {
+			return err
+		}
+		if onlyIfUnset && current.Pinned != nil {
+			return nil
+		}
+		result := tx.Model(&Channel{}).Where("id = ?", id).UpdateColumn("pinned", pinned)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if current.Pinned != nil && onlyIfUnset {
+		return *current.Pinned, nil
+	}
+	return pinned, nil
+}
 
 func (r *Channels) FindAccountByID(id uint) (*ChannelAccount, error) {
 	var account ChannelAccount
@@ -274,6 +307,7 @@ func (r *Channels) ListForManagement() ([]Channel, error) {
 			) AS latest ON true
 			WHERE snapshots.channel_id = channels.id
 		) AS rate_changes ON true`).
+		Order("COALESCE(channels.pinned, false) DESC").
 		Order("rate_changes.latest_ratio_changed_at DESC NULLS LAST").
 		Order("channels.id ASC").
 		Find(&list).Error

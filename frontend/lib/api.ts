@@ -9,7 +9,7 @@
  */
 
 import { getAccessHeaders, isSameOriginRequest } from "@/lib/access-tracking"
-import type { RelayAccountUsageArchive } from "@/lib/api-types"
+import type { ChannelPin, RelayAccountUsageArchive } from "@/lib/api-types"
 
 const TOKEN_KEY = "uh_token"
 
@@ -141,6 +141,22 @@ export async function apiFetch<T = unknown>(
     return (body as { data: T }).data
   }
   return body as T
+}
+
+/** Pin writes are absolute assignments, not toggles; never retry a write implicitly. */
+export async function saveChannelPin(id: number, pinned: boolean, onlyIfUnset = false): Promise<ChannelPin> {
+  if (!Number.isSafeInteger(id) || id <= 0 || typeof pinned !== "boolean") {
+    throw new RangeError("渠道置顶参数无效")
+  }
+  const result = await apiFetch<ChannelPin>(`/channels/${id}/pin`, {
+    method: "PUT",
+    cache: "no-store",
+    body: JSON.stringify(onlyIfUnset ? { pinned, only_if_unset: true } : { pinned }),
+  })
+  if (result?.id !== id || typeof result.pinned !== "boolean") {
+    throw new Error("渠道置顶保存响应无效，请重新读取确认")
+  }
+  return result
 }
 
 /** Reads local archived captures only, including for removed upstream accounts. */

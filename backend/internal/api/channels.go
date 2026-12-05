@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,6 +32,7 @@ func registerChannels(g *gin.RouterGroup, d *Deps) {
 	gp.POST("/sync-all", func(c *gin.Context) { syncAllChannels(c, d) })
 	gp.POST("", func(c *gin.Context) { createChannel(c, d) })
 	gp.GET("/:id", func(c *gin.Context) { getChannel(c, d) })
+	gp.PUT("/:id/pin", func(c *gin.Context) { setChannelPinned(c, d) })
 	gp.PUT("/:id", func(c *gin.Context) { updateChannel(c, d) })
 	gp.DELETE("/:id", func(c *gin.Context) { deleteChannel(c, d) })
 	gp.POST("/:id/enable", func(c *gin.Context) { toggleChannel(c, d, true) })
@@ -97,6 +99,111 @@ type channelUpdateInput struct {
 	BalanceThreshold   *float64                `json:"balance_threshold"`
 	MonitorEnabled     *bool                   `json:"monitor_enabled"`
 	Accounts           *[]channelAccountInput  `json:"accounts"`
+}
+
+type channelPinInput struct {
+	pinned      bool
+	onlyIfUnset bool
+}
+
+const maxSafeChannelID = uint64(9007199254740991)
+const channelPinBodyLimit = 1 << 10
+
+func setChannelPinned(c *gin.Context, d *Deps) {
+	c.Header("Cache-Control", "no-store")
+	if c.Request.URL.RawQuery != "" {
+		fail(c, http.StatusBadRequest, errors.New("置顶参数无效"))
+		return
+	}
+	id, err := strictChannelPinID(c.Param("id"))
+	if err != nil {
+		fail(c, http.StatusBadRequest, errors.New("渠道 ID 无效"))
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, channelPinBodyLimit+1))
+	if err != nil || len(body) == 0 || len(body) > channelPinBodyLimit {
+		fail(c, http.StatusBadRequest, errors.New("置顶参数无效"))
+		return
+	}
+	in, err := decodeChannelPinInput(body)
+	if err != nil {
+		fail(c, http.StatusBadRequest, errors.New("置顶参数无效"))
+		return
+	}
+	if d == nil || d.Channels == nil {
+		fail(c, http.StatusServiceUnavailable, errors.New("渠道置顶服务不可用"))
+		return
+	}
+	pinned, err := d.Channels.SetPinned(c.Request.Context(), uint(id), in.pinned, in.onlyIfUnset)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			fail(c, http.StatusNotFound, errors.New("渠道不存在"))
+			return
+		}
+		fail(c, http.StatusServiceUnavailable, errors.New("保存渠道置顶失败"))
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"id": id, "pinned": pinned}})
+}
+
+func strictChannelPinID(raw string) (uint64, error) {
+	if raw == "" {
+		return 0, errors.New("empty id")
+	}
+	for _, ch := range raw {
+		if ch < '0' || ch > '9' {
+			return 0, errors.New("id must be decimal")
+		}
+	}
+	id, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || id == 0 || id > maxSafeChannelID {
+		return 0, errors.New("id out of range")
+	}
+	return id, nil
+}
+
+func decodeChannelPinInput(body []byte) (channelPinInput, error) {
+	var out channelPinInput
+	dec := json.NewDecoder(bytes.NewReader(body))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return out, errors.New("object required")
+	}
+	seen := make(map[string]bool, 2)
+	for dec.More() {
+		tok, err = dec.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok || seen[key] {
+			return out, errors.New("duplicate or invalid key")
+		}
+		seen[key] = true
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return out, err
+		}
+		switch key {
+		case "pinned":
+			if bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, &out.pinned) != nil {
+				return out, errors.New("pinned must be boolean")
+			}
+		case "only_if_unset":
+			if bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, &out.onlyIfUnset) != nil {
+				return out, errors.New("only_if_unset must be boolean")
+			}
+		default:
+			return out, errors.New("unknown field")
+		}
+	}
+	if _, err := dec.Token(); err != nil || !seen["pinned"] {
+		return out, errors.New("pinned is required")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err == nil {
+		return out, errors.New("trailing data")
+	} else if !errors.Is(err, io.EOF) {
+		return out, errors.New("trailing data")
+	}
+	return out, nil
 }
 
 func listChannels(c *gin.Context, d *Deps) {
