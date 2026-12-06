@@ -62,6 +62,9 @@ type persisted struct {
 	View                   Snapshot `json:"view"`
 	LocalRevision          string   `json:"local_revision"`
 	SourceConfigurationKey string   `json:"source_configuration_key"`
+	// A cold-only projection may reuse a validated completed financial history.
+	// This receipt never qualifies as a newly completed current collection.
+	SourceHistorical bool `json:"source_historical,omitempty"`
 }
 
 type entry struct {
@@ -156,7 +159,7 @@ func (s *Service) Snapshot(ctx context.Context, rawRange string) (Snapshot, erro
 	if current := s.entries[rawRange]; current != nil && current.capture.View.UpdatedAt != nil {
 		view = clone(current.capture.View)
 		view.DisplayComplete = true
-		view.Stale = current.invalidated || !s.now().Before(view.SourceUpdatedAt.Add(freshFor))
+		view.Stale = current.capture.SourceHistorical || current.invalidated || !s.now().Before(view.SourceUpdatedAt.Add(freshFor))
 		view.Complete = !view.Stale
 	}
 	view.Refreshing = s.running[rawRange] && !s.stopped
@@ -253,8 +256,20 @@ func (s *Service) refresh(rangeName string, revision uint64) {
 	// This method is explicitly a local-only source read. The existing channel
 	// statistics prewarmer is the sole owner of financial HTTP collection.
 	source, err := s.financial.ReadSnapshot(ctx, rangeName)
-	if err != nil || !validSource(source, rangeName, s.now()) {
+	if err != nil {
 		return
+	}
+	historical := !validSource(source, rangeName, s.now())
+	if historical {
+		// Bootstrap only an empty cost range from the financial service's own
+		// validated completed display receipt. Failed/partial work is not a
+		// receipt, and existing cost history must never be recomputed this way.
+		s.mu.Lock()
+		hasCapture := s.entries[rangeName] != nil && s.entries[rangeName].capture.View.UpdatedAt != nil
+		s.mu.Unlock()
+		if hasCapture || !validHistoricalSource(source, rangeName, s.now()) {
+			return
+		}
 	}
 	since := time.Time{}
 	if source.RangeStart != nil {
@@ -267,7 +282,7 @@ func (s *Service) refresh(rangeName string, revision uint64) {
 	// Both source/configuration and local financial facts must remain the same
 	// throughout the projection. A racing edit cannot publish mixed amounts.
 	currentSource, err := s.financial.ReadSnapshot(ctx, rangeName)
-	if err != nil || !validSource(currentSource, rangeName, s.now()) || !sameSource(source, currentSource) {
+	if err != nil || (!historical && !validSource(currentSource, rangeName, s.now())) || (historical && !validHistoricalSource(currentSource, rangeName, s.now())) || !sameSource(source, currentSource) {
 		return
 	}
 	currentLocal, err := s.local.ReadStatisticsLocal(ctx, since, *source.RangeEnd)
@@ -275,6 +290,10 @@ func (s *Service) refresh(rangeName string, revision uint64) {
 		return
 	}
 	capture := build(source, local, s.now())
+	if historical {
+		capture.SourceHistorical = true
+		capture.View.Complete, capture.View.Stale = false, true
+	}
 	if !validCapture(capture, rangeName, s.now()) {
 		return
 	}
@@ -284,10 +303,21 @@ func (s *Service) refresh(rangeName string, revision uint64) {
 		return
 	}
 	current = s.entries[rangeName]
+	// An asynchronous database restore may have supplied cost history while we
+	// synthesized the fallback. Historical finance cannot replace that result.
+	if historical && current != nil && current.capture.View.UpdatedAt != nil {
+		s.mu.Unlock()
+		return
+	}
 	// Re-reading exactly the same source and ledger must not renew the original
-	// capture time. A confirmed restore may become fresh without rewriting data.
+	// capture time or provenance. A historical receipt waits for a new source
+	// capture; otherwise RAM and strict-newer durable storage would disagree.
 	if current != nil && current.capture.View.UpdatedAt != nil && current.capture.View.ConfigurationKey == capture.View.ConfigurationKey {
 		current.invalidated = false
+		s.mu.Unlock()
+		return
+	}
+	if current != nil && current.capture.View.SourceUpdatedAt != nil && current.capture.View.SourceUpdatedAt.After(*capture.View.SourceUpdatedAt) {
 		s.mu.Unlock()
 		return
 	}
@@ -295,7 +325,8 @@ func (s *Service) refresh(rangeName string, revision uint64) {
 		s.mu.Unlock()
 		return
 	}
-	s.entries[rangeName] = &entry{capture: persisted{View: clone(capture.View), LocalRevision: capture.LocalRevision, SourceConfigurationKey: capture.SourceConfigurationKey}, needsPersistence: s.store != nil}
+	capture.View = clone(capture.View)
+	s.entries[rangeName] = &entry{capture: capture, needsPersistence: s.store != nil}
 	s.mu.Unlock()
 	s.persist(ctx, rangeName, capture)
 }
@@ -394,6 +425,17 @@ func validSource(source channelstats.Snapshot, rangeName string, now time.Time) 
 	return validInterval(source.Range, source.IntervalKind, source.RangeStart, source.RangeEnd)
 }
 
+// FinancialSource is an internal service boundary: DisplayComplete is granted
+// only to its validated completed RAM/DB capture, never to an unfinished scan.
+// This predicate is separate from validSource so history cannot become fresh
+// merely because its timestamp is recent or the local projection was just read.
+func validHistoricalSource(source channelstats.Snapshot, rangeName string, now time.Time) bool {
+	if source.Range != rangeName || !source.DisplayComplete || !source.Summary.UserChargeComplete || source.UpdatedAt == nil || source.UpdatedAt.IsZero() || source.UpdatedAt.After(now) || source.RangeEnd == nil || source.RangeEnd.IsZero() || source.RangeEnd.After(*source.UpdatedAt) || !validHash(source.ConfigurationKey) || !nonnegative(source.Summary.UserChargeAmount) || source.Summary.RelayStationCount < 0 {
+		return false
+	}
+	return validInterval(source.Range, source.IntervalKind, source.RangeStart, source.RangeEnd)
+}
+
 func sameSource(left, right channelstats.Snapshot) bool {
 	return left.ConfigurationKey == right.ConfigurationKey && left.UpdatedAt.Equal(*right.UpdatedAt) && sameTime(left.RangeStart, right.RangeStart) && sameTime(left.RangeEnd, right.RangeEnd) && left.Summary.UserChargeAmount == right.Summary.UserChargeAmount && left.Summary.RelayStationCount == right.Summary.RelayStationCount
 }
@@ -429,14 +471,16 @@ func decode(row *storage.OperationStatisticsSnapshot, rangeName string, now time
 func completeProjectionJSON(body []byte) bool {
 	var envelope struct {
 		View struct {
-			Stale      *bool                        `json:"stale"`
-			Refreshing *bool                        `json:"refreshing"`
-			Ledger     map[string]json.RawMessage   `json:"ledger"`
-			Breakdown  []map[string]json.RawMessage `json:"breakdown"`
-			LocalPool  map[string]json.RawMessage   `json:"local_pool"`
+			Complete        *bool                        `json:"complete"`
+			DisplayComplete *bool                        `json:"display_complete"`
+			Stale           *bool                        `json:"stale"`
+			Refreshing      *bool                        `json:"refreshing"`
+			Ledger          map[string]json.RawMessage   `json:"ledger"`
+			Breakdown       []map[string]json.RawMessage `json:"breakdown"`
+			LocalPool       map[string]json.RawMessage   `json:"local_pool"`
 		} `json:"view"`
 	}
-	if json.Unmarshal(body, &envelope) != nil || envelope.View.Stale == nil || envelope.View.Refreshing == nil || envelope.View.Breakdown == nil {
+	if json.Unmarshal(body, &envelope) != nil || envelope.View.Complete == nil || envelope.View.DisplayComplete == nil || envelope.View.Stale == nil || envelope.View.Refreshing == nil || envelope.View.Breakdown == nil {
 		return false
 	}
 	hasFields := func(object map[string]json.RawMessage, names ...string) bool {
@@ -461,7 +505,11 @@ func completeProjectionJSON(body []byte) bool {
 
 func validCapture(capture persisted, rangeName string, now time.Time) bool {
 	view := capture.View
-	if !channelstats.ValidRange(rangeName) || view.Range != rangeName || !view.Complete || !view.DisplayComplete || view.Stale || view.Refreshing || view.UpdatedAt == nil || view.UpdatedAt.IsZero() || view.UpdatedAt.After(now) || view.SourceUpdatedAt == nil || view.SourceUpdatedAt.IsZero() || view.SourceUpdatedAt.After(*view.UpdatedAt) || view.RangeEnd == nil || view.RangeEnd.After(*view.SourceUpdatedAt) || !validHash(capture.LocalRevision) || !validHash(capture.SourceConfigurationKey) || view.DisplayConfigurationKey != displayKey(rangeName) || view.ConfigurationKey != configurationKey(rangeName, capture.LocalRevision, capture.SourceConfigurationKey, *view.SourceUpdatedAt) || !validInterval(rangeName, view.IntervalKind, view.RangeStart, view.RangeEnd) {
+	flagsValid := view.Complete && !view.Stale
+	if capture.SourceHistorical {
+		flagsValid = !view.Complete && view.Stale
+	}
+	if !channelstats.ValidRange(rangeName) || view.Range != rangeName || !flagsValid || !view.DisplayComplete || view.Refreshing || view.UpdatedAt == nil || view.UpdatedAt.IsZero() || view.UpdatedAt.After(now) || view.SourceUpdatedAt == nil || view.SourceUpdatedAt.IsZero() || view.SourceUpdatedAt.After(*view.UpdatedAt) || view.RangeEnd == nil || view.RangeEnd.After(*view.SourceUpdatedAt) || !validHash(capture.LocalRevision) || !validHash(capture.SourceConfigurationKey) || view.DisplayConfigurationKey != displayKey(rangeName) || view.ConfigurationKey != configurationKey(rangeName, capture.LocalRevision, capture.SourceConfigurationKey, *view.SourceUpdatedAt) || !validInterval(rangeName, view.IntervalKind, view.RangeStart, view.RangeEnd) {
 		return false
 	}
 	ledger := view.Ledger
