@@ -481,62 +481,58 @@ func TestStatisticsWarmupRotatesRangesDuringSaturation(t *testing.T) {
 		svc.snapshots.active[key] = f.clock()
 	}
 	svc.snapshots.mu.Unlock()
-	if _, err := svc.WarmChannelStatistics(context.Background()); err != nil {
-		t.Fatal(err)
+	if queued, err := svc.WarmChannelStatistics(context.Background()); err != nil || queued != 2 {
+		t.Fatalf("initial warmup: queued=%d err=%v", queued, err)
 	}
 	awaitStatistics(t, svc, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.calls == 2 })
-	// Two more scheduler ticks occur while both real workers are blocked. The
-	// next free tick must offer the later ranges before refreshing early ones.
+	svc.snapshots.mu.Lock()
+	initialToday, initialOther := svc.snapshots.rangeRunning["today"], svc.snapshots.rangeRunning["yesterday"]
+	svc.snapshots.mu.Unlock()
+	if !initialToday || !initialOther {
+		t.Fatal("initial warmup did not reserve today before the rotating historical range")
+	}
+	// Two more scheduler ticks occur while both real workers are blocked. They
+	// advance the historical cursor without adding work or losing today's tier.
 	for i := 0; i < 2; i++ {
-		if _, err := svc.WarmChannelStatistics(context.Background()); err != nil {
-			t.Fatal(err)
+		if queued, err := svc.WarmChannelStatistics(context.Background()); err != nil || queued != 0 {
+			t.Fatalf("saturated warmup added work: queued=%d err=%v", queued, err)
 		}
 	}
 	close(gate)
 	awaitStatisticsIdle(t, svc)
-	f.advance(61 * time.Second)
-	nextGate := make(chan struct{})
-	f.mu.Lock()
-	f.gate = nextGate
-	f.mu.Unlock()
-	if _, err := svc.WarmChannelStatistics(context.Background()); err != nil {
-		t.Fatal(err)
+	var intervals [][2]time.Time
+	// Today now owns one of the two seats on every eligible tick. Four total
+	// completed rounds (not three) must still reach both 30d and all; the other
+	// seat follows the cursor even after saturated ticks and interest expiry.
+	for round, other := range []string{"7d", "30d", "all"} {
+		f.advance(61 * time.Second)
+		nextGate := make(chan struct{})
+		f.mu.Lock()
+		f.gate = nextGate
+		f.mu.Unlock()
+		queued, err := svc.WarmChannelStatistics(context.Background())
+		svc.snapshots.mu.Lock()
+		todayRunning, otherRunning, running := svc.snapshots.rangeRunning["today"], svc.snapshots.rangeRunning[other], len(svc.snapshots.running)
+		svc.snapshots.mu.Unlock()
+		if err != nil || queued != 2 || !todayRunning || !otherRunning || running != 2 {
+			close(nextGate)
+			t.Fatalf("round %d lost today priority or historical rotation: other=%s queued=%d today=%v other_running=%v running=%d err=%v", round+2, other, queued, todayRunning, otherRunning, running, err)
+		}
+		wantCalls := 4 + 2*round
+		awaitStatistics(t, svc, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.calls == wantCalls })
+		f.mu.Lock()
+		intervals = append(intervals, f.intervals[wantCalls-2:wantCalls]...)
+		f.mu.Unlock()
+		close(nextGate)
+		awaitStatisticsIdle(t, svc)
 	}
-	awaitStatistics(t, svc, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.calls == 4 })
-	f.mu.Lock()
-	intervals := append([][2]time.Time(nil), f.intervals[2:]...)
-	f.mu.Unlock()
 	seenAll, seenMonth := false, false
 	for _, interval := range intervals {
 		seenAll = seenAll || interval[0].IsZero()
 		seenMonth = seenMonth || (!interval[0].IsZero() && interval[1].Sub(interval[0]) > 29*24*time.Hour)
 	}
-	close(nextGate)
-	awaitStatisticsIdle(t, svc)
-	if !seenAll {
-		// Yesterday adds one calendar selector to the rotation. Advance one
-		// more scheduler tick to prove the tail (including all time) still runs.
-		f.advance(61 * time.Second)
-		finalGate := make(chan struct{})
-		f.mu.Lock()
-		f.gate = finalGate
-		f.mu.Unlock()
-		if _, err := svc.WarmChannelStatistics(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		awaitStatistics(t, svc, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.calls == 6 })
-		f.mu.Lock()
-		intervals = append(intervals, f.intervals[4:]...)
-		f.mu.Unlock()
-		close(finalGate)
-		awaitStatisticsIdle(t, svc)
-		for _, interval := range intervals {
-			seenAll = seenAll || interval[0].IsZero()
-			seenMonth = seenMonth || (!interval[0].IsZero() && interval[1].Sub(interval[0]) > 29*24*time.Hour)
-		}
-	}
 	if !seenAll || !seenMonth {
-		t.Fatalf("later ranges starved after saturated ticks: %v", intervals)
+		t.Fatalf("later ranges starved after four bounded rounds: %v", intervals)
 	}
 }
 

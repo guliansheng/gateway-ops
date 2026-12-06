@@ -308,7 +308,13 @@ async function openScenario(state, { clock = true } = {}) {
     clockedPages.add(page)
   }
   await page.goto(`${origin}/__channel-business-test__`)
-  await page.getByRole("heading", { name: "渠道管理", exact: true }).waitFor()
+  try {
+    await page.getByRole("heading", { name: "渠道管理", exact: true }).waitFor()
+  } catch (error) {
+    console.error(`FAILED PAGE HEADINGS: ${JSON.stringify(await page.locator("h1").evaluateAll((headings) => headings.map((heading) => ({ html: heading.outerHTML, text: heading.textContent, display: getComputedStyle(heading).display, visibility: getComputedStyle(heading).visibility, bounds: heading.getBoundingClientRect().toJSON() }))))}`)
+    console.error(`FAILED PAGE ACCESSIBILITY: ${await page.locator("main").ariaSnapshot()}`)
+    throw error
+  }
   if (clock) {
     // Initial mock GETs settle before advancing zero-delay notification effects.
     await page.waitForFunction(() => !document.querySelector('button[aria-busy="true"]'))

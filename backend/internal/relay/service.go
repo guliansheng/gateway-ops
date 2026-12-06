@@ -70,6 +70,7 @@ type Service struct {
 	// Zero uses the production send interval. Pagination/decoding unit fixtures
 	// can set a tiny interval independently of the real HTTP pacing tests.
 	adminReadInterval              time.Duration
+	adminReadFairness              adminReadFairnessState
 	usageMu                        sync.Mutex
 	usageCache                     map[string]usageCacheEntry
 	userUsageCache                 map[string]userUsageCacheEntry
@@ -81,6 +82,10 @@ type Service struct {
 	accountTrafficNextRead         map[string]time.Time
 	channelStatisticsBudgetMu      sync.Mutex
 	channelStatisticsNextRead      map[string]time.Time
+	channelStatisticsCollectionMu  sync.Mutex
+	channelStatisticsCollection    *channelStatisticsCollectionLease
+	channelStatisticsWaiting       [2][]*channelStatisticsCollectionWaiter
+	channelStatisticsTodayRuns     int
 	accountModelFlights            singleflight.Group
 	dynamicMonitorMu               sync.Mutex
 	groupDegradationDueMu          sync.Mutex

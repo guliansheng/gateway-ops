@@ -331,8 +331,19 @@ func TestChannelStatisticsRateLimitSharedCooldownWithoutRetryOrSlot(t *testing.T
 	defer server.Close()
 	service := NewService(nil, nil)
 	inputs := statisticsTestInputs(server.URL)
-	if _, err := service.CollectChannelStatistics(context.Background(), inputs, time.Time{}, time.Now()); err == nil {
-		t.Fatal("429 accepted")
+	// Admission adds a 90-second collection deadline when callers have none.
+	// Keep this caller's earlier budget below the useful retry window so a
+	// 60-second cooldown is reported without waiting or sending another request.
+	initialCtx, cancelInitial := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelInitial()
+	usage, err := service.CollectChannelStatistics(initialCtx, inputs, time.Time{}, time.Now())
+	var limited *UpstreamRateLimitError
+	if !errors.As(err, &limited) || !errors.Is(err, remoteHTTPStatusError(http.StatusTooManyRequests)) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || usage.Channels[1].Complete {
+		t.Fatalf("429 cause not preserved: usage=%+v err=%v", usage, err)
+	}
+	if len(service.monitorPageSlots) != 0 {
+		t.Fatal("429 response retained an HTTP slot")
 	}
 	remaining := service.monitorSourceCooldownRemaining(server.URL, "fixture-private-key")
 	if requests.Load() != 1 || remaining < 50*time.Second {

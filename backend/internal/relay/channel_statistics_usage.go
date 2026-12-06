@@ -222,6 +222,15 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 	if s == nil || s.client == nil {
 		return result, collectError(ChannelStatisticsInvalidInput, ChannelStatisticsStageRequest, nil)
 	}
+	admitted, releaseCollection, err := s.AcquireChannelStatisticsCollection(ctx, "")
+	if err != nil {
+		return result, collectError("", ChannelStatisticsStageGate, err)
+	}
+	defer releaseCollection()
+	// Admission is shared with snapshot/notification checks. Only the admitted
+	// batch starts its collection deadline; a caller's earlier deadline wins.
+	ctx, cancelCollection := context.WithTimeout(admitted, 90*time.Second)
+	defer cancelCollection()
 
 	type requestTask struct {
 		stationID    uint
@@ -524,6 +533,7 @@ func (s *Service) getChannelStatisticsPageData(ctx context.Context, endpoint, ke
 // The one-attempt boundary adds safe stages/status to the shared admin-read gate.
 // Upstream message/body text is never converted into an error string.
 func (s *Service) getChannelStatisticsPageDataOnce(ctx context.Context, endpoint, key string, out any) error {
+	ctx = withFinancialAdminRead(ctx)
 	failure := func(category ChannelStatisticsErrorCategory, stage ChannelStatisticsErrorStage, status int, cause error) error {
 		return NewChannelStatisticsError(ChannelStatisticsErrorDetails{Category: category, Stage: stage, HTTPStatus: status}, cause)
 	}

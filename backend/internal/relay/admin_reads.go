@@ -26,56 +26,12 @@ func (e *UpstreamRateLimitError) Unwrap() error {
 }
 
 // Admin metadata, optional telemetry, financial reads and monitor pages share
-// both the bounded in-flight gate and a source/credential send budget. Waiting
-// for pacing never occupies a slot. Recheck after obtaining a global slot so
-// several grants delayed behind slow monitor pages cannot bunch up on release.
+// one source/credential budget and six actual HTTP slots. The two finite classes
+// use FIFO queues and a work-conserving 3:1 financial/ordinary grant order. Pacing
+// and fairness waits hold no slot; a grant is committed only after obtaining and
+// rechecking an available slot. Existing in-flight reads are never canceled.
 func (s *Service) acquireAdminRead(ctx context.Context, endpoint, key string) (func(), error) {
-	source := monitorSourceKey(endpoint, key)
-	s.monitorPageOnce.Do(func() { s.monitorPageSlots = make(chan struct{}, monitorPageConcurrency) })
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := s.monitorSourceCoolingDown(endpoint, key); err != nil {
-			return nil, err
-		}
-		if delay := s.adminReadBudget(source, false); delay > 0 {
-			if err := waitAdminReadDelay(ctx, delay); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		select {
-		case s.monitorPageSlots <- struct{}{}:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-		release := func() { <-s.monitorPageSlots }
-		if err := ctx.Err(); err != nil {
-			release()
-			return nil, err
-		}
-		if err := s.monitorSourceCoolingDown(endpoint, key); err != nil {
-			release()
-			return nil, err
-		}
-		if delay := s.adminReadBudget(source, true); delay > 0 {
-			release()
-			if err := waitAdminReadDelay(ctx, delay); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if err := ctx.Err(); err != nil {
-			release()
-			return nil, err
-		}
-		if err := s.monitorSourceCoolingDown(endpoint, key); err != nil {
-			release()
-			return nil, err
-		}
-		return release, nil
-	}
+	return s.acquireFairAdminRead(ctx, endpoint, key)
 }
 
 const accountTrafficRefreshInterval = 5 * time.Minute

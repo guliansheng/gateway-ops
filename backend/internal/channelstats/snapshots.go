@@ -106,6 +106,13 @@ type statisticsUsageSource interface {
 	CollectChannelStatistics(context.Context, relay.ChannelStatisticsInputs, time.Time, time.Time) (relay.ChannelStatisticsUsage, error)
 }
 
+// Snapshot refreshes and fresh notification checks enter the same whole-round
+// admission before starting their collection deadline. Legacy/isolated sources
+// without this capability still receive the same bounded collection context.
+type statisticsCollectionAdmitter interface {
+	AcquireChannelStatisticsCollection(context.Context, string) (context.Context, func(), error)
+}
+
 type statisticsInputs struct {
 	channels          []storage.Channel
 	usage             relay.ChannelStatisticsInputs
@@ -723,8 +730,10 @@ func (s *Service) logStatisticsFailure(message, rangeName string, err error, ela
 func (s *Service) refreshStatistics(inputs statisticsInputs) {
 	state := s.snapshots
 	defer state.wg.Done()
-	ctx, cancel := context.WithTimeout(state.ctx, 90*time.Second)
-	defer cancel()
+	// Queueing for shared whole-round admission must not spend the collection's
+	// 90-second deadline. collectStatistics starts that deadline after admission;
+	// state.ctx still cancels both queued and active work during shutdown.
+	ctx := state.ctx
 	startedAt := time.Now()
 	var refreshErr error
 	defer func() {
@@ -816,7 +825,36 @@ func (s *Service) refreshStatistics(inputs statisticsInputs) {
 }
 
 func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs) (Snapshot, error) {
+	admitter, admitted := s.usage.(statisticsCollectionAdmitter)
+	if admitted {
+		admittedCtx, release, err := admitter.AcquireChannelStatisticsCollection(ctx, inputs.rangeName)
+		if err != nil {
+			return Snapshot{}, statisticsSafeError("", relay.ChannelStatisticsStageGate, err)
+		}
+		defer release()
+		ctx = admittedCtx
+	}
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
 	startedAt := s.now()
+	if admitted {
+		// Waiting may cross a calendar/hour boundary or a configuration edit.
+		// Never collect under new inputs and publish them with the queued key;
+		// reject that generation before any upstream read and let it be requeued.
+		checkCtx, checkCancel := context.WithTimeout(ctx, 2*time.Second)
+		current, err := s.prepareStatistics(checkCtx, inputs.rangeName)
+		checkCancel()
+		if err != nil {
+			var typed *relay.ChannelStatisticsError
+			if errors.As(err, &typed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return Snapshot{}, err
+			}
+			return Snapshot{}, statisticsSafeError(relay.ChannelStatisticsLocalStorage, relay.ChannelStatisticsStageRevalidate, err)
+		}
+		if current.key != inputs.key {
+			return Snapshot{}, statisticsSafeError(relay.ChannelStatisticsConfigurationChanged, relay.ChannelStatisticsStageRevalidate, nil)
+		}
+	}
 	consumptionSource, ok := s.consumption.(interface {
 		ChannelConsumptionTotalsAt(context.Context, time.Time, time.Time) (map[uint]float64, error)
 	})
@@ -946,17 +984,21 @@ func (s *Service) WarmChannelStatistics(ctx context.Context) (int, error) {
 	state := s.snapshots
 	state.mu.Lock()
 	ranges := []string{"today", "yesterday", "24h", "7d", "30d", "all"}
-	// Rotate within each priority class even while the workers are busy.
-	// Today and recently viewed ranges get the first available workers; an
-	// inactive range remains eligible every five minutes without visitors.
+	// Today is its own first tier, not another member of the rotating active
+	// class. Recently viewed and idle ranges retain their rotating order so
+	// available non-today workers do not repeatedly favor one historical range.
 	start := state.warmCursor % len(ranges)
 	state.warmCursor = (start + 1) % len(ranges)
 	now := s.now()
 	ordered := make([]string, 0, len(ranges))
+	ordered = append(ordered, "today")
 	for _, active := range []bool{true, false} {
 		for i := range ranges {
 			key := ranges[(start+i)%len(ranges)]
-			isActive := key == "today" || now.Before(state.active[key].Add(statisticsActiveFor))
+			if key == "today" {
+				continue
+			}
+			isActive := now.Before(state.active[key].Add(statisticsActiveFor))
 			if isActive == active {
 				ordered = append(ordered, key)
 			}
