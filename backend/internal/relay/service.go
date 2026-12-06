@@ -74,6 +74,8 @@ type Service struct {
 	latencyCache                   map[string]latencyCacheEntry
 	accountTrafficMu               sync.Mutex
 	accountTrafficNextRead         map[string]time.Time
+	channelStatisticsBudgetMu      sync.Mutex
+	channelStatisticsNextRead      map[string]time.Time
 	accountModelFlights            singleflight.Group
 	dynamicMonitorMu               sync.Mutex
 	groupDegradationDueMu          sync.Mutex

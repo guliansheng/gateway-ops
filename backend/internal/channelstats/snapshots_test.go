@@ -369,6 +369,7 @@ func TestStatisticsSnapshotConfigurationRangeAndCalendarIsolation(t *testing.T) 
 	f.mu.Lock()
 	f.gate = gate
 	f.scope = "source-b"
+	f.now = f.now.Add(time.Second)
 	f.mu.Unlock()
 	changed := readStatistics(t, svc, "today")
 	if !changed.DisplayComplete || !changed.Stale || changed.ConfigurationKey != old.ConfigurationKey || changed.UpdatedAt == nil || !changed.UpdatedAt.Equal(*old.UpdatedAt) || changed.Summary.UserChargeAmount != old.Summary.UserChargeAmount {
@@ -385,6 +386,11 @@ func TestStatisticsSnapshotConfigurationRangeAndCalendarIsolation(t *testing.T) 
 	close(gate)
 	awaitStatisticsIdle(t, svc)
 	previous := readStatistics(t, svc, "today")
+	// Finish the configuration-generation check before exercising a separate
+	// day rollover. A running old generation deliberately owns this range's
+	// single worker until it exits.
+	awaitStatisticsIdle(t, svc)
+	previous = readStatistics(t, svc, "today")
 	f.mu.Lock()
 	f.now = f.now.AddDate(0, 0, 1)
 	newGate := make(chan struct{})

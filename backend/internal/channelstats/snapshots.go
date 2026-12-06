@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"sync"
 	"time"
@@ -18,6 +17,8 @@ import (
 const statisticsFreshFor = time.Minute
 const statisticsRefreshAhead = 15 * time.Second
 const statisticsRetryAfter = 15 * time.Second
+const statisticsActiveFor = 2 * time.Minute
+const statisticsIdleRefreshInterval = 5 * time.Minute
 const statisticsMaxEntries = 32
 const statisticsMaxBytes = 16 << 20
 
@@ -130,18 +131,20 @@ type statisticsLoad struct {
 }
 
 type statisticsState struct {
-	mu         sync.Mutex
-	ctx        context.Context
-	cancel     context.CancelFunc
-	wg         sync.WaitGroup
-	stopped    bool
-	store      SnapshotStore
-	entries    map[string]*statisticsEntry
-	loads      map[string]*statisticsLoad
-	running    map[string]bool
-	active     map[string]time.Time
-	warmCursor int
-	nextPrune  time.Time
+	mu            sync.Mutex
+	ctx           context.Context
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	stopped       bool
+	store         SnapshotStore
+	entries       map[string]*statisticsEntry
+	loads         map[string]*statisticsLoad
+	running       map[string]bool
+	active        map[string]time.Time
+	rangeRunning  map[string]bool
+	rangeNextWarm map[string]time.Time
+	warmCursor    int
+	nextPrune     time.Time
 }
 
 // EnableSnapshots is called during application wiring, before any requests or
@@ -150,7 +153,8 @@ func (s *Service) EnableSnapshots(store SnapshotStore) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.snapshots = &statisticsState{ctx: ctx, cancel: cancel, store: store,
 		entries: make(map[string]*statisticsEntry), loads: make(map[string]*statisticsLoad),
-		running: make(map[string]bool), active: make(map[string]time.Time)}
+		running: make(map[string]bool), active: make(map[string]time.Time),
+		rangeRunning: make(map[string]bool), rangeNextWarm: make(map[string]time.Time)}
 }
 
 func (s *Service) SnapshotsEnabled() bool { return s.snapshots != nil }
@@ -632,11 +636,22 @@ func validStatisticsSnapshot(view Snapshot, inputs statisticsInputs, now time.Ti
 }
 
 func (s *Service) queueStatistics(inputs statisticsInputs) bool {
+	return s.queueStatisticsRefresh(inputs, false)
+}
+
+// Unattended ranges share the same workers but do not compete at the active
+// refresh cadence. Explicit page reads bypass only the idle interval, never the
+// running, freshness, failure-retry or shared upstream rate-limit checks.
+func (s *Service) queueStatisticsRefresh(inputs statisticsInputs, background bool) bool {
 	state := s.snapshots
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	now := s.now()
-	if state.stopped || state.running[inputs.key] || len(state.running) >= 2 {
+	if state.stopped || state.running[inputs.key] || state.rangeRunning[inputs.rangeName] || len(state.running) >= 2 {
+		return false
+	}
+	active := inputs.rangeName == "today" || now.Before(state.active[inputs.rangeName].Add(statisticsActiveFor))
+	if background && !active && now.Before(state.rangeNextWarm[inputs.rangeName]) {
 		return false
 	}
 	entry := state.entries[inputs.key]
@@ -648,6 +663,8 @@ func (s *Service) queueStatistics(inputs statisticsInputs) bool {
 		state.entries[inputs.key] = entry
 	}
 	state.running[inputs.key] = true
+	state.rangeRunning[inputs.rangeName] = true
+	state.rangeNextWarm[inputs.rangeName] = now.Add(statisticsIdleRefreshInterval)
 	state.wg.Add(1)
 	go s.refreshStatistics(inputs)
 	s.pruneStatisticsMemoryLocked()
@@ -655,10 +672,52 @@ func (s *Service) queueStatistics(inputs statisticsInputs) bool {
 }
 
 func statisticsIssue(err error) string {
+	var failure *relay.ChannelStatisticsError
+	if errors.As(err, &failure) {
+		details := failure.SafeDetails()
+		if details.Category == relay.ChannelStatisticsCanceled {
+			// Preserve the public timeout vocabulary for canceled collections.
+			return "timeout"
+		}
+		return string(details.Category)
+	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return "timeout"
 	}
 	return "upstream_error"
+}
+
+func statisticsSafeError(category relay.ChannelStatisticsErrorCategory, stage relay.ChannelStatisticsErrorStage, cause error) error {
+	return relay.NewChannelStatisticsError(relay.ChannelStatisticsErrorDetails{Category: category, Stage: stage}, cause)
+}
+
+// Called only outside snapshots.mu. Never pass an error object, raw cause,
+// configuration digest, URL, upstream text, payload or database query to slog.
+func (s *Service) logStatisticsFailure(message, rangeName string, err error, elapsed time.Duration) {
+	if s.log == nil {
+		return
+	}
+	failure := relay.NewChannelStatisticsError(relay.ChannelStatisticsErrorDetails{Stage: relay.ChannelStatisticsStageValidate}, err)
+	var typed *relay.ChannelStatisticsError
+	if errors.As(err, &typed) {
+		failure = typed
+	}
+	details := failure.SafeDetails()
+	switch rangeName {
+	case "today", "yesterday", "24h", "7d", "30d", "all":
+	default:
+		rangeName = "unknown"
+	}
+	fields := []any{"range", rangeName, "category", string(details.Category), "stage", string(details.Stage),
+		"station_id", details.StationID, "request_kind", string(details.RequestKind), "http_status", details.HTTPStatus,
+		"task_count", details.TaskCount, "started_task_count", details.StartedTaskCount,
+		"completed_task_count", details.CompletedTaskCount, "successful_task_count", details.SuccessfulTaskCount,
+		"elapsed_ms", max(0, elapsed.Milliseconds()), "task_elapsed_ms", details.Elapsed.Milliseconds(),
+		"retry_after_ms", details.RetryAfter.Milliseconds(), "field", string(details.Field)}
+	if details.AccountID != nil {
+		fields = append(fields, "account_id", *details.AccountID)
+	}
+	s.log.Warn(message, fields...)
 }
 
 func (s *Service) refreshStatistics(inputs statisticsInputs) {
@@ -666,14 +725,19 @@ func (s *Service) refreshStatistics(inputs statisticsInputs) {
 	defer state.wg.Done()
 	ctx, cancel := context.WithTimeout(state.ctx, 90*time.Second)
 	defer cancel()
+	startedAt := time.Now()
 	var refreshErr error
 	defer func() {
 		state.mu.Lock()
-		defer state.mu.Unlock()
 		delete(state.running, inputs.key)
+		delete(state.rangeRunning, inputs.rangeName)
 		if entry := state.entries[inputs.key]; entry != nil && refreshErr != nil {
 			entry.nextAttempt = s.now().Add(statisticsRetryAfter)
 			entry.issue = statisticsIssue(refreshErr)
+		}
+		state.mu.Unlock()
+		if refreshErr != nil {
+			s.logStatisticsFailure("channel statistics refresh failed", inputs.rangeName, refreshErr, time.Since(startedAt))
 		}
 	}()
 	view, err := s.collectStatistics(ctx, inputs)
@@ -686,13 +750,22 @@ func (s *Service) refreshStatistics(inputs statisticsInputs) {
 	checkCtx, checkCancel := context.WithTimeout(ctx, 2*time.Second)
 	current, err := s.prepareStatistics(checkCtx, inputs.rangeName)
 	checkCancel()
-	if err != nil || current.key != inputs.key {
-		refreshErr = errors.New("channel statistics configuration changed")
+	if err != nil {
+		var typed *relay.ChannelStatisticsError
+		if errors.As(err, &typed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			refreshErr = err
+		} else {
+			refreshErr = statisticsSafeError(relay.ChannelStatisticsLocalStorage, relay.ChannelStatisticsStageRevalidate, err)
+		}
+		return
+	}
+	if current.key != inputs.key {
+		refreshErr = statisticsSafeError(relay.ChannelStatisticsConfigurationChanged, relay.ChannelStatisticsStageRevalidate, nil)
 		return
 	}
 	body, err := json.Marshal(view)
 	if err != nil || len(body) > storage.MaxChannelStatisticsSnapshotBytes {
-		refreshErr = errors.New("channel statistics snapshot is too large")
+		refreshErr = statisticsSafeError(relay.ChannelStatisticsInvalidResponse, relay.ChannelStatisticsStageSnapshotSave, err)
 		return
 	}
 	state.mu.Lock()
@@ -718,9 +791,8 @@ func (s *Service) refreshStatistics(inputs statisticsInputs) {
 	err = state.store.Save(writeCtx, storage.ChannelStatisticsSnapshot{RangeKey: inputs.rangeName, ScopeHash: inputs.scope, ConfigurationHash: inputs.configurationHash, SnapshotVersion: 1, SnapshotJSON: string(body), SnapshotAt: *view.UpdatedAt})
 	writeCancel()
 	if err != nil {
-		if s.log != nil {
-			s.log.Warn("channel statistics persistence failed", "range", inputs.rangeName)
-		}
+		s.logStatisticsFailure("channel statistics persistence failed", inputs.rangeName,
+			statisticsSafeError(relay.ChannelStatisticsLocalStorage, relay.ChannelStatisticsStageSnapshotSave, err), time.Since(startedAt))
 		return
 	}
 	state.mu.Lock()
@@ -742,7 +814,7 @@ func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs
 		ChannelConsumptionTotalsAt(context.Context, time.Time, time.Time) (map[uint]float64, error)
 	})
 	if !ok {
-		return Snapshot{}, errors.New("fixed interval consumption is unavailable")
+		return Snapshot{}, statisticsSafeError(relay.ChannelStatisticsLocalStorage, relay.ChannelStatisticsStageLocalRead, nil)
 	}
 	localCutoff := inputs.until
 	if inputs.rangeName == "yesterday" {
@@ -752,21 +824,21 @@ func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs
 	}
 	consumption, err := consumptionSource.ChannelConsumptionTotalsAt(ctx, inputs.since, localCutoff)
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, statisticsSafeError(relay.ChannelStatisticsLocalStorage, relay.ChannelStatisticsStageLocalRead, err)
 	}
 	rechargeSource, ok := s.recharges.(interface {
 		ChannelRechargeTotalsAt(context.Context, time.Time) (map[uint]float64, error)
 	})
 	if !ok {
-		return Snapshot{}, errors.New("fixed interval recharge totals are unavailable")
+		return Snapshot{}, statisticsSafeError(relay.ChannelStatisticsLocalStorage, relay.ChannelStatisticsStageLocalRead, nil)
 	}
 	recharges, err := rechargeSource.ChannelRechargeTotalsAt(ctx, localCutoff)
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, statisticsSafeError(relay.ChannelStatisticsLocalStorage, relay.ChannelStatisticsStageLocalRead, err)
 	}
 	usage, err := s.usage.(statisticsUsageSource).CollectChannelStatistics(ctx, inputs.usage, inputs.since, inputs.until)
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, statisticsSafeError("", "", err)
 	}
 	view := Snapshot{Range: inputs.rangeName, AccountingVersion: statisticsAccountingVersion, ConfigurationKey: statisticsConfigurationKey(inputs.scope), DisplayConfigurationKey: inputs.configurationHash,
 		RangeEnd: &inputs.until, CollectionStartedAt: &startedAt, IntervalKind: statisticsIntervalKind(inputs.rangeName),
@@ -779,10 +851,23 @@ func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs
 	for _, ch := range inputs.channels {
 		interval, present := usage.Channels[ch.ID]
 		if !present || !interval.Complete {
-			return Snapshot{}, errors.New("incomplete channel usage")
+			return Snapshot{}, statisticsSafeError(relay.ChannelStatisticsInvalidResponse, relay.ChannelStatisticsStageValidate, nil)
 		}
-		if !validAmount(ch.RechargeMultiplier) || !validAmount(interval.Cost) || !validAmount(interval.UserCharge) || !validAmount(consumption[ch.ID]) || !validAmount(recharges[ch.ID]) {
-			return Snapshot{}, errors.New("invalid channel amounts")
+		for _, amount := range []struct {
+			value float64
+			field relay.ChannelStatisticsAmountField
+		}{
+			{ch.RechargeMultiplier, relay.ChannelStatisticsFieldMultiplier},
+			{interval.Cost, relay.ChannelStatisticsFieldChannelCost},
+			{interval.UserCharge, relay.ChannelStatisticsFieldChannelCharge},
+			{consumption[ch.ID], relay.ChannelStatisticsFieldConsumption},
+			{recharges[ch.ID], relay.ChannelStatisticsFieldRecharge},
+		} {
+			if !validAmount(amount.value) {
+				return Snapshot{}, relay.NewChannelStatisticsError(relay.ChannelStatisticsErrorDetails{
+					Category: relay.ChannelStatisticsInvalidAmount, Stage: relay.ChannelStatisticsStageValidate, Field: amount.field,
+				}, nil)
+			}
 		}
 		metric := AmountsWithIncome(ch, interval, consumption[ch.ID], recharges[ch.ID], inputs.linkedIncome[ch.ID])
 		view.Metrics = append(view.Metrics, metric)
@@ -794,13 +879,19 @@ func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs
 		channelCharges += metric.UserChargeAmount
 	}
 	if !validAmount(usage.TotalUserCharge) || !validAmount(usage.ExcludedUserCharge) {
-		return Snapshot{}, errors.New("invalid station usage totals")
+		field := relay.ChannelStatisticsFieldTotalCharge
+		if !validAmount(usage.ExcludedUserCharge) {
+			field = relay.ChannelStatisticsFieldExcludedCharge
+		}
+		return Snapshot{}, relay.NewChannelStatisticsError(relay.ChannelStatisticsErrorDetails{
+			Category: relay.ChannelStatisticsInvalidAmount, Stage: relay.ChannelStatisticsStageValidate, Field: field,
+		}, nil)
 	}
 	net := usage.TotalUserCharge - usage.ExcludedUserCharge
 	unlinked := net - channelCharges
 	tolerance := ProfitEpsilon * math.Max(1, math.Max(usage.TotalUserCharge, math.Max(usage.ExcludedUserCharge, channelCharges)))
 	if net < -tolerance || unlinked < -tolerance {
-		return Snapshot{}, errors.New("inconsistent station and account usage totals")
+		return Snapshot{}, statisticsSafeError(relay.ChannelStatisticsInvalidAmount, relay.ChannelStatisticsStageValidate, nil)
 	}
 	net = math.Max(0, net)
 	unlinked = math.Max(0, unlinked)
@@ -811,7 +902,7 @@ func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs
 	completedAt := s.now()
 	view.UpdatedAt = &completedAt
 	if !validStatisticsSnapshot(view, inputs, completedAt) {
-		return Snapshot{}, fmt.Errorf("invalid complete channel statistics")
+		return Snapshot{}, statisticsSafeError(relay.ChannelStatisticsInvalidResponse, relay.ChannelStatisticsStageValidate, nil)
 	}
 	return view, nil
 }
@@ -848,24 +939,52 @@ func (s *Service) WarmChannelStatistics(ctx context.Context) (int, error) {
 	state := s.snapshots
 	state.mu.Lock()
 	ranges := []string{"today", "yesterday", "24h", "7d", "30d", "all"}
-	// Advance even while both workers are busy so long-running ranges cannot
-	// starve ranges later in the list on every scheduler tick.
+	// Rotate within each priority class even while the workers are busy.
+	// Today and recently viewed ranges get the first available workers; an
+	// inactive range remains eligible every five minutes without visitors.
 	start := state.warmCursor % len(ranges)
 	state.warmCursor = (start + 1) % len(ranges)
+	now := s.now()
+	ordered := make([]string, 0, len(ranges))
+	for _, active := range []bool{true, false} {
+		for i := range ranges {
+			key := ranges[(start+i)%len(ranges)]
+			isActive := key == "today" || now.Before(state.active[key].Add(statisticsActiveFor))
+			if isActive == active {
+				ordered = append(ordered, key)
+			}
+		}
+	}
 	state.mu.Unlock()
 	queued := 0
-	// Offer a fixed pair per tick so a fast collector cannot turn one tick
-	// into six upstream scans. The cursor visits every supported range fairly.
-	for i := 0; i < 2; i++ {
-		key := ranges[(start+i)%len(ranges)]
+	for _, key := range ordered {
 		if err := ctx.Err(); err != nil {
 			return queued, err
 		}
-		view, err := s.statisticsSnapshot(ctx, key, false)
+		state.mu.Lock()
+		busy := state.stopped || len(state.running) >= 2
+		eligible := !state.rangeRunning[key] && (key == "today" || now.Before(state.active[key].Add(statisticsActiveFor)) || !now.Before(state.rangeNextWarm[key]))
+		state.mu.Unlock()
+		if busy || queued >= 2 {
+			break
+		}
+		if !eligible {
+			continue
+		}
+		localCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		inputs, err := s.prepareStatistics(localCtx, key)
+		cancel()
 		if err != nil {
 			return queued, err
 		}
-		if view.Refreshing {
+		state.mu.Lock()
+		entry := state.entries[inputs.key]
+		hasView := entry != nil && statisticsDisplayable(entry.view)
+		state.mu.Unlock()
+		if !hasView {
+			s.restoreStatistics(ctx, inputs)
+		}
+		if s.queueStatisticsRefresh(inputs, true) {
 			queued++
 		}
 	}

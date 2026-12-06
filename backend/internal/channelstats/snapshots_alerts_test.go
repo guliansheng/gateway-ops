@@ -163,8 +163,11 @@ func TestCheckProfitAlertsWithSnapshotsCollectionFailureDoesNotDispatch(t *testi
 	defer svc.StopStatisticsBackgroundWork()
 
 	got, err := svc.CheckProfitAlerts(context.Background(), "today")
-	if err == nil || !strings.Contains(err.Error(), "isolated collection failure") {
-		t.Fatalf("error = %v, want collection failure", err)
+	if !errors.Is(err, f.collectErr) {
+		t.Fatalf("error = %v, want preserved collection failure", err)
+	}
+	if strings.Contains(err.Error(), f.collectErr.Error()) {
+		t.Fatalf("collection error exposed private cause: %v", err)
 	}
 	if got.NegativeCount != 0 || len(dispatcher.messages) != 0 {
 		t.Fatalf("result = %+v messages=%d", got, len(dispatcher.messages))

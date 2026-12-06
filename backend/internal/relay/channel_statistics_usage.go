@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
@@ -61,6 +63,9 @@ var (
 // relay station. The hash covers every stable source, credential, binding and
 // rate field used by the collector while excluding runtime/sync/metric fields.
 func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []storage.Channel) (ChannelStatisticsInputs, error) {
+	prepareError := func(category ChannelStatisticsErrorCategory, stationID uint, cause error) error {
+		return NewChannelStatisticsError(ChannelStatisticsErrorDetails{Category: category, Stage: ChannelStatisticsStagePrepare, StationID: stationID}, cause)
+	}
 	// All local source/mirror projections must describe the same generation.
 	// Snapshot and endpoint commits use this short lock; upstream I/O never does.
 	if s != nil {
@@ -72,14 +77,14 @@ func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []stora
 		result.channels = append(result.channels, storage.Channel{ID: channel.ID, SiteURL: channel.SiteURL, SiteAliases: append([]string(nil), channel.SiteAliases...), BalanceMode: channel.BalanceMode, MonitorEnabled: channel.MonitorEnabled})
 	}
 	if err := ctx.Err(); err != nil {
-		return result, err
+		return result, prepareError("", 0, err)
 	}
 	if s == nil || s.stations == nil {
-		return result, errChannelStatisticsPrepare
+		return result, prepareError(ChannelStatisticsInvalidInput, 0, errChannelStatisticsPrepare)
 	}
 	stations, err := s.stations.ListChannelStatisticsStations(ctx)
 	if err != nil {
-		return result, errChannelStatisticsPrepare
+		return result, prepareError(ChannelStatisticsLocalStorage, 0, err)
 	}
 	stationIDs := make([]uint, 0, len(stations))
 	for _, station := range stations {
@@ -87,17 +92,17 @@ func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []stora
 	}
 	accountsByStation, err := s.stations.ListChannelStatisticsAccounts(ctx, stationIDs)
 	if err != nil {
-		return result, errChannelStatisticsPrepare
+		return result, prepareError(ChannelStatisticsLocalStorage, 0, err)
 	}
 	overridesByStation, err := s.stations.ListChannelStatisticsOverrides(ctx, stationIDs)
 	if err != nil {
-		return result, errChannelStatisticsPrepare
+		return result, prepareError(ChannelStatisticsLocalStorage, 0, err)
 	}
 	financialByStation := make(map[uint][]storage.RelayAccountFinancialBinding)
 	if s.accountFinancialStore != nil {
 		financialByStation, err = s.accountFinancialStore.ListAccountFinancialBindings(ctx, stationIDs)
 		if err != nil {
-			return result, errChannelStatisticsPrepare
+			return result, prepareError(ChannelStatisticsLocalStorage, 0, err)
 		}
 	}
 	if s.rates != nil {
@@ -107,25 +112,25 @@ func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []stora
 		}
 		result.rates, err = s.rates.ListByChannelsContext(ctx, ids)
 		if err != nil {
-			return result, errChannelStatisticsPrepare
+			return result, prepareError(ChannelStatisticsLocalStorage, 0, err)
 		}
 	}
 	result.stations = make([]channelStatisticsStation, 0, len(stations))
 	for _, station := range stations {
 		if err := ctx.Err(); err != nil {
-			return ChannelStatisticsInputs{}, err
+			return ChannelStatisticsInputs{}, prepareError("", station.ID, err)
 		}
 		if s.accountFinancialStore != nil && station.FinancialSourceKey != "" && station.FinancialSourceKey != accountFinancialSourceKey(station.BaseURL) {
-			return ChannelStatisticsInputs{}, errChannelStatisticsPrepare
+			return ChannelStatisticsInputs{}, prepareError(ChannelStatisticsInvalidInput, station.ID, errChannelStatisticsPrepare)
 		}
 		apiKey := station.APIKeyCipher
 		if s.cipher == nil && apiKey != "" {
-			return ChannelStatisticsInputs{}, errChannelStatisticsPrepare
+			return ChannelStatisticsInputs{}, prepareError(ChannelStatisticsInvalidInput, station.ID, errChannelStatisticsPrepare)
 		}
 		if s.cipher != nil {
 			apiKey, err = s.cipher.Decrypt(apiKey)
 			if err != nil {
-				return ChannelStatisticsInputs{}, errChannelStatisticsPrepare
+				return ChannelStatisticsInputs{}, prepareError(ChannelStatisticsInvalidInput, station.ID, err)
 			}
 		}
 		result.stations = append(result.stations, channelStatisticsStation{
@@ -137,7 +142,7 @@ func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []stora
 	}
 	result.ScopeHash, err = channelStatisticsScopeHash(result.channels, result.stations, result.rates)
 	if err != nil {
-		return ChannelStatisticsInputs{}, errChannelStatisticsPrepare
+		return ChannelStatisticsInputs{}, prepareError(ChannelStatisticsInvalidInput, 0, err)
 	}
 	// Version-3 snapshots predate explicit site aliases. Keep a narrowly
 	// validated compatibility identity only when aliases are empty; alias
@@ -152,7 +157,7 @@ func (s *Service) PrepareChannelStatistics(ctx context.Context, channels []stora
 	if aliasFree {
 		result.LegacyScopeHash, err = channelStatisticsScopeHashVersion(result.channels, result.stations, result.rates, 3, true)
 		if err != nil {
-			return ChannelStatisticsInputs{}, errChannelStatisticsPrepare
+			return ChannelStatisticsInputs{}, prepareError(ChannelStatisticsInvalidInput, 0, err)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -196,23 +201,26 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 	for _, channel := range inputs.channels {
 		result.Channels[channel.ID] = ChannelUsageTotal{Complete: false}
 	}
+	collectError := func(category ChannelStatisticsErrorCategory, stage ChannelStatisticsErrorStage, cause error) error {
+		return NewChannelStatisticsError(ChannelStatisticsErrorDetails{Category: category, Stage: stage}, cause)
+	}
 	if err := ctx.Err(); err != nil {
-		return result, err
+		return result, collectError("", ChannelStatisticsStageGate, err)
 	}
 	query, err := channelStatisticsDateQuery(since, until)
 	if err != nil {
-		return result, errChannelStatisticsCollect
+		return result, collectError(ChannelStatisticsInvalidInput, ChannelStatisticsStageQuery, err)
 	}
 	location, err := time.LoadLocation(query.Get("timezone"))
 	if err != nil {
-		return result, errChannelStatisticsCollect
+		return result, collectError(ChannelStatisticsInvalidInput, ChannelStatisticsStageQuery, err)
 	}
 	archiveSince, err := time.ParseInLocation(time.DateOnly, query.Get("start_date"), location)
 	if err != nil {
-		return result, errChannelStatisticsCollect
+		return result, collectError(ChannelStatisticsInvalidInput, ChannelStatisticsStageQuery, err)
 	}
 	if s == nil || s.client == nil {
-		return result, errChannelStatisticsCollect
+		return result, collectError(ChannelStatisticsInvalidInput, ChannelStatisticsStageRequest, nil)
 	}
 
 	type requestTask struct {
@@ -253,6 +261,31 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 		}
 	}
 
+	// Interleave sources before dispatching to the fixed worker pool. Otherwise
+	// all workers could wait on the first station's pacing budget while another
+	// station is idle, unnecessarily extending a complete financial collection.
+	bySource := make(map[string]int)
+	var sourceTasks [][]requestTask
+	for _, task := range accountTasks {
+		source := monitorSourceKey(task.baseURL, task.apiKey)
+		index, found := bySource[source]
+		if !found {
+			index = len(sourceTasks)
+			bySource[source] = index
+			sourceTasks = append(sourceTasks, nil)
+		}
+		sourceTasks[index] = append(sourceTasks[index], task)
+	}
+	orderedTasks := make([]requestTask, 0, len(accountTasks))
+	for offset := 0; len(orderedTasks) < len(accountTasks); offset++ {
+		for _, tasks := range sourceTasks {
+			if offset < len(tasks) {
+				orderedTasks = append(orderedTasks, tasks[offset])
+			}
+		}
+	}
+	accountTasks = orderedTasks
+
 	type response struct {
 		task       requestTask
 		stats      channelStatisticsRemote
@@ -262,8 +295,12 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 	var archives []storage.RelayAccountUsageArchive
 	runTasks := func(tasks []requestTask) ([]response, error) {
 		if len(tasks) == 0 {
-			return nil, ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return nil, NewChannelStatisticsError(ChannelStatisticsErrorDetails{Stage: ChannelStatisticsStageGate}, err)
+			}
+			return nil, nil
 		}
+		startedAt := time.Now()
 		workCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		jobs := make(chan requestTask)
@@ -273,6 +310,8 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 			workers = len(tasks)
 		}
 		var wg sync.WaitGroup
+		var failureOnce sync.Once
+		var firstFailure *ChannelStatisticsError
 		for i := 0; i < workers; i++ {
 			wg.Add(1)
 			go func() {
@@ -280,11 +319,22 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 				for task := range jobs {
 					stats := channelStatisticsRemote{requireCosts: task.requireCosts}
 					endpoint := channelStatisticsUsageStatsURL(task.baseURL, task.accountID, query)
-					err := s.getMonitorPageData(workCtx, endpoint, task.apiKey, &stats)
-					results <- response{task: task, stats: stats, err: err, capturedAt: time.Now().UTC()}
+					err := s.getChannelStatisticsPageData(workCtx, endpoint, task.apiKey, &stats)
 					if err != nil {
-						cancel()
+						// Record the triggering error before canceling any sibling.
+						// Receiving results later must never replace it with cancellation.
+						failureOnce.Do(func() {
+							kind := ChannelStatisticsRequestAggregate
+							if task.accountID != nil {
+								kind = ChannelStatisticsRequestAccount
+							}
+							firstFailure = NewChannelStatisticsError(ChannelStatisticsErrorDetails{
+								StationID: task.stationID, AccountID: task.accountID, RequestKind: kind,
+							}, err)
+							cancel()
+						})
 					}
+					results <- response{task: task, stats: stats, err: err, capturedAt: time.Now().UTC()}
 				}
 			}()
 		}
@@ -303,16 +353,27 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 		close(results)
 
 		collected := make([]response, 0, len(tasks))
+		completed := 0
 		for item := range results {
+			completed++
 			if item.err == nil {
 				collected = append(collected, item)
 			}
 		}
+		details := ChannelStatisticsErrorDetails{Stage: ChannelStatisticsStageGate, TaskCount: len(tasks),
+			StartedTaskCount: completed, CompletedTaskCount: completed, SuccessfulTaskCount: len(collected), Elapsed: time.Since(startedAt)}
+		if firstFailure != nil {
+			firstFailure.TaskCount, firstFailure.StartedTaskCount = details.TaskCount, details.StartedTaskCount
+			firstFailure.CompletedTaskCount, firstFailure.SuccessfulTaskCount = details.CompletedTaskCount, details.SuccessfulTaskCount
+			firstFailure.Elapsed = details.Elapsed
+			return nil, firstFailure
+		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, NewChannelStatisticsError(details, err)
 		}
 		if len(collected) != len(tasks) {
-			return nil, errChannelStatisticsCollect
+			details.Category = ChannelStatisticsInvalidResponse
+			return nil, NewChannelStatisticsError(details, errChannelStatisticsCollect)
 		}
 		return collected, nil
 	}
@@ -342,7 +403,7 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 			aggregates[item.task.stationID] = item.stats
 		}
 		if len(aggregates) != len(plans) {
-			return result, errChannelStatisticsCollect
+			return result, collectError(ChannelStatisticsInvalidResponse, ChannelStatisticsStageValidate, nil)
 		}
 		basisEntries := make(map[uint][]channelUsageCostBasisEntry)
 		for _, plan := range plans {
@@ -351,14 +412,16 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 			for accountID := range plan.excluded {
 				stats, ok := accountStats[plan.station.id][accountID]
 				if !ok {
-					return result, errChannelStatisticsCollect
+					return result, NewChannelStatisticsError(ChannelStatisticsErrorDetails{Category: ChannelStatisticsInvalidResponse,
+						Stage: ChannelStatisticsStageValidate, StationID: plan.station.id, AccountID: &accountID, RequestKind: ChannelStatisticsRequestAccount}, nil)
 				}
 				result.ExcludedUserCharge += stats.totalActualCost
 			}
 			for accountID, binding := range plan.bindings {
 				stats, ok := accountStats[plan.station.id][accountID]
 				if !ok {
-					return result, errChannelStatisticsCollect
+					return result, NewChannelStatisticsError(ChannelStatisticsErrorDetails{Category: ChannelStatisticsInvalidResponse,
+						Stage: ChannelStatisticsStageValidate, StationID: plan.station.id, AccountID: &accountID, RequestKind: ChannelStatisticsRequestAccount}, nil)
 				}
 				channelTotal := result.Channels[binding.ChannelID]
 				channelTotal.MatchedAccountCount++
@@ -366,7 +429,9 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 					UserCharge: stats.totalActualCost, BaseCost: stats.totalCost, AccountCost: stats.totalAccountCost,
 				}, binding)
 				if !validChannelUsageAmount(cost) {
-					return result, errChannelStatisticsCollect
+					return result, NewChannelStatisticsError(ChannelStatisticsErrorDetails{Category: ChannelStatisticsInvalidAmount,
+						Stage: ChannelStatisticsStageValidate, StationID: plan.station.id, AccountID: &accountID,
+						RequestKind: ChannelStatisticsRequestAccount, Field: ChannelStatisticsFieldChannelCost}, nil)
 				}
 				channelTotal.Cost += cost
 				if _, excluded := plan.excluded[accountID]; !excluded {
@@ -383,7 +448,7 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 		if s.accountFinancialStore != nil {
 			queryKey, keyErr := storage.AccountUsageArchiveQueryKey(query.Get("timezone"), query.Get("start_date"), query.Get("end_date"))
 			if keyErr != nil {
-				return result, errChannelStatisticsCollect
+				return result, collectError(ChannelStatisticsInvalidInput, ChannelStatisticsStageArchiveSave, keyErr)
 			}
 			plansByStation := make(map[uint]stationPlan, len(plans))
 			for _, plan := range plans {
@@ -406,19 +471,29 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return result, err
+		return result, collectError("", ChannelStatisticsStageValidate, err)
 	}
-	if !validChannelUsageAmount(result.TotalUserCharge) || !validChannelUsageAmount(result.ExcludedUserCharge) {
-		return result, errChannelStatisticsCollect
+	if !validChannelUsageAmount(result.TotalUserCharge) {
+		return result, NewChannelStatisticsError(ChannelStatisticsErrorDetails{Category: ChannelStatisticsInvalidAmount,
+			Stage: ChannelStatisticsStageValidate, RequestKind: ChannelStatisticsRequestAggregate, Field: ChannelStatisticsFieldTotalCharge}, nil)
+	}
+	if !validChannelUsageAmount(result.ExcludedUserCharge) {
+		return result, NewChannelStatisticsError(ChannelStatisticsErrorDetails{Category: ChannelStatisticsInvalidAmount,
+			Stage: ChannelStatisticsStageValidate, RequestKind: ChannelStatisticsRequestAccount, Field: ChannelStatisticsFieldExcludedCharge}, nil)
 	}
 	for _, total := range result.Channels {
 		if !validChannelUsageAmount(total.Cost) || !validChannelUsageAmount(total.UserCharge) {
-			return result, errChannelStatisticsCollect
+			field := ChannelStatisticsFieldChannelCost
+			if !validChannelUsageAmount(total.UserCharge) {
+				field = ChannelStatisticsFieldChannelCharge
+			}
+			return result, NewChannelStatisticsError(ChannelStatisticsErrorDetails{Category: ChannelStatisticsInvalidAmount,
+				Stage: ChannelStatisticsStageValidate, RequestKind: ChannelStatisticsRequestAccount, Field: field}, nil)
 		}
 	}
 	if s.accountFinancialStore != nil && len(archives) > 0 {
 		if err := s.accountFinancialStore.SaveAccountUsageArchives(ctx, archives); err != nil {
-			return result, errChannelStatisticsCollect
+			return result, collectError(ChannelStatisticsLocalStorage, ChannelStatisticsStageArchiveSave, err)
 		}
 	}
 	for channelID, total := range result.Channels {
@@ -426,6 +501,64 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 		result.Channels[channelID] = total
 	}
 	return result, nil
+}
+
+// getChannelStatisticsPageData uses the same shared gate, cooldown and single
+// attempt as getMonitorPageData, but adds safe stages/status at the boundary.
+// Upstream message/body text is never converted into an error string.
+func (s *Service) getChannelStatisticsPageData(ctx context.Context, endpoint, key string, out any) error {
+	failure := func(category ChannelStatisticsErrorCategory, stage ChannelStatisticsErrorStage, status int, cause error) error {
+		return NewChannelStatisticsError(ChannelStatisticsErrorDetails{Category: category, Stage: stage, HTTPStatus: status}, cause)
+	}
+	if err := s.waitChannelStatisticsBudget(ctx, endpoint, key); err != nil {
+		return failure("", ChannelStatisticsStageGate, 0, err)
+	}
+	release, err := s.acquireAdminRead(ctx, endpoint, key)
+	if err != nil {
+		return failure("", ChannelStatisticsStageGate, 0, err)
+	}
+	defer release()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return failure(ChannelStatisticsInvalidInput, ChannelStatisticsStageRequest, 0, err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("x-api-key", key)
+	response, err := s.client.Do(req)
+	if err != nil {
+		return failure("", ChannelStatisticsStageRequest, 0, err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusTooManyRequests {
+		s.coolDownMonitorSource(endpoint, key, response.Header.Get("Retry-After"))
+		return failure(ChannelStatisticsRateLimited, ChannelStatisticsStageRequest, response.StatusCode,
+			&UpstreamRateLimitError{RetryAfter: max(time.Second, s.monitorSourceCooldownRemaining(endpoint, key))})
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return failure(ChannelStatisticsUpstreamError, ChannelStatisticsStageRequest, response.StatusCode, remoteHTTPStatusError(response.StatusCode))
+	}
+	payload, err := io.ReadAll(io.LimitReader(response.Body, maxRemoteJSONResponseBytes+1))
+	if err != nil {
+		return failure("", ChannelStatisticsStageDecode, response.StatusCode, err)
+	}
+	if len(payload) > maxRemoteJSONResponseBytes {
+		return failure(ChannelStatisticsInvalidResponse, ChannelStatisticsStageDecode, response.StatusCode, errRemoteJSONResponseTooLarge)
+	}
+	envelope := struct {
+		Code int `json:"code"`
+		Data any `json:"data"`
+	}{Data: out}
+	if err := json.Unmarshal(payload, &envelope); err != nil {
+		return failure("", ChannelStatisticsStageDecode, response.StatusCode, err)
+	}
+	if envelope.Code != 0 {
+		return failure(ChannelStatisticsUpstreamError, ChannelStatisticsStageDecode, response.StatusCode, nil)
+	}
+	page, ok := out.(monitorPageResponse)
+	if envelope.Data == nil || !ok || !page.monitorPageValid() {
+		return failure(ChannelStatisticsInvalidResponse, ChannelStatisticsStageDecode, response.StatusCode, errMonitorInvalidResponse)
+	}
+	return nil
 }
 
 // channelStatisticsDateQuery uses the date/timezone contract actually accepted
@@ -594,11 +727,15 @@ func (r *channelStatisticsRemote) UnmarshalJSON(data []byte) error {
 	read := func(name string) (float64, error) {
 		value, ok := raw[name]
 		if !ok || strings.TrimSpace(string(value)) == "" || strings.TrimSpace(string(value)) == "null" {
-			return 0, errors.New("missing monetary field")
+			return 0, NewChannelStatisticsError(ChannelStatisticsErrorDetails{
+				Category: ChannelStatisticsMissingAmount, Stage: ChannelStatisticsStageDecode, Field: ChannelStatisticsAmountField(name),
+			}, nil)
 		}
 		var number float64
 		if err := json.Unmarshal(value, &number); err != nil || math.IsNaN(number) || math.IsInf(number, 0) || number < 0 {
-			return 0, errors.New("invalid monetary field")
+			return 0, NewChannelStatisticsError(ChannelStatisticsErrorDetails{
+				Category: ChannelStatisticsInvalidAmount, Stage: ChannelStatisticsStageDecode, Field: ChannelStatisticsAmountField(name),
+			}, err)
 		}
 		return number, nil
 	}

@@ -45,7 +45,9 @@ func TestChannelStatisticsGrowingUsageReadsAccountsBeforeAggregate(t *testing.T)
 		accounts[i] = statisticsTestAccount(int64(i + 1))
 	}
 	service := NewService(nil, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// Include the real per-source pacing budget for all account reads and the
+	// final total; the assertion still requires every account to finish first.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(accountCount+2)*channelStatisticsReadInterval+3*time.Second)
 	defer cancel()
 	usage, err := service.CollectChannelStatistics(ctx, statisticsTestInputs(server.URL, accounts...), time.Time{}, time.Now())
 	if err != nil {
