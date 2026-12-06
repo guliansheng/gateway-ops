@@ -47,6 +47,7 @@ type Snapshot struct {
 }
 
 type StatisticsSummary struct {
+	RelayStationCount        int                 `json:"relay_station_count,omitempty"`
 	ConsumptionAmount        float64             `json:"consumption_amount"`
 	GrossConsumptionAmount   float64             `json:"gross_consumption_amount"`
 	LinkedIncomeAmount       float64             `json:"linked_income_amount"`
@@ -329,7 +330,17 @@ func (s *Service) Snapshot(ctx context.Context, rawRange string) (Snapshot, erro
 	return s.statisticsSnapshot(ctx, rawRange, true)
 }
 
+// ReadSnapshot reuses the local complete financial projection without starting
+// another collector. Cost summaries share the existing scheduled financial read.
+func (s *Service) ReadSnapshot(ctx context.Context, rawRange string) (Snapshot, error) {
+	return s.readStatisticsSnapshot(ctx, rawRange, false, false)
+}
+
 func (s *Service) statisticsSnapshot(ctx context.Context, rawRange string, requested bool) (Snapshot, error) {
+	return s.readStatisticsSnapshot(ctx, rawRange, requested, true)
+}
+
+func (s *Service) readStatisticsSnapshot(ctx context.Context, rawRange string, requested, refresh bool) (Snapshot, error) {
 	if s.snapshots == nil {
 		return Snapshot{}, errors.New("channel statistics snapshots are unavailable")
 	}
@@ -382,7 +393,9 @@ func (s *Service) statisticsSnapshot(ctx context.Context, rawRange string, reque
 	if !hasView {
 		s.restoreStatistics(ctx, inputs)
 	}
-	s.queueStatistics(inputs)
+	if refresh {
+		s.queueStatistics(inputs)
+	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	entry = state.entries[inputs.key]
@@ -761,6 +774,7 @@ func (s *Service) collectStatistics(ctx context.Context, inputs statisticsInputs
 	if !inputs.since.IsZero() {
 		view.RangeStart = &inputs.since
 	}
+	view.Summary.RelayStationCount = inputs.usage.StationCount()
 	var channelCharges float64
 	for _, ch := range inputs.channels {
 		interval, present := usage.Channels[ch.ID]

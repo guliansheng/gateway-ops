@@ -16,6 +16,7 @@ import { cn } from "@/lib/utils"
 import { cny, OperationSummaryCards } from "@/components/operations/summary-cards"
 import { useTriggerRefresh } from "@/lib/refresh-context"
 import { statisticsRangeOptions } from "@/lib/time-ranges"
+import { operationStatisticsHasDisplay } from "@/lib/operation-statistics"
 
 const ranges = statisticsRangeOptions
 
@@ -94,7 +95,7 @@ export default function OperationsCostsPage() {
   const [channelID, setChannelID] = useState("none")
   const [stationID, setStationID] = useState("none")
   const [busy, setBusy] = useState(false)
-  const data = summary.data
+  const data = operationStatisticsHasDisplay(summary.data) ? summary.data : null
   const rows = ledger.data ?? []
   const formCategories = useMemo(() => categories.filter((item) => item.direction === direction), [direction])
   const filterCategories = useMemo(() => categories.filter((item) => ledgerDirection === "all" || item.direction === ledgerDirection), [ledgerDirection])
@@ -149,7 +150,7 @@ export default function OperationsCostsPage() {
       })
       await apiFetch(editing ? `/operations/ledger/${editing.id}` : "/operations/ledger", { method: editing ? "PUT" : "POST", body })
       setFormOpen(false)
-      summary.refetch()
+      void summary.refetch().catch(() => {})
       ledger.refetch()
       refresh()
       toast.success(editing ? "账本记录已更新" : "账本记录已添加")
@@ -165,7 +166,7 @@ export default function OperationsCostsPage() {
     setBusy(true)
     try {
       await apiFetch(`/operations/ledger/${row.id}`, { method: "DELETE" })
-      summary.refetch()
+      void summary.refetch().catch(() => {})
       ledger.refetch()
       refresh()
       toast.success("账本记录已删除")
@@ -186,8 +187,6 @@ export default function OperationsCostsPage() {
         </div>
       </header>
 
-      {summary.error ? <p className="flex items-center gap-2 rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-danger"><AlertCircle className="size-4" />汇总读取失败：{summary.error}</p> : null}
-
       <OperationSummaryCards data={data} loading={summary.loading} />
 
       <p className="rounded-md border border-success/20 bg-success/5 px-3 py-2 text-xs text-muted-foreground">所选时间范围内，中转站用户实际扣费 {cny(data?.ledger.relay_revenue_amount)} 已自动计入收入，并与手工新增收入合并。</p>
@@ -201,7 +200,7 @@ export default function OperationsCostsPage() {
             <Select value={ledgerDirection} onValueChange={(value) => changeLedgerDirection(value as LedgerDirection)}><SelectTrigger className="h-9 w-28 text-xs"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">全部方向</SelectItem><SelectItem value="income">收入</SelectItem><SelectItem value="expense">支出</SelectItem></SelectContent></Select>
             <Select value={ledgerCategory} onValueChange={setLedgerCategory}><SelectTrigger className="h-9 w-32 text-xs"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">全部类别</SelectItem>{filterCategories.map((item) => <SelectItem key={item.value} value={item.value}>{item.label}</SelectItem>)}</SelectContent></Select>
             <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" onClick={() => { setLedgerDirection("all"); setLedgerCategory("all") }}><RotateCcw className="size-3.5" />重置</Button>
-            <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" onClick={() => { summary.refetch(); ledger.refetch() }}><RefreshCw className="size-3.5" />刷新</Button>
+            <Button type="button" variant="outline" size="sm" className="h-9 gap-1.5" onClick={() => { void summary.refetch().catch(() => {}); ledger.refetch() }}><RefreshCw className="size-3.5" />刷新</Button>
           </div>
           {ledger.error ? <p className="flex items-center gap-2 text-xs text-danger"><AlertCircle className="size-3.5" />账本刷新失败，保留上次结果：{ledger.error}</p> : null}
         </CardHeader>

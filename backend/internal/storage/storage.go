@@ -125,6 +125,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&HelpComment{},
 		&LocalAccount{},
 		&OperationLedgerEntry{},
+		&OperationStatisticsSnapshot{},
 		&RelayStation{},
 		&RelayPublicMonitorSnapshot{},
 		&RelayPublicPricingSnapshot{},

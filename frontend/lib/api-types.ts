@@ -838,6 +838,21 @@ export interface LocalAccountListResponse {
 
 export interface OperationSummary {
   range: OperationRange
+  /** Opaque identity of the original complete projection, never recomputed for history. */
+  configuration_key: string
+  /** Stable presentation scope for the selected range. */
+  display_configuration_key: string
+  range_start?: string
+  range_end?: string
+  interval_kind?: "calendar" | "closed_24h"
+  /** Actual local projection completion time, not the time of this GET. */
+  updated_at?: string
+  /** Completion time of the complete channel financial snapshot used as input. */
+  source_updated_at?: string
+  complete: boolean
+  display_complete: boolean
+  stale: boolean
+  refreshing: boolean
   ledger: OperationLedgerSummary
   breakdown: OperationLedgerBreakdown[]
   local_pool: LocalAccountSummary

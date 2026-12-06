@@ -36,6 +36,7 @@ import type {
 } from "@/lib/api-types"
 import { channelStatisticsDisplayMetrics, channelStatisticsHasDisplay } from "@/lib/channel-statistics"
 import { channelStatisticsQuery } from "@/lib/channel-statistics-query"
+import { operationStatisticsQuery } from "@/lib/operation-statistics-query"
 import { withTimeRange } from "@/lib/time-ranges"
 
 export interface QueryState<T> {
@@ -345,8 +346,22 @@ export function useSyncSettings() {
   return useApi<SyncSettings>("/sync-settings")
 }
 
-export function useOperationSummary(range: OperationRange = "today") {
-  return useApi<OperationSummary>(withTimeRange("/operations/summary", range))
+export function useOperationSummary(range: OperationRange = "today"): QueryState<OperationSummary> & { reading: boolean } {
+  const query = operationStatisticsQuery(range)
+  const state = useSyncExternalStore(query.subscribe, query.getSnapshot, query.getSnapshot)
+  const globalTick = useRefreshTick()
+  useEffect(() => query.refreshForTick(globalTick), [query, globalTick])
+  const snapshot = useMemo(() => state.data
+    ? { ...state.data, stale: state.data.stale || state.error != null, refreshing: state.reading || state.data.refreshing }
+    : null, [state.data, state.error, state.reading])
+  return {
+    data: snapshot,
+    loading: state.loading && snapshot == null,
+    refreshing: state.reading || (snapshot?.refreshing ?? false),
+    reading: state.reading,
+    error: state.error,
+    refetch: query.read,
+  }
 }
 
 export function useOperationLedger(range: OperationRange = "30d", filters: { direction?: string; category?: string } = {}) {

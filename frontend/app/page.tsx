@@ -57,7 +57,6 @@ function CostOverview({ range }: { range: DashboardRange }) {
   return (
     <section aria-labelledby="cost-stats-heading" className="space-y-3">
       <h2 id="cost-stats-heading" className="flex items-center gap-2 border-l-2 border-brand pl-3 text-base font-bold text-foreground"><WalletCards className="size-4 text-brand" />成本统计</h2>
-      {summary.error ? <p className="flex items-center gap-2 rounded-md border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-danger"><CircleAlert className="size-4" />汇总读取失败：{summary.error}</p> : null}
       <OperationSummaryCards data={summary.data} loading={summary.loading} />
     </section>
   )

@@ -127,7 +127,7 @@ async function mockAPI(route) {
     if (url.pathname === "/api/operations/summary") {
       const income = state.entries.filter((row) => row.direction === "income").reduce((sum, row) => sum + row.amount, 45)
       const expense = state.entries.filter((row) => row.direction === "expense").reduce((sum, row) => sum + row.amount, 0)
-      return send({ range, ledger: { income_amount: income, expense_amount: expense, net_amount: income - expense, account_purchase_amount: 0, upstream_recharge_amount: 0, entry_count: state.entries.length, relay_revenue_amount: 45 }, breakdown: [], local_pool: { total_count: 0, ready_count: 0, deployed_count: 0, disabled_count: 0, unlinked_count: 0, purchase_cost: 0, active_purchase_cost: 0, expected_quota: 0 } })
+      return send({ range, configuration_key: "a".repeat(64), display_configuration_key: "b".repeat(64), range_start: stamp, range_end: stamp, updated_at: new Date(now + state.generation * 1000).toISOString(), source_updated_at: stamp, interval_kind: range === "24h" ? "closed_24h" : "calendar", complete: true, display_complete: true, stale: false, refreshing: false, ledger: { income_amount: income, expense_amount: expense, net_amount: income - expense, account_purchase_amount: 0, upstream_recharge_amount: 0, entry_count: state.entries.length, relay_revenue_amount: 45 }, breakdown: [], local_pool: { total_count: 0, ready_count: 0, deployed_count: 0, disabled_count: 0, unlinked_count: 0, purchase_cost: 0, active_purchase_cost: 0, expected_quota: 0 } })
     }
   }
   if (method === "POST" && url.pathname === "/api/channels/profit-alerts/check") {

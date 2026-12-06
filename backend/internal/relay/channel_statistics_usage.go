@@ -31,6 +31,9 @@ type ChannelStatisticsInputs struct {
 	rates    map[uint][]storage.RateSnapshot
 }
 
+// StationCount exposes only the number of captured sources, not their private inputs.
+func (inputs ChannelStatisticsInputs) StationCount() int { return len(inputs.stations) }
+
 type channelStatisticsStation struct {
 	id                uint
 	baseURL           string

@@ -22,6 +22,7 @@ import (
 	"github.com/guliansheng/gateway-ops/internal/logger"
 	"github.com/guliansheng/gateway-ops/internal/monitor"
 	"github.com/guliansheng/gateway-ops/internal/notify"
+	"github.com/guliansheng/gateway-ops/internal/operationstats"
 	"github.com/guliansheng/gateway-ops/internal/relay"
 	"github.com/guliansheng/gateway-ops/internal/scheduler"
 	"github.com/guliansheng/gateway-ops/internal/storage"
@@ -165,7 +166,9 @@ func main() {
 
 	channelStats := channelstats.New(channels, rates, operations, relaySvc, dispatcher, log)
 	channelStats.EnableSnapshots(storage.NewChannelStatisticsSnapshots(db))
+	operationStats := operationstats.New(operations, channelStats, storage.NewOperationStatisticsSnapshots(db), log)
 	sch := scheduler.New(cfg.Scheduler, monitorSvc, monLogs, rates, notifies, settings, relaySvc, channelStats, log)
+	sch.SetOperationStatisticsWarmer(operationStats)
 	if err := sch.Start(); err != nil {
 		log.Error("start scheduler failed", "err", err)
 		os.Exit(1)
@@ -200,26 +203,27 @@ func main() {
 	}
 
 	accessSecurity := api.Register(router, &api.Deps{
-		DB:            db,
-		Cipher:        cipher,
-		Auth:          authSvc,
-		Channels:      channels,
-		Sessions:      authSessions,
-		Captchas:      captchas,
-		Notifies:      notifies,
-		Rates:         rates,
-		MonLogs:       monLogs,
-		ChannelSvc:    channelSvc,
-		Monitor:       monitorSvc,
-		Relay:         relaySvc,
-		RelayStations: relayStations,
-		Operations:    operations,
-		Help:          helpDocuments,
-		Scheduler:     sch,
-		Dispatcher:    dispatcher,
-		ChannelStats:  channelStats,
-		Log:           log,
-		Frontend:      frontendFS,
+		DB:             db,
+		Cipher:         cipher,
+		Auth:           authSvc,
+		Channels:       channels,
+		Sessions:       authSessions,
+		Captchas:       captchas,
+		Notifies:       notifies,
+		Rates:          rates,
+		MonLogs:        monLogs,
+		ChannelSvc:     channelSvc,
+		Monitor:        monitorSvc,
+		Relay:          relaySvc,
+		RelayStations:  relayStations,
+		Operations:     operations,
+		Help:           helpDocuments,
+		Scheduler:      sch,
+		Dispatcher:     dispatcher,
+		ChannelStats:   channelStats,
+		OperationStats: operationStats,
+		Log:            log,
+		Frontend:       frontendFS,
 	})
 
 	srv := &http.Server{

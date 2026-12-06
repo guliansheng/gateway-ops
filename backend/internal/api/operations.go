@@ -1,16 +1,18 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/guliansheng/gateway-ops/internal/channelstats"
+	"github.com/guliansheng/gateway-ops/internal/operationstats"
 	"github.com/guliansheng/gateway-ops/internal/storage"
 	"gorm.io/gorm"
 )
@@ -40,57 +42,49 @@ func registerOperations(g *gin.RouterGroup, d *Deps) {
 	gp.GET("/link-options", func(c *gin.Context) { operationLinkOptions(c, d) })
 }
 
-type operationSummaryView struct {
-	Range     string                          `json:"range"`
-	Ledger    storage.LedgerSummary           `json:"ledger"`
-	Breakdown []storage.LedgerCategorySummary `json:"breakdown"`
-	LocalPool storage.LocalAccountSummary     `json:"local_pool"`
+type operationStatistics interface {
+	Snapshot(context.Context, string) (operationstats.Snapshot, error)
+	Invalidate()
 }
 
 func operationsSummary(c *gin.Context, d *Deps) {
-	since, until, rangeName := channelstats.BoundsAt(time.Now(), c.DefaultQuery("range", "today"))
-	ledger, breakdown, err := d.Operations.LedgerSummaryRange(since, until)
+	query, err := parseOperationStatisticsQuery(c)
 	if err != nil {
-		fail(c, http.StatusInternalServerError, err)
+		fail(c, http.StatusBadRequest, err)
 		return
 	}
-	stations, err := d.RelayStations.List()
-	if err != nil {
-		fail(c, http.StatusInternalServerError, err)
+	if d.OperationStats == nil {
+		fail(c, http.StatusServiceUnavailable, errors.New("成本统计快照暂不可用"))
 		return
 	}
-	successfulRelayCount := int64(0)
-	for _, station := range stations {
-		usage, usageErr := d.Relay.UsageTotal(c.Request.Context(), station.ID, rangeName, since)
-		if usageErr != nil {
-			if d.Log != nil {
-				d.Log.Warn("operation relay revenue failed", "station_id", station.ID, "err", usageErr)
-			}
-			continue
+	view, err := d.OperationStats.Snapshot(c.Request.Context(), query)
+	if err != nil {
+		fail(c, http.StatusInternalServerError, errors.New("成本统计快照读取失败"))
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"data": view})
+}
+
+func parseOperationStatisticsQuery(c *gin.Context) (string, error) {
+	query, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		return "", channelstats.ErrInvalidRange
+	}
+	rangeName := "today"
+	for key, values := range query {
+		if key != "range" || len(values) != 1 || !channelstats.ValidRange(values[0]) {
+			return "", channelstats.ErrInvalidRange
 		}
-		ledger.RelayRevenueAmount += usage.UserCharge
-		successfulRelayCount++
+		rangeName = values[0]
 	}
-	// 运营收入与首页用户扣费使用同一口径：运营标记为“不计入用户扣费统计”的
-	// 账号要从收入合计中剔除。
-	excluded, excludedErr := d.Relay.ExcludedUserCharge(c.Request.Context(), rangeName, since)
-	if excludedErr != nil && d.Log != nil {
-		d.Log.Warn("operation excluded user charge failed", "err", excludedErr)
+	return rangeName, nil
+}
+
+func invalidateOperationStatistics(d *Deps) {
+	if d.OperationStats != nil {
+		d.OperationStats.Invalidate()
 	}
-	ledger.RelayRevenueAmount = math.Max(0, ledger.RelayRevenueAmount-excluded.Total)
-	ledger.IncomeAmount += ledger.RelayRevenueAmount
-	ledger.NetAmount += ledger.RelayRevenueAmount
-	if ledger.RelayRevenueAmount > 0 {
-		breakdown = append(breakdown, storage.LedgerCategorySummary{Direction: "income", Category: "relay_usage_revenue", Amount: ledger.RelayRevenueAmount, Count: successfulRelayCount})
-	}
-	_, pool, err := d.Operations.ListLocalAccounts(storage.LocalAccountFilter{})
-	if err != nil {
-		fail(c, http.StatusInternalServerError, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{"data": operationSummaryView{
-		Range: rangeName, Ledger: ledger, Breakdown: breakdown, LocalPool: pool,
-	}})
 }
 
 func listOperationLedger(c *gin.Context, d *Deps) {
@@ -126,6 +120,7 @@ func createOperationLedger(c *gin.Context, d *Deps) {
 		fail(c, operationErrorStatus(err), err)
 		return
 	}
+	invalidateOperationStatistics(d)
 	c.JSON(http.StatusOK, gin.H{"data": entry})
 }
 
@@ -145,6 +140,7 @@ func updateOperationLedger(c *gin.Context, d *Deps) {
 		fail(c, operationErrorStatus(err), err)
 		return
 	}
+	invalidateOperationStatistics(d)
 	c.JSON(http.StatusOK, gin.H{"data": entry})
 }
 
@@ -162,6 +158,7 @@ func deleteOperationLedger(c *gin.Context, d *Deps) {
 		fail(c, status, err)
 		return
 	}
+	invalidateOperationStatistics(d)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -251,6 +248,7 @@ func createLocalAccounts(c *gin.Context, d *Deps) {
 		fail(c, operationErrorStatus(err), err)
 		return
 	}
+	invalidateOperationStatistics(d)
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"created": len(accounts)}})
 }
 
@@ -282,6 +280,7 @@ func updateLocalAccount(c *gin.Context, d *Deps) {
 		fail(c, operationErrorStatus(err), err)
 		return
 	}
+	invalidateOperationStatistics(d)
 	c.JSON(http.StatusOK, gin.H{"data": updated})
 }
 
@@ -295,6 +294,7 @@ func deleteLocalAccount(c *gin.Context, d *Deps) {
 		fail(c, operationErrorStatus(err), err)
 		return
 	}
+	invalidateOperationStatistics(d)
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
@@ -317,6 +317,7 @@ func autoLinkLocalAccounts(c *gin.Context, d *Deps) {
 		fail(c, http.StatusInternalServerError, err)
 		return
 	}
+	invalidateOperationStatistics(d)
 	c.JSON(http.StatusOK, gin.H{"data": result})
 }
 

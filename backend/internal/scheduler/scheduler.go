@@ -35,55 +35,64 @@ type channelStatisticsWarmer interface {
 	StopStatisticsBackgroundWork()
 }
 
+type operationStatisticsWarmer interface {
+	WarmOperationStatistics(context.Context) (int, error)
+	StopOperationStatisticsBackgroundWork()
+}
+
 const channelProfitCheckInterval = "@every 5m"
 const publicMonitorWarmInterval = "@every 5s"
 const publicMonitorWarmTimeout = 5 * time.Second
 
 type Scheduler struct {
-	cfg                       config.SchedulerConfig
-	log                       *slog.Logger
-	cron                      *cron.Cron
-	monitor                   *monitor.Service
-	monLogs                   *storage.MonitorLogs
-	rates                     *storage.Rates
-	notifies                  *storage.Notifications
-	settings                  *storage.Settings
-	relay                     *relay.Service
-	channelProfit             channelProfitChecker
-	channelProfitRunning      atomic.Bool
-	publicMonitor             publicMonitorWarmer
-	publicPricing             publicPricingWarmer
-	publicMonitorRunning      atomic.Bool
-	publicMonitorMu           sync.Mutex
-	publicMonitorCancel       context.CancelFunc
-	publicPricingCancel       context.CancelFunc
-	publicMonitorStopped      bool
-	publicMonitorStartupWG    sync.WaitGroup
-	publicMonitorID           cron.EntryID
-	channelStatistics         channelStatisticsWarmer
-	channelStatisticsRunning  atomic.Bool
-	channelStatisticsCancel   context.CancelFunc
-	channelStatisticsID       cron.EntryID
-	legacyBalanceID           cron.EntryID
-	legacyRateID              cron.EntryID
-	channelSyncID             cron.EntryID
-	channelRateSyncID         cron.EntryID
-	relayRateSyncID           cron.EntryID
-	relaySnapshotSyncID       cron.EntryID
-	dynamicMonitorID          cron.EntryID
-	groupDegradationID        cron.EntryID
-	accountDegradationID      cron.EntryID
-	groupDegradationRunning   atomic.Bool
-	userRiskID                cron.EntryID
-	dailyBalanceID            cron.EntryID
-	jobsMu                    sync.Mutex
-	channelSyncMu             sync.Mutex
-	channelRateSyncMu         sync.Mutex
-	relaySyncMu               sync.Mutex
-	relayRateRunning          atomic.Bool
-	relaySnapshotRunning      atomic.Bool
-	dynamicMonitorRunning     atomic.Bool
-	accountDegradationRunning atomic.Bool
+	cfg                        config.SchedulerConfig
+	log                        *slog.Logger
+	cron                       *cron.Cron
+	monitor                    *monitor.Service
+	monLogs                    *storage.MonitorLogs
+	rates                      *storage.Rates
+	notifies                   *storage.Notifications
+	settings                   *storage.Settings
+	relay                      *relay.Service
+	channelProfit              channelProfitChecker
+	channelProfitRunning       atomic.Bool
+	publicMonitor              publicMonitorWarmer
+	publicPricing              publicPricingWarmer
+	publicMonitorRunning       atomic.Bool
+	publicMonitorMu            sync.Mutex
+	publicMonitorCancel        context.CancelFunc
+	publicPricingCancel        context.CancelFunc
+	publicMonitorStopped       bool
+	publicMonitorStartupWG     sync.WaitGroup
+	publicMonitorID            cron.EntryID
+	channelStatistics          channelStatisticsWarmer
+	channelStatisticsRunning   atomic.Bool
+	channelStatisticsCancel    context.CancelFunc
+	channelStatisticsID        cron.EntryID
+	operationStatistics        operationStatisticsWarmer
+	operationStatisticsRunning atomic.Bool
+	operationStatisticsCancel  context.CancelFunc
+	operationStatisticsID      cron.EntryID
+	legacyBalanceID            cron.EntryID
+	legacyRateID               cron.EntryID
+	channelSyncID              cron.EntryID
+	channelRateSyncID          cron.EntryID
+	relayRateSyncID            cron.EntryID
+	relaySnapshotSyncID        cron.EntryID
+	dynamicMonitorID           cron.EntryID
+	groupDegradationID         cron.EntryID
+	accountDegradationID       cron.EntryID
+	groupDegradationRunning    atomic.Bool
+	userRiskID                 cron.EntryID
+	dailyBalanceID             cron.EntryID
+	jobsMu                     sync.Mutex
+	channelSyncMu              sync.Mutex
+	channelRateSyncMu          sync.Mutex
+	relaySyncMu                sync.Mutex
+	relayRateRunning           atomic.Bool
+	relaySnapshotRunning       atomic.Bool
+	dynamicMonitorRunning      atomic.Bool
+	accountDegradationRunning  atomic.Bool
 }
 
 func New(
@@ -194,6 +203,9 @@ func (s *Scheduler) Start() error {
 		return err
 	}
 	if err := s.startChannelStatisticsWarmup(); err != nil {
+		return err
+	}
+	if err := s.startOperationStatisticsWarmup(); err != nil {
 		return err
 	}
 	// Serialize the final start with Stop so a concurrent shutdown cannot leave
@@ -315,6 +327,9 @@ func (s *Scheduler) Stop() {
 	if s.channelStatisticsCancel != nil {
 		s.channelStatisticsCancel()
 	}
+	if s.operationStatisticsCancel != nil {
+		s.operationStatisticsCancel()
+	}
 	var stopped context.Context
 	if s.cron != nil {
 		stopped = s.cron.Stop()
@@ -326,6 +341,9 @@ func (s *Scheduler) Stop() {
 	// The startup candidate scan is launched outside cron, so join it explicitly
 	// after cancellation and before stopping relay-owned detached workers.
 	s.publicMonitorStartupWG.Wait()
+	if s.operationStatistics != nil {
+		s.operationStatistics.StopOperationStatisticsBackgroundWork()
+	}
 	if s.channelStatistics != nil {
 		s.channelStatistics.StopStatisticsBackgroundWork()
 	}
