@@ -732,7 +732,14 @@ func (s *Service) refreshStatistics(inputs statisticsInputs) {
 		delete(state.running, inputs.key)
 		delete(state.rangeRunning, inputs.rangeName)
 		if entry := state.entries[inputs.key]; entry != nil && refreshErr != nil {
-			entry.nextAttempt = s.now().Add(statisticsRetryAfter)
+			retryAfter := statisticsRetryAfter
+			var failure *relay.ChannelStatisticsError
+			if errors.As(refreshErr, &failure) {
+				// SafeDetails clamps upstream cooldowns to [0, 5 minutes].
+				// Explicit reads must not restart collection before they expire.
+				retryAfter = max(retryAfter, failure.SafeDetails().RetryAfter)
+			}
+			entry.nextAttempt = s.now().Add(retryAfter)
 			entry.issue = statisticsIssue(refreshErr)
 		}
 		state.mu.Unlock()

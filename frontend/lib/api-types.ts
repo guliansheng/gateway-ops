@@ -108,7 +108,17 @@ export interface ChannelMetric {
   current_balance: number
 }
 
-export type ChannelStatisticsCollectionIssue = "collecting" | "upstream_error" | "timeout" | "invalid_response"
+export type ChannelStatisticsCollectionIssue =
+  | "collecting"
+  | "upstream_error"
+  | "timeout"
+  | "invalid_response"
+  | "rate_limited"
+  | "missing_amount"
+  | "invalid_amount"
+  | "local_storage"
+  | "invalid_input"
+  | "configuration_changed"
 
 /** Backend's range/config-scoped channel statistics snapshot. */
 export interface ChannelStatisticsSnapshot {

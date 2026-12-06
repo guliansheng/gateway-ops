@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -60,11 +61,15 @@ const (
 var ErrGroupAdminAPIKeyMissing = errors.New("管理员未在 API 密钥中创建并启用当前分组的管理员密钥，请创建并绑定该分组；也可使用未绑定分组的全局管理员密钥")
 
 type Service struct {
-	stations                       *storage.RelayStations
-	cipher                         *crypto.Cipher
-	channels                       *storage.Channels
-	rates                          *storage.Rates
-	client                         *http.Client
+	stations        *storage.RelayStations
+	cipher          *crypto.Cipher
+	channels        *storage.Channels
+	rates           *storage.Rates
+	client          *http.Client
+	adminReadLogger *slog.Logger
+	// Zero uses the production send interval. Pagination/decoding unit fixtures
+	// can set a tiny interval independently of the real HTTP pacing tests.
+	adminReadInterval              time.Duration
 	usageMu                        sync.Mutex
 	usageCache                     map[string]usageCacheEntry
 	userUsageCache                 map[string]userUsageCacheEntry
@@ -93,7 +98,7 @@ type Service struct {
 	publicMonitorFlights           singleflight.Group
 	publicMonitorRevisions         map[uint]uint64
 	publicMonitorScopes            map[uint]string
-	publicMonitorVisited           map[string]bool
+	publicMonitorVisited           map[string]time.Time
 	publicMonitorWarmRanges        map[uint]int
 	publicMonitorRefreshes         map[string]*publicMonitorRefresh
 	monitorWarmMu                  sync.Mutex
@@ -4208,7 +4213,7 @@ func (s *Service) groupModelsForPricing(ctx context.Context, stationID uint, gro
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		s.coolDownMonitorSource(endpoint, gatewayKey, resp.Header.Get("Retry-After"))
+		s.recordAdminReadRateLimit(endpoint, gatewayKey, resp.Header.Get("Retry-After"), "pricing")
 		return nil, &UpstreamRateLimitError{RetryAfter: s.monitorSourceCooldownRemaining(endpoint, gatewayKey)}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
@@ -5456,7 +5461,7 @@ func (s *Service) get(ctx context.Context, endpoint, apiKey string, out any) err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		s.coolDownMonitorSource(endpoint, apiKey, resp.Header.Get("Retry-After"))
+		s.recordAdminReadRateLimit(endpoint, apiKey, resp.Header.Get("Retry-After"), "metadata")
 		return &UpstreamRateLimitError{RetryAfter: max(time.Second, s.monitorSourceCooldownRemaining(endpoint, apiKey))}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

@@ -21,6 +21,7 @@ const (
 	publicMonitorRefreshConcurrency       = 2
 	publicMonitorRefreshRetry             = 15 * time.Second
 	publicMonitorRefreshAhead             = groupMonitorCacheTTL / 2
+	publicMonitorActiveFor                = 2 * time.Minute
 )
 
 var errMonitorConfigurationChanged = errors.New("monitor configuration changed during collection")
@@ -353,14 +354,7 @@ func (s *Service) PublicGroupMonitorSnapshotForRange(ctx context.Context, statio
 	if err != nil {
 		return PublicGroupMonitor{}, err
 	}
-	s.publicMonitorMu.Lock()
-	if s.publicMonitorVisited == nil {
-		s.publicMonitorVisited = make(map[string]bool)
-	}
-	if len(s.publicMonitorVisited) < publicMonitorCacheEntries {
-		s.publicMonitorVisited[fmt.Sprintf("%d:%s", stationID, config.key)] = true
-	}
-	s.publicMonitorMu.Unlock()
+	s.rememberPublicMonitorVisit(stationID, config.key, time.Now())
 	// An empty monitored set is authoritative local data, not an expired remote
 	// snapshot. It needs no upstream refresh, including after a previous TTL.
 	if len(inputs.groups) == 0 {
@@ -733,8 +727,53 @@ func (s *Service) publicMonitorNeedsWarmup(cacheKey, scope string, revision uint
 		!publicMonitorComplete(entry.View) || !now.Add(publicMonitorRefreshAhead).Before(entry.ExpiresAt)
 }
 
-// Warm 90m and each visited range in per-station round-robin order. Keep keyset
-// station rotation and the existing global two-task/six-request limits.
+// Visits control extra prewarming only, never the retention of completed data.
+// A range opened once must not consume paging quota forever after its viewer
+// leaves. The default 90m range remains proactively warm without a viewer.
+func (s *Service) rememberPublicMonitorVisit(stationID uint, rangeKey string, now time.Time) {
+	s.publicMonitorMu.Lock()
+	defer s.publicMonitorMu.Unlock()
+	if s.publicMonitorVisited == nil {
+		s.publicMonitorVisited = make(map[string]time.Time)
+	}
+	for key, at := range s.publicMonitorVisited {
+		if !now.Before(at.Add(publicMonitorActiveFor)) {
+			delete(s.publicMonitorVisited, key)
+		}
+	}
+	key := fmt.Sprintf("%d:%s", stationID, rangeKey)
+	if _, exists := s.publicMonitorVisited[key]; !exists && len(s.publicMonitorVisited) >= publicMonitorCacheEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for candidate, at := range s.publicMonitorVisited {
+			if oldestKey == "" || at.Before(oldest) {
+				oldestKey, oldest = candidate, at
+			}
+		}
+		delete(s.publicMonitorVisited, oldestKey)
+	}
+	s.publicMonitorVisited[key] = now
+}
+
+// publicMonitorWarmRangesLocked requires publicMonitorMu. Expiration changes
+// scheduling only: no memory projection, durable history or watermark is erased.
+func (s *Service) publicMonitorWarmRangesLocked(stationID uint, now time.Time) []string {
+	ranges := []string{publicMonitorDefaultRange}
+	for _, rangeKey := range []string{"yesterday", "24h", "7d", "30d"} {
+		key := fmt.Sprintf("%d:%s", stationID, rangeKey)
+		if at, exists := s.publicMonitorVisited[key]; exists {
+			if !now.Before(at.Add(publicMonitorActiveFor)) {
+				delete(s.publicMonitorVisited, key)
+			} else {
+				ranges = append(ranges, rangeKey)
+			}
+		}
+	}
+	return ranges
+}
+
+// Warm 90m and recently viewed ranges in per-station round-robin order. Keep
+// keyset station rotation and the existing global two-task/six-request limits.
 func (s *Service) WarmPublicMonitors(ctx context.Context) (int, error) {
 	if s.stations == nil {
 		return 0, nil
@@ -762,12 +801,7 @@ func (s *Service) WarmPublicMonitors(ctx context.Context) (int, error) {
 			return queued, err
 		}
 		s.publicMonitorMu.Lock()
-		ranges := []string{publicMonitorDefaultRange}
-		for _, rangeKey := range []string{"yesterday", "24h", "7d", "30d"} {
-			if s.publicMonitorVisited[fmt.Sprintf("%d:%s", stationID, rangeKey)] {
-				ranges = append(ranges, rangeKey)
-			}
-		}
+		ranges := s.publicMonitorWarmRangesLocked(stationID, time.Now())
 		if s.publicMonitorWarmRanges == nil {
 			s.publicMonitorWarmRanges = make(map[uint]int)
 		}

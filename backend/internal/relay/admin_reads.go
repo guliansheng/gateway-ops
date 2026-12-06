@@ -25,32 +25,57 @@ func (e *UpstreamRateLimitError) Unwrap() error {
 	return remoteHTTPStatusError(http.StatusTooManyRequests)
 }
 
-// Admin metadata, optional telemetry, financial reads and monitoring share one
-// bounded in-flight budget and source/credential cooldown. Waiting never holds
-// a slot; queued work must recheck the quota before contacting the upstream.
+// Admin metadata, optional telemetry, financial reads and monitor pages share
+// both the bounded in-flight gate and a source/credential send budget. Waiting
+// for pacing never occupies a slot. Recheck after obtaining a global slot so
+// several grants delayed behind slow monitor pages cannot bunch up on release.
 func (s *Service) acquireAdminRead(ctx context.Context, endpoint, key string) (func(), error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := s.monitorSourceCoolingDown(endpoint, key); err != nil {
-		return nil, err
-	}
+	source := monitorSourceKey(endpoint, key)
 	s.monitorPageOnce.Do(func() { s.monitorPageSlots = make(chan struct{}, monitorPageConcurrency) })
-	select {
-	case s.monitorPageSlots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := s.monitorSourceCoolingDown(endpoint, key); err != nil {
+			return nil, err
+		}
+		if delay := s.adminReadBudget(source, false); delay > 0 {
+			if err := waitAdminReadDelay(ctx, delay); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		select {
+		case s.monitorPageSlots <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		release := func() { <-s.monitorPageSlots }
+		if err := ctx.Err(); err != nil {
+			release()
+			return nil, err
+		}
+		if err := s.monitorSourceCoolingDown(endpoint, key); err != nil {
+			release()
+			return nil, err
+		}
+		if delay := s.adminReadBudget(source, true); delay > 0 {
+			release()
+			if err := waitAdminReadDelay(ctx, delay); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			release()
+			return nil, err
+		}
+		if err := s.monitorSourceCoolingDown(endpoint, key); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
 	}
-	release := func() { <-s.monitorPageSlots }
-	if err := ctx.Err(); err != nil {
-		release()
-		return nil, err
-	}
-	if err := s.monitorSourceCoolingDown(endpoint, key); err != nil {
-		release()
-		return nil, err
-	}
-	return release, nil
 }
 
 const accountTrafficRefreshInterval = 5 * time.Minute

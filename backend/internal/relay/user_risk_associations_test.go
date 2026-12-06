@@ -313,6 +313,9 @@ func TestUserRiskRegistrationAuditDetailFetchUsesBoundedConcurrency(t *testing.T
 		active.Add(-1)
 		return http.StatusOK, fmt.Sprintf(`{"code":0,"data":{"id":%d,"action":"auth.register","created_at":"2026-10-18T03:00:00Z","client_ip":"203.0.113.50","status_code":201,"request_body":{"email":"user-%d@example.com"}}}`, id, id)
 	})
+	// This fixture verifies worker concurrency and evidence, not send pacing;
+	// real-HTTP budget tests cover the production interval separately.
+	service.adminReadInterval = time.Nanosecond
 	scan := service.registrationIPsScan(context.Background(), "https://association-fixture.invalid", "fixture-user-risk-admin-key", users)
 	if !scan.Complete || !scan.AuditSnapshotComplete {
 		t.Fatalf("bounded detail scan failed to match complete fixture: complete=%v audit_complete=%v", scan.Complete, scan.AuditSnapshotComplete)
@@ -529,6 +532,9 @@ func TestUserRiskAssociationLegacyLookupReportsIncompleteAuditPagination(t *test
 		auditCalls++
 		return 200, `{"code":0,"data":{"items":[{"id":1,"created_at":"2026-10-18T03:00:00Z","client_ip":"203.0.113.10","status_code":200,"request_body":{"email":"one@example.com"}}],"pages":101}}`
 	})
+	// Verify the exact pagination cap and fail-closed evidence independently of
+	// send pacing, which is covered by real-HTTP budget tests.
+	service.adminReadInterval = time.Nanosecond
 	ips, complete := service.UserAutoDisableLogRegistrationIPs(context.Background(), 3, []storage.RelayUserAutoDisableLog{{UserID: 7, ReasonsJSON: `[]`}})
 	if complete || len(ips) != 0 || auditCalls != 100 {
 		t.Fatalf("truncated audit scan exposed evidence: IPs=%#v complete=%v calls=%d", ips, complete, auditCalls)

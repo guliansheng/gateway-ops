@@ -503,15 +503,29 @@ func (s *Service) CollectChannelStatistics(ctx context.Context, inputs ChannelSt
 	return result, nil
 }
 
-// getChannelStatisticsPageData uses the same shared gate, cooldown and single
-// attempt as getMonitorPageData, but adds safe stages/status at the boundary.
-// Upstream message/body text is never converted into an error string.
+// A source cooldown must not discard the accounts already completed by this
+// collection. Retry only the current task once, within its original deadline;
+// neither the HTTP slot nor a new collection deadline is held while waiting.
 func (s *Service) getChannelStatisticsPageData(ctx context.Context, endpoint, key string, out any) error {
+	err := s.getChannelStatisticsPageDataOnce(ctx, endpoint, key, out)
+	var limited *UpstreamRateLimitError
+	if !errors.As(err, &limited) || !s.waitMonitorSourceCooldown(ctx, endpoint, key) {
+		return err
+	}
+	deadline, bounded := ctx.Deadline()
+	if ctx.Err() != nil || !bounded || time.Until(deadline) < monitorStationFullFallback {
+		// Preserve quota exhaustion when waiting cannot leave a useful attempt.
+		// Reporting it as a timeout would hide the cause and invite full restarts.
+		return err
+	}
+	return s.getChannelStatisticsPageDataOnce(ctx, endpoint, key, out)
+}
+
+// The one-attempt boundary adds safe stages/status to the shared admin-read gate.
+// Upstream message/body text is never converted into an error string.
+func (s *Service) getChannelStatisticsPageDataOnce(ctx context.Context, endpoint, key string, out any) error {
 	failure := func(category ChannelStatisticsErrorCategory, stage ChannelStatisticsErrorStage, status int, cause error) error {
 		return NewChannelStatisticsError(ChannelStatisticsErrorDetails{Category: category, Stage: stage, HTTPStatus: status}, cause)
-	}
-	if err := s.waitChannelStatisticsBudget(ctx, endpoint, key); err != nil {
-		return failure("", ChannelStatisticsStageGate, 0, err)
 	}
 	release, err := s.acquireAdminRead(ctx, endpoint, key)
 	if err != nil {
@@ -530,7 +544,7 @@ func (s *Service) getChannelStatisticsPageData(ctx context.Context, endpoint, ke
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusTooManyRequests {
-		s.coolDownMonitorSource(endpoint, key, response.Header.Get("Retry-After"))
+		s.recordAdminReadRateLimit(endpoint, key, response.Header.Get("Retry-After"), "financial")
 		return failure(ChannelStatisticsRateLimited, ChannelStatisticsStageRequest, response.StatusCode,
 			&UpstreamRateLimitError{RetryAfter: max(time.Second, s.monitorSourceCooldownRemaining(endpoint, key))})
 	}

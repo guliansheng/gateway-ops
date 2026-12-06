@@ -111,7 +111,7 @@ func (s *Service) readMonitorPage(ctx context.Context, endpoint, key string, out
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusTooManyRequests {
-		s.coolDownMonitorSource(endpoint, key, response.Header.Get("Retry-After"))
+		s.recordAdminReadRateLimit(endpoint, key, response.Header.Get("Retry-After"), "monitor")
 		return &UpstreamRateLimitError{RetryAfter: max(time.Second, s.monitorSourceCooldownRemaining(endpoint, key))}
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {

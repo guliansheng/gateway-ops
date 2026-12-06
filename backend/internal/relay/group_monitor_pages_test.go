@@ -37,7 +37,9 @@ func TestMonitorPagesBusyUsageReadsSequentially(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": page})
 	}))
 	defer server.Close()
-	service := &Service{client: server.Client()}
+	// This deadline tests ordered pagination, not send pacing; the shared pacing
+	// budget is covered separately by real-HTTP timing tests.
+	service := &Service{client: server.Client(), adminReadInterval: time.Nanosecond}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	events, err := service.fetchMonitorWindow(ctx, server.URL, "fake-key", 6, monitorFetchUsage, now)

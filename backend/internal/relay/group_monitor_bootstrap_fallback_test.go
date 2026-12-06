@@ -64,7 +64,9 @@ func TestMonitorBootstrapPaginationLimitFallsBackToScopedGroupReads(t *testing.T
 	}))
 	defer server.Close()
 
-	service := &Service{client: server.Client()}
+	// Keep pagination/fallback deadlines independent of send pacing; the shared
+	// pacing budget has separate real-HTTP timing tests.
+	service := &Service{client: server.Client(), adminReadInterval: time.Nanosecond}
 	t.Cleanup(service.StopMonitorBackgroundWork)
 	config, _ := monitorWindowConfigFor("90m")
 	groupIDs := []int64{1, 2}
@@ -124,7 +126,9 @@ func TestMonitorBootstrapForegroundCancellationDoesNotCancelScopedFallback(t *te
 		}
 	}()
 
-	service := &Service{client: server.Client()}
+	// Keep pagination/fallback deadlines independent of send pacing; the shared
+	// pacing budget has separate real-HTTP timing tests.
+	service := &Service{client: server.Client(), adminReadInterval: time.Nanosecond}
 	t.Cleanup(service.StopMonitorBackgroundWork)
 	config, _ := monitorWindowConfigFor("90m")
 	groupIDs := []int64{1, 2}
@@ -246,7 +250,9 @@ func TestMonitorBootstrapShutdownCancelsAndJoinsScopedFallback(t *testing.T) {
 	}))
 	defer server.Close()
 
-	service := &Service{client: server.Client()}
+	// Reach the scoped fallback before testing shutdown rather than spending the
+	// fixture deadline on send pacing (covered by real-HTTP budget tests).
+	service := &Service{client: server.Client(), adminReadInterval: time.Nanosecond}
 	config, _ := monitorWindowConfigFor("90m")
 	groupIDs := []int64{1, 2}
 	job := service.monitorBootstrapFor(server.URL, "test-key", groupIDs, monitorFetchUsage, now, config)

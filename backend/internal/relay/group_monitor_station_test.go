@@ -115,7 +115,9 @@ func TestMonitorStationColdSharesPagedHistoryAndOnlyCachesMonitoredGroups(t *tes
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": page})
 	}))
 	defer server.Close()
-	service := &Service{client: server.Client()}
+	// Exercise paged history/correct attribution without a production pacing
+	// wall clock; real-HTTP budget tests cover the send interval separately.
+	service := &Service{client: server.Client(), adminReadInterval: time.Nanosecond}
 	groups := make([]storage.RelayGroup, monitorStationMinGroups)
 	monitored := make([]int, len(groups))
 	for index := range groups {
@@ -292,7 +294,9 @@ func TestMonitorStationDeltaUnmonitoredPaginationDoesNotEstablishCoverage(t *tes
 		_, _ = w.Write([]byte(`{"data":{"items":[],"total":0}}`))
 	}))
 	defer server.Close()
-	service := &Service{client: server.Client()}
+	// Exhaust the page budget rather than the pacing wall clock; real-HTTP
+	// budget tests cover the production send interval separately.
+	service := &Service{client: server.Client(), adminReadInterval: time.Nanosecond}
 	groups, monitored, config := seedStationMonitorWindows(service, server.URL, now)
 	results, done := service.fetchMonitorStationDeltas(context.Background(), server.URL, "fixture-key", groups, monitored, now.Add(time.Second), config)
 	if done[monitorFetchUsage] || !done[monitorFetchErrors] || usageReads.Load() != monitorWindowMaxPages || len(results) != len(groups) {
@@ -458,7 +462,9 @@ func TestMonitorStationColdTaskSurvivesForegroundDeadline(t *testing.T) {
 			close(release)
 		}
 	}()
-	service := &Service{client: server.Client()}
+	// This verifies detached-task cancellation/coverage, not send pacing; the
+	// real-HTTP budget tests cover the production interval separately.
+	service := &Service{client: server.Client(), adminReadInterval: time.Nanosecond}
 	groups, monitored, config := seedStationMonitorWindows(service, server.URL, now)
 	for _, kind := range []monitorFetchKind{monitorFetchUsage, monitorFetchErrors} {
 		delete(service.monitorWindows, monitorWindowCacheKey(server.URL, "fixture-key", 1, kind, config.key))
