@@ -1,9 +1,8 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useState } from "react"
-import { Activity, AlertCircle, ArrowUpRight, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, CircleX, Clock3, ExternalLink, Info, TriangleAlert } from "lucide-react"
-import openAIIcon from "@lobehub/icons-static-svg/icons/openai.svg"
-import anthropicIcon from "@lobehub/icons-static-svg/icons/anthropic.svg"
+import { Activity, ArrowUpRight, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, CircleX, Clock3, ExternalLink, Info, TriangleAlert } from "lucide-react"
+import { ModelVendorIcon } from "@/components/model-vendor-icon"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -98,8 +97,7 @@ function fallbackGroups(service: PublicServiceStatus): PublicServiceStatusGroup[
 }
 
 function ServiceLogo({ id }: { id: string }) {
-  const src = id === "openai" ? openAIIcon : id === "claude" ? anthropicIcon : null
-  return src ? <img src={src} alt="" aria-hidden="true" className={cn("size-6 object-contain", id === "openai" && "dark:invert")} /> : <AlertCircle className="size-5 text-brand" aria-hidden="true" />
+  return <ModelVendorIcon vendor={id} className="size-6 text-brand" />
 }
 
 function StatusBadge({ service }: { service: PublicServiceStatus }) {

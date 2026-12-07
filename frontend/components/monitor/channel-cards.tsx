@@ -317,7 +317,7 @@ function ChannelLatencyTrend({ samples }: { samples: RelayLatencySample[] }) {
                     <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_7.5rem]">
                       <div className="min-w-0 rounded-md bg-slate-50 px-2.5 py-2 ring-1 ring-slate-200/70">
                         <div className="flex min-w-0 flex-wrap items-center gap-2">
-                          <PlatformBadge platform={sample.platform} />
+                          <PlatformBadge platform={sample.platform} theme="light" />
                           <span className="min-w-0 flex-1 truncate font-mono text-sm font-semibold leading-5 text-slate-950" title={sample.model || "-"}>{sample.model || "-"}</span>
                           {sample.request_type ? <span className="shrink-0 text-[11px] font-medium text-slate-600">{sample.request_type}</span> : null}
                         </div>

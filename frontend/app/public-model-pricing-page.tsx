@@ -1,21 +1,9 @@
 "use client"
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { BadgeDollarSign, Building2, Check, Copy, Database, Search, X } from "lucide-react"
+import { BadgeDollarSign, Check, Copy, Database, Search, X } from "lucide-react"
 import { useParams } from "react-router-dom"
-import openAIIcon from "@lobehub/icons-static-svg/icons/openai.svg"
-import anthropicIcon from "@lobehub/icons-static-svg/icons/anthropic.svg"
-import googleIcon from "@lobehub/icons-static-svg/icons/google-color.svg"
-import deepSeekIcon from "@lobehub/icons-static-svg/icons/deepseek-color.svg"
-import qwenIcon from "@lobehub/icons-static-svg/icons/alibabacloud-color.svg"
-import zhipuIcon from "@lobehub/icons-static-svg/icons/zhipu-color.svg"
-import moonshotIcon from "@lobehub/icons-static-svg/icons/moonshot.svg"
-import miniMaxIcon from "@lobehub/icons-static-svg/icons/minimax-color.svg"
-import tencentIcon from "@lobehub/icons-static-svg/icons/tencent-color.svg"
-// Verified against the published @lobehub/icons-static-svg@1.94.0 SVGs on jsDelivr.
-import stepFunIcon from "@lobehub/icons-static-svg/icons/stepfun-color.svg"
-import xiaomiIcon from "@lobehub/icons-static-svg/icons/xiaomimimo.svg"
-import xAIIcon from "@lobehub/icons-static-svg/icons/xai.svg"
+import { ModelVendorIcon } from "@/components/model-vendor-icon"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { PublicPageHeader } from "@/components/public/public-page-header"
@@ -30,7 +18,6 @@ import { historicalPublicPricingView, publicPricingSnapshotTime, readPublicPrici
 import { cn } from "@/lib/utils"
 const companyOrder = ["OpenAI", "Anthropic", "Google", "xAI", "DeepSeek", "阿里云", "智谱 AI", "月之暗面", "MiniMax", "腾讯"]
 const kindLabels: Record<PricingKind, string> = { token: "按量付费", request: "按次付费" }
-const companyIcons: Record<string, string> = { openai: openAIIcon, anthropic: anthropicIcon, google: googleIcon, xai: xAIIcon, deepseek: deepSeekIcon, 阿里云: qwenIcon, "智谱 ai": zhipuIcon, 月之暗面: moonshotIcon, minimax: miniMaxIcon, 腾讯: tencentIcon, 阶跃星辰: stepFunIcon, 小米: xiaomiIcon }
 const tones = ["border-l-violet-500 bg-violet-50 text-violet-800", "border-l-emerald-500 bg-emerald-50 text-emerald-800", "border-l-blue-500 bg-blue-50 text-blue-800", "border-l-amber-500 bg-amber-50 text-amber-800"]
 
 type PriceItem = PublicModelPricingItem
@@ -46,8 +33,7 @@ function readCache(stationID: number): PublicModelPricingView | null {
 }
 
 function CompanyLogo({ company }: { company: string }) {
-  const source = companyIcons[company.toLowerCase()]
-  return source ? <img src={source} alt="" className="size-5 shrink-0 object-contain" /> : <Building2 className="size-5 shrink-0 text-[#657889]" />
+  return <ModelVendorIcon vendor={company} theme="light" className="size-5 text-[#657889]" />
 }
 
 function Counter({ value }: { value: number }) { return <span className="shrink-0 text-[10px] tabular-nums text-[#8996ad]">{value}</span> }

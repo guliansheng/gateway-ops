@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react"
 import { Activity, AlertTriangle, ChevronDown, HelpCircle, Layers3, Power, Plus, RefreshCw, Search, ShieldCheck, SlidersHorizontal, Trash2, Zap } from "lucide-react"
+import { PlatformBadge } from "@/components/relay/platform-badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -422,7 +423,7 @@ function DynamicMonitorAccountPicker({
                     {closed ? <span className="rounded bg-warning/10 px-1.5 py-0.5 text-[10px] font-medium text-warning">已被规则关闭</span> : null}
                     {!account.schedulable && !closed ? <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">调度已关闭</span> : null}
                   </span>
-                  <span className="mt-0.5 block text-[11px] text-muted-foreground">{account.platform || "-"} · {account.current_groups.map((group) => group.name).join("、") || "未分组"}</span>
+                  <span className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"><PlatformBadge platform={account.platform} compact /><span className="min-w-0 break-words">· {account.current_groups.map((group) => group.name).join("、") || "未分组"}</span></span>
                 </span>
               </span>
             </label>

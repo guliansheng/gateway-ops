@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react"
 import { Check, Copy, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
+import { PlatformBadge } from "@/components/relay/platform-badge"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -67,7 +68,7 @@ export function AccountCopyDialog({ open, source, accounts, stations, onClose }:
       <Alert><AlertDescription>仅复制账号凭据和可迁移配置，不迁移分组绑定、站点专属代理或本地成本绑定。复制后请在目标站点检查配置并手动绑定分组。</AlertDescription></Alert>
       <section className="min-w-0 space-y-2" aria-label="待复制账号">
         <p className="text-sm font-medium">待复制账号</p>
-        <div className="max-h-32 space-y-1 overflow-y-auto rounded-md border border-border p-3">{accounts.map((account) => <p key={account.external_id} className="break-all text-xs text-muted-foreground"><span className="font-medium text-foreground">{account.name}</span> · #{account.external_id} · {account.platform || "-"}</p>)}</div>
+        <div className="max-h-32 space-y-1 overflow-y-auto rounded-md border border-border p-3">{accounts.map((account) => <div key={account.external_id} className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground"><span className="break-all font-medium text-foreground">{account.name}</span><span>· #{account.external_id} ·</span><PlatformBadge platform={account.platform} compact /></div>)}</div>
       </section>
       <section className="min-w-0 space-y-2" aria-label="目标中转站">
         <p className="text-sm font-medium">目标中转站（可多选）</p>
