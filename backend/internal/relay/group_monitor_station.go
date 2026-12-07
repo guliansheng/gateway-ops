@@ -79,7 +79,16 @@ func (s *Service) fetchMonitorStationDeltas(ctx context.Context, baseURL, key st
 				budget, reserve = monitorStationFullTimeout, monitorStationFullFallback
 			}
 			if deadline, ok := ctx.Deadline(); ok {
-				budget = min(budget, time.Until(deadline)-reserve)
+				remaining := time.Until(deadline)
+				if monitorIsBackgroundCollection(ctx) {
+					// The projection worker already owns a detached, bounded task.
+					// Do not restart a large history under a 24s child deadline or
+					// hand off completed coverage to a different window cutoff.
+					reserve = min(30*time.Second, remaining/5)
+					budget = remaining - reserve
+				} else {
+					budget = min(budget, remaining-reserve)
+				}
 			}
 			if budget <= 0 {
 				completed <- deltaResult{kind: item.kind}
@@ -89,7 +98,7 @@ func (s *Service) fetchMonitorStationDeltas(ctx context.Context, baseURL, key st
 			defer cancel()
 			var events []monitorEvent
 			var err error
-			if item.full {
+			if item.full && !monitorIsBackgroundCollection(ctx) {
 				groupIDs := make([]int64, len(monitored))
 				for index, groupIndex := range monitored {
 					groupIDs[index] = groups[groupIndex].ExternalID
@@ -126,12 +135,15 @@ func (s *Service) fetchMonitorStationDeltas(ctx context.Context, baseURL, key st
 				previous := item.previous[index]
 				merged := mergeMonitorWindowEvents(previous.Events, byGroup[groupID], since, now, item.start, err == nil)
 				if err == nil {
-					fullReadAt := previous.FullReadAt
+					fullReadAt, completedAt := previous.FullReadAt, previous.FullReadCompletedAt
 					if item.full {
 						fullReadAt = now
+						if monitorIsBackgroundCollection(ctx) {
+							completedAt = time.Now()
+						}
 					}
 					cacheKey := monitorWindowCacheKey(baseURL, key, groupID, item.kind, config.key)
-					s.storeMonitorWindow(cacheKey, monitorWindowSnapshot{Start: since, End: now, FullReadAt: fullReadAt, Events: merged})
+					s.storeMonitorWindow(cacheKey, monitorWindowSnapshot{Start: since, End: now, FullReadAt: fullReadAt, FullReadCompletedAt: completedAt, Events: merged})
 				}
 				result := monitorFetchResult{index: index, kind: item.kind, err: err}
 				if item.kind == monitorFetchUsage {

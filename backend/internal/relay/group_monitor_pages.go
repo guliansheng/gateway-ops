@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // The fixed-cutoff errors endpoint can use a small lookahead, consumed and
@@ -59,7 +60,7 @@ func newMonitorIntervalPages(ctx context.Context, service *Service, baseURL, key
 }
 
 func (p *monitorIntervalPages) start(pageNumber int) {
-	if pageNumber > monitorWindowMaxPages || p.ctx.Err() != nil {
+	if pageNumber > monitorWindowPageLimit(p.ctx) || p.ctx.Err() != nil {
 		return
 	}
 	if _, exists := p.pending[pageNumber]; exists {
@@ -128,13 +129,23 @@ func (p *monitorIntervalPages) close() {
 	p.workers.Wait()
 }
 
-func (p *monitorIntervalPages) load(ctx context.Context, endpoint string) (monitorIntervalPage, error) {
-	var result monitorIntervalPage
+func (p *monitorIntervalPages) load(ctx context.Context, endpoint string) (result monitorIntervalPage, resultErr error) {
+	budget := monitorBudgetFor(ctx)
+	var conversionStarted time.Time
+	defer func() {
+		if !conversionStarted.IsZero() {
+			budget.addActive(conversionStarted)
+		}
+		if resultErr == nil {
+			resultErr = budget.check()
+		}
+	}()
 	if p.kind == monitorFetchUsage {
 		var page monitorRemotePage[monitorRemoteUsage]
 		if err := p.service.getMonitorPage(ctx, endpoint, p.key, &page); err != nil {
 			return result, err
 		}
+		conversionStarted = time.Now()
 		result.resumed = page.resumed
 		result.total, result.pages, result.pageNumber, result.pageSize = page.Total, page.Pages, page.Page, page.PageSize
 		result.rows = make([]monitorWindowRow, 0, len(page.Items.values))
@@ -151,6 +162,7 @@ func (p *monitorIntervalPages) load(ctx context.Context, endpoint string) (monit
 		if err := p.service.getMonitorPage(ctx, endpoint, p.key, &page); err != nil {
 			return result, err
 		}
+		conversionStarted = time.Now()
 		result.resumed = page.resumed
 		result.total, result.pages, result.pageNumber, result.pageSize = int(page.Total), page.Pages, page.Page, page.PageSize
 		result.rows = make([]monitorWindowRow, 0, len(page.Items.values))

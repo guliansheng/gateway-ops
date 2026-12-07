@@ -229,6 +229,8 @@ func TestPublicMonitorRefreshGenerationCapacityAndStop(t *testing.T) {
 	service := NewService(nil, cipher)
 	t.Cleanup(service.StopMonitorBackgroundWork)
 	arrived := make(chan struct{}, 12)
+	exitCtx, allowExit := context.WithCancel(context.Background())
+	defer allowExit()
 	var active, peak atomic.Int32
 	service.client = &http.Client{Transport: snapshotTestTransport(func(request *http.Request) (*http.Response, error) {
 		count := active.Add(1)
@@ -237,6 +239,9 @@ func TestPublicMonitorRefreshGenerationCapacityAndStop(t *testing.T) {
 		}
 		arrived <- struct{}{}
 		<-request.Context().Done()
+		// Invalidation now cancels obsolete work. Hold its cleanup deliberately
+		// to prove that cancellation alone does not release the refresh slot.
+		<-exitCtx.Done()
 		return nil, request.Context().Err()
 	})}
 	config, _ := monitorWindowConfigFor("90m")
@@ -257,6 +262,12 @@ func TestPublicMonitorRefreshGenerationCapacityAndStop(t *testing.T) {
 	}
 	stopped := make(chan struct{})
 	go func() { service.StopMonitorBackgroundWork(); close(stopped) }()
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned before canceled paging exited")
+	case <-time.After(20 * time.Millisecond):
+	}
+	allowExit()
 	awaitSnapshotSignal(t, stopped)
 	if active.Load() != 0 || peak.Load() > 4 {
 		t.Fatalf("HTTP active=%d peak=%d", active.Load(), peak.Load())

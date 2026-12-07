@@ -31,6 +31,7 @@ type publicMonitorRefresh struct {
 	revision    uint64
 	scope       string
 	nextAttempt time.Time
+	cancel      context.CancelFunc
 }
 
 type publicMonitorInputs struct {
@@ -692,11 +693,13 @@ func (s *Service) queuePublicMonitorRefresh(inputs publicMonitorInputs, config m
 			}
 		}
 	}
-	refresh := &publicMonitorRefresh{running: true, revision: revision, scope: inputs.scope}
+	background, cancel := context.WithCancel(background)
+	refresh := &publicMonitorRefresh{running: true, revision: revision, scope: inputs.scope, cancel: cancel}
 	s.publicMonitorRefreshes[cacheKey] = refresh
 	s.publicMonitorMu.Unlock()
 	go func() {
 		defer done()
+		defer cancel()
 		view, err := s.loadPublicGroupMonitor(background, stationID, config, revision, &inputs, true)
 		retry := publicMonitorRefreshRetry
 		if err == nil {

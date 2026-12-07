@@ -167,6 +167,68 @@ test("mixed group replacement advances only the completed group while retaining 
   assert.deepEqual(summaryShape(monitorSummary(selected, "90m")), { ...twoGroupHistoricalSummary, updatedAt: original.updated_at })
 })
 
+for (const hasPreviousSummary of [false, true]) {
+  test(`a newer API summary survives older retained groups ${hasPreviousSummary ? "with" : "without"} a previous complete summary`, () => {
+    const original = twoGroupView()
+    if (hasPreviousSummary) {
+      original.last_complete_summary = lastCompleteSummary(original)
+    } else {
+      original.summary_complete = false
+      original.groups[1] = { ...original.groups[1], data_complete: false, cache_sample_status: "incomplete" }
+    }
+    const originalBefore = structuredClone(original)
+    const completed = twoGroupView(10)
+    for (const group of completed.groups) {
+      group.success_count = 80
+      group.failure_count = 20
+      group.buckets[0].success_count = 80
+      group.buckets[0].failure_count = 20
+      group.buckets[0].availability = 0.8
+      group.cache_rate = 0.875
+      group.cache_rate_read_tokens = 350
+    }
+    const apiSummary = lastCompleteSummary(completed)
+    const next = twoGroupView(20)
+    next.summary_complete = false
+    next.groups = next.groups.map((group) => ({ ...group, data_complete: false, cache_sample_status: "incomplete" }))
+    next.last_complete_summary = apiSummary
+    assert.equal(validMonitorSummary(next, apiSummary), true)
+
+    let selected = selectMonitorView(original, next)
+    for (const followup of [null, { ...next, last_complete_summary: undefined }, { ...next, updated_at: "0001-01-01T00:00:00Z", last_complete_summary: undefined }]) {
+      if (followup) selected = selectMonitorView(selected, followup)
+      assert.equal(selected.updated_at, original.updated_at, "retained view time is not rewritten to make a summary appear valid")
+      assert.deepEqual(measuredGroup(selected.groups[0]), measuredGroup(original.groups[0]))
+      assert.equal(selected.groups[0].stale, true)
+      assert.equal(selected.summary_complete, false)
+      assert.deepEqual(selected.last_complete_summary, apiSummary)
+      assert.equal(validMonitorSummary(selected, selected.last_complete_summary), true)
+      assertSummary(selected, { ...twoGroupHistoricalSummary, updatedAt: completed.updated_at, availability: 0.8, cacheRate: 0.875 })
+    }
+    assert.deepEqual(original, originalBefore, "history selection does not mutate prior group data or summary")
+    assert.deepEqual(next.last_complete_summary, apiSummary, "the API summary keeps its actual completion time and metrics")
+  })
+}
+
+test("independent summary times remain bounded by the present and exact summary scope", () => {
+  const view = { ...twoGroupView(), summary_complete: false }
+  const summary = lastCompleteSummary(twoGroupView(10))
+  assert.equal(validMonitorSummary(view, summary), true, "an independent complete frame may be newer than retained group history")
+  const variants = [
+    { ...summary, updated_at: "0001-01-01T00:00:00Z" },
+    { ...summary, updated_at: new Date(Date.now() + 60000).toISOString() },
+    { ...summary, station_id: 2 },
+    { ...summary, range: "24h" },
+    { ...summary, configuration_key: "different-private-scope" },
+    { ...summary, group_ids: [101, 999] },
+    { ...summary, group_ids: [101, 101] },
+  ]
+  for (const invalid of variants) {
+    assert.equal(validMonitorSummary(view, invalid), false)
+    assertSummary({ ...view, last_complete_summary: invalid }, unknownSummary)
+  }
+})
+
 test("failed-request history survives cold replies without changing original group metrics or time", () => {
   const original = { ...freshView(), stale: true, refreshing: false }
   original.groups = original.groups.map((group) => ({ ...group, stale: true }))

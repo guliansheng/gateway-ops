@@ -35,11 +35,12 @@ var (
 // reuse so delayed logs older than the overlap are periodically re-read too.
 // Nothing is persisted, and a cold process never claims cached coverage.
 type monitorWindowSnapshot struct {
-	Start      time.Time
-	End        time.Time
-	FullReadAt time.Time
-	Events     []monitorEvent
-	bytes      int
+	Start               time.Time
+	End                 time.Time
+	FullReadAt          time.Time
+	FullReadCompletedAt time.Time // Scheduling only; never extends covered End.
+	Events              []monitorEvent
+	bytes               int
 }
 
 func monitorWindowCacheKey(baseURL, key string, groupID int64, kind monitorFetchKind, rangeKey string) string {
@@ -62,7 +63,11 @@ func (s *Service) cachedMonitorWindow(key string, since, now time.Time) (monitor
 		delete(s.monitorWindows, key)
 		return monitorWindowSnapshot{}, false
 	}
-	if cached.Start.After(since) || cached.FullReadAt.IsZero() || now.Sub(cached.FullReadAt) >= monitorWindowFullRefresh {
+	fullReadClock := cached.FullReadAt
+	if cached.FullReadCompletedAt.After(fullReadClock) {
+		fullReadClock = cached.FullReadCompletedAt
+	}
+	if cached.Start.After(since) || fullReadClock.IsZero() || now.Sub(fullReadClock) >= monitorWindowFullRefresh {
 		// A mandatory full read cannot reuse this coverage, but a failed refresh
 		// may still display its known rows as incomplete. Do not discard them
 		// or move either watermark before a complete replacement succeeds.
@@ -72,11 +77,15 @@ func (s *Service) cachedMonitorWindow(key string, since, now time.Time) (monitor
 	return cached, true
 }
 
+func monitorEventBytes(event monitorEvent) int {
+	// Account for struct/pointer storage as well as variable-length strings.
+	return 256 + len(event.model) + len(event.requestID) + len(event.clientRequestID) + len(event.failureReason)
+}
+
 func (s *Service) storeMonitorWindow(key string, snapshot monitorWindowSnapshot) {
 	bytes := 0
 	for _, event := range snapshot.Events {
-		// Account for struct/pointer storage as well as variable-length strings.
-		bytes += 256 + len(event.model) + len(event.requestID) + len(event.clientRequestID) + len(event.failureReason)
+		bytes += monitorEventBytes(event)
 	}
 	if bytes > monitorWindowCacheBytes || len(snapshot.Events) > monitorWindowCacheEvents {
 		return // Correctness does not depend on retaining a very large interval.
@@ -175,9 +184,7 @@ func mergeMonitorWindowEvents(previous, fresh []monitorEvent, since, now, replac
 func (s *Service) getMonitorPage(ctx context.Context, endpoint, key string, out any) error {
 	quotaRetried := false
 	for attempt := 0; ; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, monitorPageTimeout)
-		err := s.getMonitorPageData(attemptCtx, endpoint, key, out)
-		cancel()
+		err := s.getMonitorPageData(ctx, endpoint, key, out)
 		if err == nil {
 			return nil
 		}
@@ -210,16 +217,35 @@ func (s *Service) getMonitorPage(ctx context.Context, endpoint, key string, out 
 	}
 }
 
-// Keep concurrent ranges, groups and retries inside the same upstream request
-// budget. The deadline includes waiting for a slot, so canceled queued work
-// never starts another request after a collection has ended.
+// Admission uses the whole collection deadline. The per-page HTTP timeout
+// starts only after the shared fair queue grants a slot; financial traffic must
+// not turn normal queueing into repeated 8s transport failures.
 func (s *Service) getMonitorPageData(ctx context.Context, endpoint, key string, out any) error {
-	release, err := s.acquireAdminRead(ctx, endpoint, key)
+	release, err := s.acquireMonitorPage(ctx, endpoint, key)
 	if err != nil {
 		return err
 	}
 	defer release()
-	return s.readMonitorPage(ctx, endpoint, key, out)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	budget := monitorBudgetFor(ctx)
+	if err := budget.check(); err != nil {
+		return err
+	}
+	pageCtx, cancel := context.WithTimeout(ctx, min(monitorPageTimeout, budget.remaining()))
+	defer cancel()
+	started := time.Now()
+	err = s.readMonitorPage(pageCtx, endpoint, key, out)
+	if budget != nil {
+		elapsed := time.Since(started)
+		budget.activeNS.Add(int64(elapsed))
+		budget.httpNS.Add(int64(elapsed))
+	}
+	if budgetErr := budget.check(); budgetErr != nil {
+		return budgetErr
+	}
+	return err
 }
 
 func retryableMonitorError(err error) bool {
@@ -261,7 +287,7 @@ func monitorCollectionIssue(err error) string {
 	switch {
 	case errors.Is(err, errMonitorCollecting):
 		return "collecting"
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled), errors.Is(err, errMonitorActiveBudget), errors.Is(err, errMonitorAdmissionTimeout):
 		return "timeout"
 	case errors.Is(err, errMonitorPaginationLimit):
 		return "pagination_limit"

@@ -18,6 +18,15 @@ const monitorBucketCount = 18
 const monitorWindowPageSize = 1000
 const monitorWindowErrorPageSize = 500
 const monitorWindowMaxPages = 100
+const monitorBackgroundMaxPages = 200
+
+func monitorWindowPageLimit(ctx context.Context) int {
+	if monitorIsBackgroundCollection(ctx) {
+		return monitorBackgroundMaxPages
+	}
+	return monitorWindowMaxPages
+}
+
 const minCacheSampleRequests = 50
 const minCachePromptTokens = 10_000_000
 const recentCacheSampleRequests = 20
@@ -140,17 +149,58 @@ func (s *Service) fetchMonitorWindowForConfig(ctx context.Context, baseURL, key 
 		events = mergeMonitorWindowEvents(previous.Events, events, since, now, fetchSince, err == nil)
 	}
 	if err == nil {
-		fullReadAt := now
+		fullReadAt, completedAt := now, time.Time{}
 		if reusable {
-			fullReadAt = previous.FullReadAt
+			fullReadAt, completedAt = previous.FullReadAt, previous.FullReadCompletedAt
+		} else if monitorIsBackgroundCollection(ctx) {
+			completedAt = time.Now()
 		}
-		s.storeMonitorWindow(cacheKey, monitorWindowSnapshot{Start: since, End: now, FullReadAt: fullReadAt, Events: events})
+		s.storeMonitorWindow(cacheKey, monitorWindowSnapshot{Start: since, End: now, FullReadAt: fullReadAt, FullReadCompletedAt: completedAt, Events: events})
 	}
 	return events, err
 }
 
-func (s *Service) fetchMonitorInterval(ctx context.Context, baseURL, key string, groupID int64, kind monitorFetchKind, since, now time.Time) ([]monitorEvent, error) {
-	events := []monitorEvent{}
+func (s *Service) fetchMonitorInterval(ctx context.Context, baseURL, key string, groupID int64, kind monitorFetchKind, since, now time.Time) (events []monitorEvent, resultErr error) {
+	ctx, scanBudget := newMonitorScanBudget(ctx)
+	events = []monitorEvent{}
+	started := time.Now()
+	pageNumber, fetched, eventBytes := 0, 0, 0
+	var previousTimestamp time.Time
+	var validationStarted time.Time
+	defer func() {
+		if !validationStarted.IsZero() {
+			scanBudget.addActive(validationStarted)
+		}
+		if resultErr == nil {
+			resultErr = ctx.Err()
+			if resultErr == nil {
+				resultErr = scanBudget.check()
+			}
+		}
+		// One bounded summary per shared scan: never log request URLs, API keys,
+		// upstream payloads, event identities or raw error strings.
+		if groupID == monitorAllGroups && s.adminReadLogger != nil {
+			source := monitorSourceKey(baseURL, key)
+			if len(source) > 12 {
+				source = source[:12]
+			}
+			logKind, issue := "usage", "none"
+			if kind == monitorFetchErrors {
+				logKind = "request_errors"
+			}
+			if resultErr != nil {
+				issue = monitorCollectionIssue(resultErr)
+			}
+			s.adminReadLogger.Info("relay monitor shared scan finished", "source_ref", source,
+				"kind", logKind, "background", monitorIsBackgroundCollection(ctx),
+				"pages", pageNumber, "rows", fetched, "events", len(events),
+				"elapsed_ms", time.Since(started).Milliseconds(), "issue", issue,
+				"gate_wait_ms", time.Duration(scanBudget.gateNS.Load()).Milliseconds(),
+				"http_decode_ms", time.Duration(scanBudget.httpNS.Load()).Milliseconds(),
+				"active_ms", time.Duration(scanBudget.activeNS.Load()).Milliseconds(),
+				"window_start", since, "window_end", now, "oldest_row", previousTimestamp)
+		}
+	}()
 	path := "/api/v1/admin/usage"
 	pageSize := monitorWindowPageSize
 	query := url.Values{
@@ -179,17 +229,26 @@ func (s *Service) fetchMonitorInterval(ctx context.Context, baseURL, key string,
 	}
 	query.Set("page_size", strconv.Itoa(pageSize))
 	pages := newMonitorIntervalPages(ctx, s, baseURL, key, path, query, groupID, kind)
-	defer pages.close()
+	defer func() {
+		if !validationStarted.IsZero() {
+			scanBudget.addActive(validationStarted)
+			validationStarted = time.Time{}
+		}
+		pages.close()
+	}()
 	seen := map[string]struct{}{}
 	seenRows := map[string]struct{}{}
 	seenPages := map[[32]byte]struct{}{}
-	fetched := 0
-	var previousTimestamp time.Time
-	for pageNumber := 1; pageNumber <= monitorWindowMaxPages; pageNumber++ {
+	for nextPage := 1; nextPage <= monitorWindowPageLimit(ctx); nextPage++ {
+		if err := scanBudget.check(); err != nil {
+			return events, err
+		}
+		pageNumber = nextPage
 		page, err := pages.next(pageNumber)
 		if err != nil {
 			return events, err
 		}
+		validationStarted = time.Now()
 		count, total, declaredPages, actualPage, actualPageSize := len(page.rows), page.total, page.pages, page.pageNumber, page.pageSize
 		if total < 0 || declaredPages < 0 || actualPage < 0 || actualPageSize < 0 ||
 			(actualPage > 0 && actualPage != pageNumber) || (declaredPages > 0 && pageNumber > declaredPages) ||
@@ -264,6 +323,10 @@ func (s *Service) fetchMonitorInterval(ctx context.Context, baseURL, key string,
 				}
 				seen[id] = struct{}{}
 			}
+			eventBytes += monitorEventBytes(event)
+			if len(events) >= monitorWindowCacheEvents || eventBytes > monitorWindowCacheBytes {
+				return events, errMonitorPaginationLimit
+			}
 			events = append(events, event)
 		}
 		if reachedStart {
@@ -291,6 +354,11 @@ func (s *Service) fetchMonitorInterval(ctx context.Context, baseURL, key string,
 			if declaredPages > 0 && total != pageNumber*actualPageSize+1 {
 				lookahead = min(lookahead, declaredPages-pageNumber)
 			}
+		}
+		scanBudget.addActive(validationStarted)
+		validationStarted = time.Time{}
+		if err := scanBudget.check(); err != nil {
+			return events, err
 		}
 		pages.prefetch(pageNumber, lookahead)
 		// Without reliable pagination metadata, a non-empty short page may be

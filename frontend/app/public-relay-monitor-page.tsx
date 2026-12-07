@@ -183,8 +183,9 @@ function monitorCompleteSummary(view: PublicGroupMonitorView, range: MonitorRang
 
 function validMonitorSummary(view: PublicGroupMonitorView, summary: PublicGroupMonitorLastCompleteSummary | null | undefined): summary is PublicGroupMonitorLastCompleteSummary {
   const at = snapshotTime(summary?.updated_at)
-  const viewAt = snapshotTime(view.updated_at)
-  if (!summary || !at || Date.parse(at) > Date.now() || (viewAt && Date.parse(at) > Date.parse(viewAt)) || summary.station_id !== view.station_id || summary.range !== view.range || summary.configuration_key !== view.configuration_key || summary.group_count !== view.groups.length || !Array.isArray(summary.group_ids) || summary.group_ids.length !== view.groups.length || !Number.isInteger(summary.cache_group_count) || summary.cache_group_count < 0 || summary.cache_group_count > summary.group_count) return false
+  // A complete summary is an independent frame. Retaining an older group's
+  // metrics can keep view.updated_at behind the summary's original completion time.
+  if (!summary || !at || Date.parse(at) > Date.now() || summary.station_id !== view.station_id || summary.range !== view.range || summary.configuration_key !== view.configuration_key || summary.group_count !== view.groups.length || !Array.isArray(summary.group_ids) || summary.group_ids.length !== view.groups.length || !Number.isInteger(summary.cache_group_count) || summary.cache_group_count < 0 || summary.cache_group_count > summary.group_count) return false
   const ids = new Set(summary.group_ids)
   if (ids.size !== summary.group_ids.length || view.groups.some((group) => !ids.delete(group.external_id)) || ids.size !== 0) return false
   const counts = summary.summary

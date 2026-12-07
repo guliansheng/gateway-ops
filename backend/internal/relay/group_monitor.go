@@ -17,7 +17,24 @@ const (
 	groupMonitorWorkers  = 6
 	// Leave time for aggregation and JSON projection before the caller's 30s deadline.
 	groupMonitorCollectTimeout = 28 * time.Second
+	// Snapshot readers never wait for upstream I/O. Their bounded background
+	// refresh must survive a full high-volume window and shared read pacing.
+	groupMonitorBackgroundTimeout = 15 * time.Minute
 )
+
+type monitorBackgroundCollectionKey struct{}
+
+func monitorCollectionTimeout(background bool) time.Duration {
+	if background {
+		return groupMonitorBackgroundTimeout
+	}
+	return groupMonitorCollectTimeout
+}
+
+func monitorIsBackgroundCollection(ctx context.Context) bool {
+	background, _ := ctx.Value(monitorBackgroundCollectionKey{}).(bool)
+	return background
+}
 
 // PublicGroupMonitor is deliberately a small, non-sensitive projection of the
 // relay station. It contains no users, accounts, API keys, IPs, or raw errors.
@@ -189,6 +206,21 @@ type monitorFetchResult struct {
 	err    error
 }
 
+// A completed model probe changes presentation, not the source, monitored set or
+// log coverage. Keep a running scan and its generation so frequent scheduled
+// results cannot continually discard the same high-volume history.
+func (s *Service) expirePublicMonitorDisplay(stationID uint) {
+	s.publicMonitorMu.Lock()
+	defer s.publicMonitorMu.Unlock()
+	prefix := fmt.Sprintf("%d:", stationID)
+	for key, entry := range s.publicMonitorCache {
+		if strings.HasPrefix(key, prefix) {
+			entry.ExpiresAt, entry.LastKnownExpiresAt = time.Time{}, time.Time{}
+			s.publicMonitorCache[key] = entry
+		}
+	}
+}
+
 func (s *Service) invalidatePublicMonitor(stationID uint) {
 	s.publicMonitorMu.Lock()
 	defer s.publicMonitorMu.Unlock()
@@ -208,7 +240,14 @@ func (s *Service) invalidatePublicMonitor(stationID uint) {
 		}
 	}
 	for key, refresh := range s.publicMonitorRefreshes {
-		if strings.HasPrefix(key, prefix) && !refresh.running {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if refresh.running {
+			if refresh.cancel != nil {
+				refresh.cancel()
+			}
+		} else {
 			delete(s.publicMonitorRefreshes, key)
 		}
 	}
@@ -228,7 +267,14 @@ func (s *Service) invalidatePublicMonitorLocked(stationID uint) {
 	// Leave running records in place: invalidation must not hide an active
 	// worker from the global concurrency limit. Its revision prevents publish.
 	for key, refresh := range s.publicMonitorRefreshes {
-		if strings.HasPrefix(key, prefix) && !refresh.running {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if refresh.running {
+			if refresh.cancel != nil {
+				refresh.cancel()
+			}
+		} else {
 			delete(s.publicMonitorRefreshes, key)
 		}
 	}
@@ -262,7 +308,11 @@ func (s *Service) loadPublicGroupMonitor(ctx context.Context, stationID uint, co
 	if cached, ok := s.cachedPublicMonitorForLoad(cacheKey, revision, scope, time.Now()); ok && !refresh {
 		return clonePublicGroupMonitor(cached), nil
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	waitTimeout := 30 * time.Second
+	if refresh {
+		waitTimeout = monitorCollectionTimeout(true) + 2*time.Second
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
 	defer cancel()
 	if err := waitCtx.Err(); err != nil {
 		return PublicGroupMonitor{}, err
@@ -277,12 +327,26 @@ func (s *Service) loadPublicGroupMonitor(ctx context.Context, stationID uint, co
 			return nil, context.Canceled
 		}
 		defer done()
-		loadCtx, loadCancel := context.WithTimeout(background, groupMonitorCollectTimeout)
+		loadCtx, loadCancel := context.WithTimeout(background, monitorCollectionTimeout(refresh))
 		defer loadCancel()
+		if refresh {
+			// Only the owned refresh lifetime cancels shared collection. Ordinary
+			// HTTP readers remain independently cancelable without stopping it.
+			stop := context.AfterFunc(waitCtx, loadCancel)
+			defer stop()
+			if waitCtx.Err() != nil {
+				loadCancel()
+			}
+		}
 		return s.buildPublicGroupMonitorRevision(loadCtx, stationID, config, revision, inputs, refresh)
 	})
 	select {
 	case <-waitCtx.Done():
+		if refresh {
+			// Keep the refresh slot occupied until canceled paging/prefetch exits.
+			// The worker is independently wall-bounded even when sharing a flight.
+			<-resultCh
+		}
 		return PublicGroupMonitor{}, waitCtx.Err()
 	case result := <-resultCh:
 		if result.Err != nil {
@@ -301,8 +365,11 @@ func (s *Service) buildPublicGroupMonitor(ctx context.Context, stationID uint, c
 }
 
 func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID uint, config monitorWindowConfig, revision uint64, inputs *publicMonitorInputs, refresh bool) (PublicGroupMonitor, error) {
-	ctx, cancel := context.WithTimeout(ctx, groupMonitorCollectTimeout)
+	ctx, cancel := context.WithTimeout(ctx, monitorCollectionTimeout(refresh))
 	defer cancel()
+	if refresh {
+		ctx = context.WithValue(ctx, monitorBackgroundCollectionKey{}, true)
+	}
 	now := time.Now().UTC()
 	config = monitorWindowConfigAt(now, config)
 	intervalEnd := monitorWindowEnd(now, config)

@@ -339,7 +339,7 @@ func (s *Service) runClaimedGroupDegradation(ctx context.Context, config storage
 	if err := s.stations.CompleteGroupDegradation(saveCtx, config, &result); err != nil {
 		return storage.GroupDegradationResult{}, errors.New("保存降智检测结果失败，请稍后查看记录")
 	}
-	s.invalidatePublicMonitor(config.StationID)
+	s.expirePublicMonitorDisplay(config.StationID)
 	// Attribution and cost come from Sub2API usage after the row exists, so a
 	// slow station never delays or cancels the run.
 	s.startDegradationUsageSync(degradationUsageJob{
