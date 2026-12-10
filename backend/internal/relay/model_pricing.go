@@ -314,12 +314,12 @@ func (s *Service) buildPublicModelPricing(ctx context.Context, stationID uint) (
 	}
 	publicGroups := make([]PublicPricingGroup, 0, len(groups))
 	for _, group := range groups {
-		if name := strings.TrimSpace(group.Name); name != "" {
+		if strings.TrimSpace(group.Name) != "" {
 			collectedAt := groupTimes[group.ID]
 			if collectedAt.IsZero() {
 				collectedAt = previousGroupTimes[group.ID]
 			}
-			publicGroups = append(publicGroups, PublicPricingGroup{ID: group.ID, Name: name, RateMultiplier: group.RateMultiplier, UpdatedAt: collectedAt, Stale: groupStale[group.ID]})
+			publicGroups = append(publicGroups, PublicPricingGroup{ID: group.ID, Name: group.Name, RateMultiplier: group.RateMultiplier, UpdatedAt: collectedAt, Stale: groupStale[group.ID]})
 		}
 	}
 	sort.Slice(items, func(i, j int) bool {
@@ -839,7 +839,22 @@ func pricingGroupNamesForModel(groups []pricingGroupAvailability, model string) 
 			names = append(names, group.group.Name)
 		}
 	}
-	return uniqueStrings(names)
+	return uniquePricingGroupNames(names)
+}
+
+// Group names are public join keys, not model identifiers. Keep their exact
+// spelling so metadata, restored prices and live prices cannot disagree.
+func uniquePricingGroupNames(names []string) []string {
+	seen := make(map[string]bool, len(names))
+	result := make([]string, 0, len(names))
+	for _, name := range names {
+		if strings.TrimSpace(name) == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		result = append(result, name)
+	}
+	return result
 }
 
 func splitGroupImagePricing(groups []pricingGroupAvailability, model string, imageIdentity ...bool) (priced, regular []pricingGroupAvailability) {

@@ -65,6 +65,14 @@ func (s *Service) publicPricingConfigCurrent(ctx context.Context, expected publi
 }
 
 func publicPricingGroupScope(station storage.RelayStation, group storage.RelayGroup, channels []storage.RelayChannel, links []storage.RelayChannelGroup) string {
+	// Local classification does not affect gateway model discovery or pricing.
+	// Keep the old hash shape with an empty classification for compatibility
+	// with snapshots collected before a group received a local model type.
+	group.ModelTypesJSON = ""
+	return publicPricingGroupScopeWithModelTypes(station, group, channels, links)
+}
+
+func publicPricingGroupScopeWithModelTypes(station storage.RelayStation, group storage.RelayGroup, channels []storage.RelayChannel, links []storage.RelayChannelGroup) string {
 	linked := make(map[uint]bool)
 	for _, link := range links {
 		if link.RelayGroupID == group.ID {
@@ -110,6 +118,29 @@ func pricingScopeHash(value any) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// Only the local model classification may differ in this legacy fallback. All
+// station, credential, group visibility, rate and channel pricing fields remain
+// exact; a missing current scope must never restore arbitrary group history.
+func (s *Service) loadCompatiblePublicPricingSnapshot(ctx context.Context, config publicPricingConfig, group storage.RelayGroup, now time.Time) (*storage.RelayPublicPricingSnapshot, error) {
+	scope := config.scopes[group.ID]
+	row, err := s.publicPricingSnapshotStore.LoadPublicPricingSnapshot(ctx, config.station.ID, group.ID, scope, now)
+	if err != nil {
+		return nil, err
+	}
+	legacyScope := publicPricingGroupScopeWithModelTypes(config.station, group, config.channels, config.links)
+	if legacyScope == scope {
+		return row, nil
+	}
+	legacy, err := s.publicPricingSnapshotStore.LoadPublicPricingSnapshot(ctx, config.station.ID, group.ID, legacyScope, now)
+	if err != nil {
+		return nil, err
+	}
+	if legacy != nil && (row == nil || legacy.SnapshotAt.After(row.SnapshotAt)) {
+		return legacy, nil
+	}
+	return row, nil
+}
+
 func (s *Service) publicPricingAvailability(ctx context.Context, config publicPricingConfig) (map[uint]map[string]struct{}, []string, map[uint]time.Time, map[uint]time.Time, map[uint]bool, map[uint]string, map[uint][]PublicModelPricingItem, error) {
 	station, groups := config.station, config.groups
 	available := make(map[uint]map[string]struct{}, len(groups))
@@ -124,7 +155,7 @@ func (s *Service) publicPricingAvailability(ctx context.Context, config publicPr
 		if s.publicPricingSnapshotStore == nil {
 			continue
 		}
-		row, loadErr := s.publicPricingSnapshotStore.LoadPublicPricingSnapshot(ctx, station.ID, group.ID, scope, time.Now().UTC())
+		row, loadErr := s.loadCompatiblePublicPricingSnapshot(ctx, config, group, time.Now().UTC())
 		if loadErr != nil {
 			// A failed local read is not an authoritative missing history. Abort
 			// this refresh before any save/publication so the whole cache survives.
@@ -270,7 +301,7 @@ func groupNamesForIDs(ids []uint, names map[uint]string) []string {
 			result = append(result, name)
 		}
 	}
-	return uniqueStrings(result)
+	return uniquePricingGroupNames(result)
 }
 
 func coalescePricingItems(items []PublicModelPricingItem, groupNames map[uint]string) []PublicModelPricingItem {
@@ -295,6 +326,17 @@ func coalescePricingItems(items []PublicModelPricingItem, groupNames map[uint]st
 		result[index].GroupIDs = ids
 		result[index].Groups = groupNamesForIDs(ids, groupNames)
 	}
+	// Completion order differs between independent group workers. Keep the
+	// public row order stable across refreshes, failures and restart restores.
+	sort.SliceStable(result, func(i, j int) bool {
+		if result[i].Company != result[j].Company {
+			return result[i].Company < result[j].Company
+		}
+		if result[i].Model != result[j].Model {
+			return result[i].Model < result[j].Model
+		}
+		return result[i].ChannelName < result[j].ChannelName
+	})
 	return result
 }
 
@@ -334,7 +376,7 @@ func (s *Service) loadPublicPricingSnapshotView(ctx context.Context, stationID u
 		var groupTime time.Time
 		var groupItems []PublicModelPricingItem
 		if s.publicPricingSnapshotStore != nil {
-			row, loadErr := s.publicPricingSnapshotStore.LoadPublicPricingSnapshot(ctx, stationID, group.ID, config.scopes[group.ID], now)
+			row, loadErr := s.loadCompatiblePublicPricingSnapshot(ctx, config, group, now)
 			if loadErr != nil {
 				return PublicModelPricing{}, fmt.Errorf("restore public pricing history: %w", loadErr)
 			}
