@@ -100,6 +100,7 @@ type Service struct {
 	newAccountDegradationMu        sync.Mutex
 	manualDegradationSlots         [3]sync.Mutex
 	scheduledDegradationSlots      [2]sync.Mutex
+	publicMonitorConfigMu          sync.RWMutex // local config commits exclude captures/saves; never upstream I/O
 	publicMonitorMu                sync.Mutex
 	publicMonitorCache             map[string]publicMonitorCacheEntry
 	publicMonitorSnapshotStore     publicMonitorSnapshotStore
@@ -110,6 +111,7 @@ type Service struct {
 	publicMonitorFlights           singleflight.Group
 	publicMonitorRevisions         map[uint]uint64
 	publicMonitorScopes            map[uint]string
+	publicMonitorSources           map[uint]string // private source hashes, not credentials or input payloads
 	publicMonitorVisited           map[string]time.Time
 	publicMonitorWarmRanges        map[uint]int
 	publicMonitorRefreshes         map[string]*publicMonitorRefresh
@@ -435,6 +437,7 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error)
 	if err != nil {
 		return nil, err
 	}
+	previousMonitorSource := publicMonitorSourceScope(*station)
 	if in.Name != nil {
 		name := strings.TrimSpace(*in.Name)
 		if name == "" {
@@ -502,6 +505,8 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error)
 		station.NewAccountModelTypeMatchMode = mode
 		station.NewAccountModelTypeMatchPattern = pattern
 	}
+	s.publicMonitorConfigMu.Lock()
+	defer s.publicMonitorConfigMu.Unlock()
 	s.accountFinancialMu.Lock()
 	err = s.stations.Update(station)
 	s.accountFinancialMu.Unlock()
@@ -517,7 +522,9 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error)
 		s.invalidatePublicPricingDependencies(id)
 	}
 	s.invalidatePublicModelPricing(id)
-	s.invalidatePublicMonitor(id)
+	if previousMonitorSource != publicMonitorSourceScope(*station) {
+		s.invalidatePublicMonitor(id)
+	}
 	return station, nil
 }
 
@@ -534,6 +541,8 @@ func (s *Service) Delete(id uint) error {
 	defer unlock()
 	s.publicPricingConfigMu.Lock()
 	defer s.publicPricingConfigMu.Unlock()
+	s.publicMonitorConfigMu.Lock()
+	defer s.publicMonitorConfigMu.Unlock()
 	s.accountFinancialMu.Lock()
 	err = s.stations.Delete(id)
 	s.accountFinancialMu.Unlock()
@@ -543,7 +552,11 @@ func (s *Service) Delete(id uint) error {
 	s.advanceStationSourceRevision(id)
 	delete(s.publicPricingSyncInputs, id)
 	s.invalidatePublicModelPricing(id)
-	s.invalidatePublicMonitor(id)
+	s.publicMonitorMu.Lock()
+	s.invalidatePublicMonitorLocked(id)
+	delete(s.publicMonitorScopes, id)
+	delete(s.publicMonitorSources, id)
+	s.publicMonitorMu.Unlock()
 	return nil
 }
 
@@ -921,7 +934,6 @@ func (s *Service) DeleteGroup(ctx context.Context, stationID uint, externalID in
 	if err := s.SyncSnapshot(ctx, stationID); err != nil {
 		return fmt.Errorf("分组已从中转站删除，但刷新本地快照失败: %w", err)
 	}
-	s.invalidatePublicMonitor(stationID)
 	return nil
 }
 
@@ -950,7 +962,6 @@ func (s *Service) DeleteAllGroups(ctx context.Context, stationID uint) (int, err
 	if err := s.SyncSnapshot(ctx, stationID); err != nil {
 		return deleted, fmt.Errorf("分组已删除，但刷新本地快照失败: %w", err)
 	}
-	s.invalidatePublicMonitor(stationID)
 	return deleted, nil
 }
 
@@ -990,6 +1001,8 @@ func (s *Service) UpdateGroup(ctx context.Context, stationID uint, externalID in
 	// public snapshot GETs or a collector's configuration capture.
 	s.publicPricingConfigMu.Lock()
 	defer s.publicPricingConfigMu.Unlock()
+	s.publicMonitorConfigMu.Lock()
+	defer s.publicMonitorConfigMu.Unlock()
 	group.SyncedAt = time.Now().UTC()
 	oldModelType, newModelType, syncAccountModelType := modelTypeSyncPair(previousModelTypesJSON, group.ModelTypesJSON)
 	if syncAccountModelType {
@@ -999,7 +1012,10 @@ func (s *Service) UpdateGroup(ctx context.Context, stationID uint, externalID in
 	} else if err := s.stations.UpdateGroup(group); err != nil {
 		return nil, err
 	}
-	s.invalidatePublicMonitor(stationID)
+	// Observe the committed inputs, not an earlier object's enabled flag. Another
+	// update may have committed while the upstream PUT was in flight (A -> B -> A).
+	// Unchanged/display-only inputs retain the revision, retry and running work.
+	s.observePublicMonitorConfiguration(ctx, stationID)
 	if config, loadErr := s.loadPublicPricingConfig(ctx, stationID); loadErr == nil {
 		s.observePublicPricingDependencies(config)
 	} else {
@@ -1033,11 +1049,7 @@ func (s *Service) UpdateGroupSortOrders(ctx context.Context, stationID uint, upd
 	if err := s.put(ctx, station.BaseURL+"/api/v1/admin/groups/sort-order", apiKey, map[string]any{"updates": updates}); err != nil {
 		return fmt.Errorf("更新中转站分组排序失败: %w", err)
 	}
-	if err := s.stations.UpdateGroupSortOrders(stationID, local); err != nil {
-		return err
-	}
-	s.invalidatePublicMonitor(stationID)
-	return nil
+	return s.stations.UpdateGroupSortOrders(stationID, local)
 }
 
 func validateGroupSortOrderUpdates(groups []storage.RelayGroup, updates []GroupSortOrderUpdate) (map[int64]int, error) {
@@ -4378,7 +4390,7 @@ func (s *Service) TestGroup(ctx context.Context, stationID uint, groupID int64, 
 			break
 		}
 	}
-	s.invalidatePublicMonitor(stationID)
+	s.expirePublicMonitorDisplay(stationID)
 	return result, nil
 }
 
@@ -4889,6 +4901,7 @@ func (s *Service) syncSnapshotLocked(ctx context.Context, stationID uint) error 
 	// The configuration and its invalidation become one local commit relative
 	// to pricing collectors, while all upstream requests stay outside this lock.
 	s.publicPricingConfigMu.Lock()
+	s.publicMonitorConfigMu.Lock()
 	var financialSources []string
 	if s.accountFinancialStore != nil {
 		financialSources = []string{accountFinancialSourceKey(station.BaseURL)}
@@ -4897,10 +4910,22 @@ func (s *Service) syncSnapshotLocked(ctx context.Context, stationID uint) error 
 	err = s.stations.ReplaceSnapshot(station.ID, localGroups, localChannels, links, localAccounts, accountLinks, station.NewAccountModelTypeMatchMode, station.NewAccountModelTypeMatchPattern, now, financialSources...)
 	s.accountFinancialMu.Unlock()
 	if err != nil {
+		s.publicMonitorConfigMu.Unlock()
 		s.publicPricingConfigMu.Unlock()
 		_ = s.stations.SetSyncError(station.ID, err.Error())
 		return err
 	}
+	monitorGroups := make([]storage.RelayGroup, 0, len(localGroups))
+	for _, group := range localGroups {
+		if group.MonitorEnabled {
+			monitorGroups = append(monitorGroups, group)
+		}
+	}
+	monitorInputs := publicMonitorInputs{station: *station, groups: monitorGroups, scope: publicMonitorScope(*station, monitorGroups)}
+	s.publicMonitorMu.Lock()
+	s.observePublicMonitorInputsLocked(monitorInputs)
+	s.publicMonitorMu.Unlock()
+	s.publicMonitorConfigMu.Unlock()
 	s.invalidatePublicPricingAfterSync(ctx, station.ID, groups, accounts)
 	s.publicPricingConfigMu.Unlock()
 	if err := s.ReconcileManualChannelLinks(); err != nil {

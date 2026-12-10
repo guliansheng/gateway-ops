@@ -126,10 +126,31 @@ func TestPublicMonitorBackgroundCompletesMoreThanOneHundredSharedUsagePages(t *t
 	if collected != total {
 		t.Fatalf("bucket total=%d, want %d", collected, total)
 	}
-	service.persistPublicMonitorSnapshot(context.Background(), inputs, config, 0, view)
 	_, writes, _ := store.observations()
-	if len(writes) != 1 || !writes[0].SnapshotAt.Equal(view.UpdatedAt) {
-		t.Fatalf("complete background frame was not persistable with its original cutoff: writes=%d", len(writes))
+	if len(writes) != groupCount {
+		t.Fatalf("completed peers did not persist before the station frame: writes=%d, want %d", len(writes), groupCount)
+	}
+	seen := make(map[int64]bool, groupCount)
+	for _, write := range writes {
+		var payload persistedPublicMonitorGroup
+		if err := json.Unmarshal([]byte(write.SnapshotJSON), &payload); err != nil {
+			t.Fatal(err)
+		}
+		id := payload.Group.ExternalID
+		if id < 1 || id > groupCount || seen[id] {
+			t.Fatalf("unexpected or duplicate completed peer: %d", id)
+		}
+		persistenceAssertGroupWrite(t, write, inputs, config.key, id, view.UpdatedAt)
+		seen[id] = true
+	}
+	service.persistPublicMonitorSnapshot(context.Background(), inputs, config, 0, view)
+	_, writes, _ = store.observations()
+	if len(writes) != groupCount+1 || writes[groupCount].ScopeHash != inputs.scope || !writes[groupCount].SnapshotAt.Equal(view.UpdatedAt) {
+		t.Fatalf("complete background frame was not persisted after its peers with the original cutoff: writes=%d", len(writes))
+	}
+	stored, ok := store.storedSnapshot(inputs.station.ID, config.key, inputs.scope)
+	if !ok || stored.SnapshotJSON != writes[groupCount].SnapshotJSON || !stored.SnapshotAt.Equal(view.UpdatedAt) {
+		t.Fatal("group writes displaced the exact-set complete station frame")
 	}
 }
 
@@ -193,22 +214,49 @@ func TestPublicMonitorBackgroundScopedFallbackPublishesSuccessfulPeers(t *testin
 			t.Fatalf("successful peer %d was discarded with failed group", group.ExternalID)
 		}
 	}
-	service.persistPublicMonitorGroups(context.Background(), inputs, config, 0, view)
-	_, writes, _ := store.observations()
-	if len(writes) != groupCount-1 {
-		t.Fatalf("persisted peers=%d, want %d", len(writes), groupCount-1)
+	_, progressWrites, _ := store.observations()
+	if len(progressWrites) != groupCount-1 {
+		t.Fatalf("completed peers were not saved during collection: writes=%d, want %d", len(progressWrites), groupCount-1)
 	}
 	seen := make(map[int64]bool)
-	for _, write := range writes {
+	for _, write := range progressWrites {
 		var persisted persistedPublicMonitorGroup
 		if err := json.Unmarshal([]byte(write.SnapshotJSON), &persisted); err != nil {
 			t.Fatal(err)
 		}
 		id := persisted.Group.ExternalID
-		if id == 1 || seen[id] || !persisted.Group.DataComplete || !write.SnapshotAt.Equal(view.UpdatedAt) || write.ScopeHash != publicMonitorGroupScope(inputs.scope, id) {
-			t.Fatalf("invalid independent complete projection: group=%d scope=%s", id, write.ScopeHash)
+		if id <= 1 || id > groupCount || seen[id] {
+			t.Fatalf("invalid or duplicate completed peer: %d", id)
 		}
+		persistenceAssertGroupWrite(t, write, inputs, config.key, id, view.UpdatedAt)
 		seen[id] = true
+	}
+	service.persistPublicMonitorGroups(context.Background(), inputs, config, 0, view)
+	_, writes, _ := store.observations()
+	if len(writes) != 2*(groupCount-1) {
+		t.Fatalf("tail save lost or duplicated peers beyond its single pass: writes=%d", len(writes))
+	}
+	tail := make(map[int64]bool)
+	for _, write := range writes[len(progressWrites):] {
+		var persisted persistedPublicMonitorGroup
+		if err := json.Unmarshal([]byte(write.SnapshotJSON), &persisted); err != nil {
+			t.Fatal(err)
+		}
+		id := persisted.Group.ExternalID
+		if !seen[id] || tail[id] {
+			t.Fatalf("tail saved an uncompleted or duplicate peer: %d", id)
+		}
+		persistenceAssertGroupWrite(t, write, inputs, config.key, id, view.UpdatedAt)
+		tail[id] = true
+	}
+	for _, progress := range progressWrites {
+		stored, ok := store.storedSnapshot(inputs.station.ID, config.key, progress.ScopeHash)
+		if !ok || stored.SnapshotJSON != progress.SnapshotJSON || !stored.SnapshotAt.Equal(progress.SnapshotAt) {
+			t.Fatal("same-timestamp tail write changed a peer's original completed projection")
+		}
+	}
+	if _, ok := store.storedSnapshot(inputs.station.ID, config.key, inputs.scope); ok {
+		t.Fatal("independent completed peers manufactured a persisted station summary")
 	}
 }
 

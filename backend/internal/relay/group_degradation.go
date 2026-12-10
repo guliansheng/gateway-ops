@@ -52,7 +52,7 @@ func (s *Service) UpdateGroupDegradation(ctx context.Context, stationID uint, gr
 	if err := s.stations.SaveGroupDegradationConfig(ctx, stationID, groupID, config); err != nil {
 		return storage.GroupDegradationView{}, err
 	}
-	s.invalidatePublicMonitor(stationID)
+	s.expirePublicMonitorDisplay(stationID)
 	return s.GroupDegradation(ctx, stationID, groupID, false)
 }
 
@@ -75,7 +75,7 @@ func (s *Service) ClearGroupDegradationHistory(ctx context.Context, stationID ui
 	}
 	view, err := s.stations.GroupDegradationView(ctx, stationID, groupID, false)
 	if err == nil {
-		s.invalidatePublicMonitor(stationID)
+		s.expirePublicMonitorDisplay(stationID)
 	}
 	return view, err
 }
@@ -88,7 +88,7 @@ func (s *Service) DeleteGroupDegradationResult(ctx context.Context, stationID ui
 	}
 	view, err := s.stations.GroupDegradationView(ctx, stationID, groupID, false)
 	if err == nil {
-		s.invalidatePublicMonitor(stationID)
+		s.expirePublicMonitorDisplay(stationID)
 	}
 	return view, err
 }
@@ -101,7 +101,7 @@ func (s *Service) UpdateGroupDegradationResult(ctx context.Context, stationID ui
 	}
 	view, err := s.stations.GroupDegradationView(ctx, stationID, groupID, false)
 	if err == nil {
-		s.invalidatePublicMonitor(stationID)
+		s.expirePublicMonitorDisplay(stationID)
 	}
 	return view, err
 }
@@ -117,7 +117,7 @@ func (s *Service) ImportGroupDegradationResult(ctx context.Context, stationID ui
 	}
 	view, err := s.stations.GroupDegradationView(ctx, stationID, groupID, false)
 	if err == nil {
-		s.invalidatePublicMonitor(stationID)
+		s.expirePublicMonitorDisplay(stationID)
 	}
 	return view, created, err
 }
@@ -149,7 +149,7 @@ func (s *Service) ReviewGroupDegradation(ctx context.Context, stationID uint, gr
 	}
 	view, err := s.stations.GroupDegradationView(ctx, stationID, groupID, false)
 	if err == nil {
-		s.invalidatePublicMonitor(stationID)
+		s.expirePublicMonitorDisplay(stationID)
 	}
 	return view, err
 }

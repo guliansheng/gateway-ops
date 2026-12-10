@@ -372,7 +372,6 @@ func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID
 	}
 	now := time.Now().UTC()
 	config = monitorWindowConfigAt(now, config)
-	intervalEnd := monitorWindowEnd(now, config)
 	cacheKey := fmt.Sprintf("%d:%s", stationID, config.key)
 	scope := ""
 	if inputs != nil {
@@ -419,16 +418,19 @@ func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID
 	if err != nil {
 		return PublicGroupMonitor{}, fmt.Errorf("decrypt admin API key: %w", err)
 	}
+	if refresh {
+		progressInputs := publicMonitorInputs{station: *station, scope: scope, groups: make([]storage.RelayGroup, 0, len(monitored))}
+		for _, index := range monitored {
+			progressInputs.groups = append(progressInputs.groups, groups[index])
+		}
+		ctx = context.WithValue(ctx, monitorProgressKey{}, s.monitorProgress(ctx, progressInputs, config, revision, now))
+	}
 
 	results := make(chan monitorFetchResult, len(monitored)*2)
 	jobs := make(chan struct {
 		index int
 		kind  monitorFetchKind
 	}, len(monitored)*2)
-	batchResults, batchDone := s.fetchMonitorStationDeltas(ctx, station.BaseURL, apiKey, groups, monitored, now, config)
-	for _, result := range batchResults {
-		results <- result
-	}
 	workerCount := groupMonitorWorkers
 	if workerCount > len(monitored)*2 {
 		workerCount = len(monitored) * 2
@@ -446,17 +448,41 @@ func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID
 					result.errors = result.usage
 					result.usage = nil
 				}
+				publishMonitorProgress(ctx, result)
 				results <- result
 			}
 		}()
 	}
+	// Start the bounded scoped pool before shared scans. A cold subset and a
+	// failed shared kind can progress immediately while another kind is slow.
+	// Every [group, kind] job is scheduled at most once, with the same fixed cutoff
+	// and parent budget; all paths still share the six upstream HTTP slots.
+	var scheduleMu sync.Mutex
+	scheduled := make([][2]bool, len(monitored))
+	schedule := monitorGroupScheduleFunc(func(index int, kind monitorFetchKind) {
+		scheduleMu.Lock()
+		if scheduled[index][kind] {
+			scheduleMu.Unlock()
+			return
+		}
+		scheduled[index][kind] = true
+		scheduleMu.Unlock()
+		jobs <- struct {
+			index int
+			kind  monitorFetchKind
+		}{index: index, kind: kind}
+	})
+	ctx = context.WithValue(ctx, monitorGroupScheduleKey{}, schedule)
+	batchResults, _ := s.fetchMonitorStationDeltas(ctx, station.BaseURL, apiKey, groups, monitored, now, config)
+	batchDone := make([][2]bool, len(monitored))
+	for _, result := range batchResults {
+		batchDone[result.index][result.kind] = true
+		results <- result
+	}
 	for index := range monitored {
 		for _, kind := range []monitorFetchKind{monitorFetchUsage, monitorFetchErrors} {
-			if !batchDone[kind] {
-				jobs <- struct {
-					index int
-					kind  monitorFetchKind
-				}{index: index, kind: kind}
+			if !batchDone[index][kind] {
+				schedule(index, kind)
 			}
 		}
 	}
@@ -464,40 +490,12 @@ func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID
 	workers.Wait()
 	close(results)
 
-	perGroup := make([]struct {
-		usage, errors []monitorEvent
-		usageOK       bool
-		errorsOK      bool
-		issue         string
-	}, len(monitored))
+	perGroup := make([]monitorGroupFetchState, len(monitored))
 	for result := range results {
-		if result.err != nil {
-			perGroup[result.index].issue = mergeMonitorCollectionIssue(perGroup[result.index].issue, monitorCollectionIssue(result.err))
-		}
-		if result.kind == monitorFetchUsage {
-			perGroup[result.index].usageOK = result.err == nil
-			perGroup[result.index].usage = result.usage
-		} else {
-			perGroup[result.index].errorsOK = result.err == nil
-			perGroup[result.index].errors = result.errors
-		}
+		perGroup[result.index].accept(result)
 	}
 	for index, groupIndex := range monitored {
-		group := groups[groupIndex]
-		complete := perGroup[index].usageOK && perGroup[index].errorsOK
-		failures := filterRecoveredMonitorFailures(perGroup[index].usage, perGroup[index].errors)
-		events := append(append(make([]monitorEvent, 0, len(perGroup[index].usage)+len(failures)), perGroup[index].usage...), failures...)
-		item := buildPublicGroupMonitorGroupFromEvents(group, events, complete, intervalEnd)
-		item.collectedAt = now
-		item.CollectionIssue = perGroup[index].issue
-		var cacheSummary cacheRateSummary
-		item.Buckets, item.CacheRate, item.FirstTokenMS, cacheSummary = buildMonitorBucketsFromEvents(events, complete, perGroup[index].usageOK, now, config)
-		item.CacheSampleCount = cacheSummary.SampleCount
-		item.CachePromptTokens = cacheSummary.PromptTokens
-		item.CacheReadTokens = cacheSummary.ReadTokens
-		item.CacheRatePromptTokens = cacheSummary.RatePromptTokens
-		item.CacheRateReadTokens = cacheSummary.RateReadTokens
-		item.CacheSampleStatus = cacheSampleStatus(item.CacheSampleCount, item.CachePromptTokens, perGroup[index].usageOK)
+		item := monitorGroupFromFetch(groups[groupIndex], perGroup[index], now, config)
 		view.Groups = append(view.Groups, item)
 		switch item.Status {
 		case "available":

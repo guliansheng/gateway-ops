@@ -10,9 +10,9 @@ import (
 	"github.com/guliansheng/gateway-ops/internal/storage"
 )
 
-// Per-group rows use the existing public projection table with a disjoint scope.
-// Including the full monitor-set scope prevents a group from another source,
-// credential or monitored set being silently borrowed after reconfiguration.
+// Legacy per-group rows included the entire monitor set. New rows isolate the
+// source/credential and this group only, so unrelated opt-in changes cannot erase
+// its completed history. Whole-station summaries still require the exact set.
 func publicMonitorGroupScope(scope string, id int64) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("public-monitor-group-v1:%s:%d", scope, id)))
 	return fmt.Sprintf("%x", sum)
@@ -27,6 +27,8 @@ type persistedPublicMonitorGroup struct {
 }
 
 func (s *Service) persistPublicMonitorGroups(ctx context.Context, inputs publicMonitorInputs, config monitorWindowConfig, revision uint64, view PublicGroupMonitor) {
+	s.publicMonitorConfigMu.RLock()
+	defer s.publicMonitorConfigMu.RUnlock()
 	store := s.publicMonitorSnapshotStore
 	if store == nil || view.UpdatedAt.IsZero() {
 		return
@@ -51,13 +53,14 @@ func (s *Service) persistPublicMonitorGroups(ctx context.Context, inputs publicM
 		if collectedAt.IsZero() {
 			collectedAt = view.UpdatedAt
 		}
-		payload := persistedPublicMonitorGroup{inputs.station.ID, config.key, publicMonitorConfigurationKey(inputs.scope), collectedAt, group}
+		scope := publicMonitorGroupScope(publicMonitorSourceScope(inputs.station), group.ExternalID)
+		payload := persistedPublicMonitorGroup{inputs.station.ID, config.key, publicMonitorConfigurationKey(scope), collectedAt, group}
 		encoded, err := json.Marshal(payload)
 		if err != nil || len(encoded) > storage.MaxRelayPublicMonitorSnapshotBytes {
 			continue
 		}
 		_ = store.SavePublicMonitorSnapshot(writeCtx, storage.RelayPublicMonitorSnapshot{
-			RelayStationID: inputs.station.ID, RangeKey: config.key, ScopeHash: publicMonitorGroupScope(inputs.scope, group.ExternalID),
+			RelayStationID: inputs.station.ID, RangeKey: config.key, ScopeHash: scope,
 			SnapshotVersion: 1, SnapshotAt: collectedAt.UTC(), SnapshotJSON: string(encoded),
 		})
 	}
@@ -68,8 +71,15 @@ func (s *Service) restorePublicMonitorGroups(ctx context.Context, inputs publicM
 	view := coldPublicMonitor(inputs, config)
 	found := false
 	for i, configured := range inputs.groups {
-		scope := publicMonitorGroupScope(inputs.scope, configured.ExternalID)
+		scope := publicMonitorGroupScope(publicMonitorSourceScope(inputs.station), configured.ExternalID)
+		configurationKey := publicMonitorConfigurationKey(scope)
 		row, err := s.publicMonitorSnapshotStore.LoadPublicMonitorSnapshot(ctx, inputs.station.ID, config.key, scope, time.Now().UTC())
+		if err == nil && row == nil {
+			// One exact-set compatibility lookup; never widen an old row's identity.
+			scope = publicMonitorGroupScope(inputs.scope, configured.ExternalID)
+			configurationKey = publicMonitorConfigurationKey(inputs.scope)
+			row, err = s.publicMonitorSnapshotStore.LoadPublicMonitorSnapshot(ctx, inputs.station.ID, config.key, scope, time.Now().UTC())
+		}
 		if err != nil || row == nil {
 			continue
 		}
@@ -79,7 +89,7 @@ func (s *Service) restorePublicMonitorGroups(ctx context.Context, inputs publicM
 			continue
 		}
 		group := payload.Group
-		if payload.StationID != inputs.station.ID || payload.Range != config.key || payload.ConfigurationKey != publicMonitorConfigurationKey(inputs.scope) || payload.CollectedAt.IsZero() || payload.CollectedAt.After(now) || !monitorSnapshotTimesMatch(payload.CollectedAt, row.SnapshotAt) || group.ExternalID != configured.ExternalID || !group.DataComplete || group.Stale || group.UpdatedAt.IsZero() || group.UpdatedAt.After(payload.CollectedAt) || !monitorGroupBucketsComplete(group) {
+		if payload.StationID != inputs.station.ID || payload.Range != config.key || payload.ConfigurationKey != configurationKey || payload.CollectedAt.IsZero() || payload.CollectedAt.After(now) || !monitorSnapshotTimesMatch(payload.CollectedAt, row.SnapshotAt) || group.ExternalID != configured.ExternalID || !group.DataComplete || group.Stale || group.UpdatedAt.IsZero() || group.UpdatedAt.After(payload.CollectedAt) || !monitorGroupBucketsComplete(group) {
 			continue
 		}
 		group.Stale, group.collectedAt = true, payload.CollectedAt

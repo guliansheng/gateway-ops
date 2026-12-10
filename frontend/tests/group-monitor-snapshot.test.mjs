@@ -323,6 +323,61 @@ test("station, range, private source or credential scope and monitored group-set
   assertSummary(coldNewSource, unknownSummary)
 })
 
+for (const [configuration, groupIDs] of [["AC", [101, 103]], ["ABC", [101, 102, 103]]]) {
+  test(`changed ${configuration} configuration displays API-validated group history without borrowing the old AB summary`, () => {
+    const original = withLastCompleteSummary(twoGroupView())
+    const originalBefore = structuredClone(original)
+    const coldGroup = { ...partialView(10).groups[0], external_id: 103, name: "新增丙组", updated_at: "0001-01-01T00:00:00Z", buckets: [] }
+    const next = {
+      ...partialView(10), configuration_key: `scope-${configuration}`, updated_at: original.updated_at, stale: true,
+      groups: groupIDs.map((id) => id === 103 ? coldGroup : { ...structuredClone(original.groups.find((group) => group.external_id === id)), name: id === 101 ? "更新甲组" : "保留乙组", stale: true }),
+      summary: { total: groupIDs.length, available: 0, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: groupIDs.length },
+    }
+    const nextBefore = structuredClone(next)
+    assert.equal(sameMonitorConfiguration(original, next), false)
+    assert.equal(validMonitorSummary(next, original.last_complete_summary), false, "the former AB aggregate does not belong to the new configuration")
+    let selected = selectMonitorView(original, next)
+    assert.strictEqual(selected, next, "history is supplied by the API, not borrowed across configuration keys by the browser")
+    assert.deepEqual(selected.groups.map((group) => group.external_id), groupIDs)
+    for (const group of selected.groups.filter((group) => group.external_id !== 103)) {
+      const old = original.groups.find((item) => item.external_id === group.external_id)
+      assert.deepEqual(measuredGroup(group), measuredGroup(old), "unaffected groups keep their actual measurements and completion time")
+      assert.equal(group.stale, true)
+    }
+    assert.strictEqual(selected.groups.find((group) => group.external_id === 103), coldGroup)
+    assert.equal(coldGroup.data_complete, false)
+    assert.equal(coldGroup.cache_sample_status, "incomplete")
+    assert.equal(snapshotTime(coldGroup.updated_at), undefined)
+    if (configuration === "AC") assert.equal(selected.groups.some((group) => group.external_id === 102), false, "removed B cannot be resurrected from client history")
+    assert.equal(selected.summary_complete, false)
+    assert.equal(selected.last_complete_summary, undefined)
+    assertSummary(selected, unknownSummary)
+
+    const independentlyCompleted = {
+      ...next, updated_at: freshView(20).updated_at,
+      groups: next.groups.map((group) => group.external_id === 103 ? { ...freshView(20).groups[0], external_id: 103, name: group.name } : group),
+    }
+    selected = selectMonitorView(selected, independentlyCompleted)
+    assert.ok(selected.groups.every((group) => group.data_complete))
+    assert.notEqual(selected.groups[0].updated_at, selected.groups.at(-1).updated_at)
+    assert.equal(selected.summary_complete, false)
+    assert.equal(selected.last_complete_summary, undefined)
+    assert.equal(monitorCompleteSummary(selected, "90m"), null)
+    assertSummary(selected, unknownSummary)
+
+    const completed = {
+      ...independentlyCompleted, updated_at: freshView(30).updated_at, stale: false, refreshing: false, summary_complete: true,
+      groups: groupIDs.map((id) => ({ ...freshView(30).groups[0], external_id: id, name: next.groups.find((group) => group.external_id === id).name })),
+    }
+    selected = selectMonitorView(selected, completed)
+    assert.strictEqual(selected, completed, "a complete new frame replaces the mixed per-group histories")
+    assertSummary(selected, { ...currentSummary, updatedAt: completed.updated_at, completeGroupCount: groupIDs.length, cacheGroupCount: groupIDs.length })
+    assert.deepEqual(monitorCompleteSummary(selected, "90m").group_ids, groupIDs)
+    assert.deepEqual(original, originalBefore)
+    assert.deepEqual(next, nextBefore)
+  })
+}
+
 test("authoritative empty monitored sets clear prior cards and produce an empty coherent summary", () => {
   const empty = { ...freshView(1), groups: [], configuration_key: "empty-scope" }
   assert.strictEqual(selectMonitorView(freshView(), empty), empty)

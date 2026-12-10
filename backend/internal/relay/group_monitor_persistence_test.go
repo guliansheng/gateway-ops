@@ -30,6 +30,7 @@ type persistenceLoadCall struct {
 type publicMonitorDurableFixture struct {
 	mu        sync.Mutex
 	row       *storage.RelayPublicMonitorSnapshot
+	rows      map[string]storage.RelayPublicMonitorSnapshot
 	loads     []persistenceLoadCall
 	writes    []storage.RelayPublicMonitorSnapshot
 	prunes    []time.Time
@@ -50,9 +51,19 @@ func (store *publicMonitorDurableFixture) LoadPublicMonitorSnapshot(ctx context.
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	if store.rows != nil {
+		row, ok := store.rows[publicMonitorSnapshotCacheKey(stationID, rangeKey, scope)]
+		if !ok {
+			return nil, nil
+		}
+		copy := row
+		return &copy, nil
+	}
 	if store.row == nil {
 		return nil, nil
 	}
+	// The initial row deliberately bypasses key filtering so decode tests can
+	// return corrupt/mis-scoped data and verify the service rejects it itself.
 	row := *store.row
 	return &row, nil
 }
@@ -71,11 +82,31 @@ func (store *publicMonitorDurableFixture) SavePublicMonitorSnapshot(ctx context.
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	if store.rows == nil {
+		store.rows = make(map[string]storage.RelayPublicMonitorSnapshot)
+		if store.row != nil {
+			current := *store.row
+			store.rows[publicMonitorSnapshotCacheKey(current.RelayStationID, current.RangeKey, current.ScopeHash)] = current
+		}
+	}
+	key := publicMonitorSnapshotCacheKey(row.RelayStationID, row.RangeKey, row.ScopeHash)
+	if current, ok := store.rows[key]; !ok || row.SnapshotAt.After(current.SnapshotAt) {
+		store.rows[key] = row
+	}
+	// Preserve the legacy single-row observation for tests that save only one
+	// scope; scoped rows above model production's strictly newer upserts.
 	if store.row == nil || row.SnapshotAt.After(store.row.SnapshotAt) {
 		copy := row
 		store.row = &copy
 	}
 	return nil
+}
+
+func (store *publicMonitorDurableFixture) storedSnapshot(stationID uint, rangeKey, scope string) (storage.RelayPublicMonitorSnapshot, bool) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	row, ok := store.rows[publicMonitorSnapshotCacheKey(stationID, rangeKey, scope)]
+	return row, ok
 }
 
 func (store *publicMonitorDurableFixture) PrunePublicMonitorSnapshots(ctx context.Context, now time.Time) error {
@@ -160,23 +191,48 @@ func persistenceAssertHistorical(t *testing.T, got, original PublicGroupMonitor)
 	}
 }
 
-func persistenceAssertLoads(t *testing.T, loads []persistenceLoadCall, inputs publicMonitorInputs, rangeKey string, rounds int) {
+func persistenceAssertLoads(t *testing.T, loads []persistenceLoadCall, inputs publicMonitorInputs, rangeKey string, rounds int, legacyMissFallback ...bool) {
 	t.Helper()
-	// A restoration tries its exact coherent frame, then one independently
-	// scoped row for each configured group. This fixture has no candidate reader.
-	perRound := 1 + len(inputs.groups)
-	if len(loads) != rounds*perRound {
-		t.Fatalf("restore reads=%d, want %d exact/per-group reads", len(loads), rounds*perRound)
+	// Try the exact station frame, then each group's source/credential scope.
+	// Only a missing new row permits one exact-set compatibility lookup. Invalid
+	// non-nil rows must not widen identity or trigger another legacy read.
+	scopes := []string{inputs.scope}
+	for _, group := range inputs.groups {
+		scopes = append(scopes, publicMonitorGroupScope(publicMonitorSourceScope(inputs.station), group.ExternalID))
+		if len(legacyMissFallback) > 0 && legacyMissFallback[0] {
+			scopes = append(scopes, publicMonitorGroupScope(inputs.scope, group.ExternalID))
+		}
+	}
+	if len(loads) != rounds*len(scopes) {
+		t.Fatalf("restore reads=%d, want %d bounded exact/source-group/legacy reads", len(loads), rounds*len(scopes))
 	}
 	for index, call := range loads {
-		wantScope := inputs.scope
-		if group := index % perRound; group != 0 {
-			wantScope = publicMonitorGroupScope(inputs.scope, inputs.groups[group-1].ExternalID)
-		}
+		wantScope := scopes[index%len(scopes)]
 		if call.stationID != inputs.station.ID || call.rangeKey != rangeKey || call.scope != wantScope || call.now.IsZero() || call.deadline.IsZero() || !call.deadline.After(call.now) || call.deadline.Sub(call.now) > time.Second+10*time.Millisecond {
 			t.Fatalf("restore lookup %d is not independently scoped and bounded: %+v want scope=%s", index, call, wantScope)
 		}
 	}
+}
+
+func persistenceAssertGroupWrite(t *testing.T, row storage.RelayPublicMonitorSnapshot, inputs publicMonitorInputs, rangeKey string, id int64, collectedAt time.Time) persistedPublicMonitorGroup {
+	t.Helper()
+	scope := publicMonitorGroupScope(publicMonitorSourceScope(inputs.station), id)
+	var payload persistedPublicMonitorGroup
+	if err := json.Unmarshal([]byte(row.SnapshotJSON), &payload); err != nil {
+		t.Fatal(err)
+	}
+	group := payload.Group
+	if row.RelayStationID != inputs.station.ID || row.RangeKey != rangeKey || row.ScopeHash != scope || row.SnapshotVersion != 1 || !row.SnapshotAt.Equal(collectedAt) ||
+		payload.StationID != inputs.station.ID || payload.Range != rangeKey || payload.ConfigurationKey != publicMonitorConfigurationKey(scope) || !payload.CollectedAt.Equal(collectedAt) ||
+		group.ExternalID != id || !group.Enabled || !group.DataComplete || group.Stale || group.UpdatedAt.IsZero() || group.UpdatedAt.After(collectedAt) || !monitorGroupBucketsComplete(group) {
+		t.Fatalf("invalid completed source-scoped group projection: row=%+v payload=%+v", row, payload)
+	}
+	for _, private := range []string{"fake-admin-key", inputs.station.APIKeyCipher, inputs.station.BaseURL, inputs.scope, "private-upstream-error-fixture"} {
+		if strings.Contains(row.SnapshotJSON, private) {
+			t.Fatalf("durable group projection contains private fixture field %q", private)
+		}
+	}
+	return payload
 }
 
 func persistenceAssertPublic(t *testing.T, view PublicGroupMonitor, inputs publicMonitorInputs) {
@@ -636,7 +692,7 @@ func TestPublicMonitorPersistenceRestoreMissesAreBoundedAndReadOnly(t *testing.T
 					t.Fatalf("database error should stop scoped restore reads: %+v", loads)
 				}
 			} else {
-				persistenceAssertLoads(t, loads, inputs, config.key, 1)
+				persistenceAssertLoads(t, loads, inputs, config.key, 1, kind == "missing")
 			}
 			if len(writes) != 0 || len(prunes) != 0 || len(service.publicMonitorCache) != 0 {
 				t.Fatalf("miss mutated state: loads=%d writes=%d prunes=%d", len(loads), len(writes), len(prunes))
@@ -692,10 +748,15 @@ func TestPublicMonitorPersistenceSavesOnlyAcceptedCompleteExactScope(t *testing.
 		t.Fatalf("saved view lost complete metrics or kept transient state: %+v", saved)
 	}
 	persistenceAssertPublic(t, saved, inputs)
+	view.StationName = "same-timestamp presentation change"
 	service.persistPublicMonitorSnapshot(context.Background(), inputs, config, 0, view)
 	_, writes, prunes = store.observations()
 	if len(writes) != 2 || len(prunes) != 1 {
 		t.Fatal("successful writes did not throttle hourly pruning")
+	}
+	stored, ok := store.storedSnapshot(inputs.station.ID, config.key, inputs.scope)
+	if !ok || stored.SnapshotJSON != row.SnapshotJSON || !stored.SnapshotAt.Equal(row.SnapshotAt) {
+		t.Fatal("same-timestamp write changed the original durable projection")
 	}
 }
 
@@ -800,7 +861,15 @@ func TestPublicMonitorPersistenceSuccessfulBackgroundRefreshSavesNewComplete(t *
 	row := persistenceSnapshot(t, inputs, original)
 	saved, release := make(chan struct{}, 1), make(chan struct{})
 	var once sync.Once
-	store := &publicMonitorDurableFixture{row: &row, saveHook: func(context.Context, storage.RelayPublicMonitorSnapshot) error { saved <- struct{}{}; return nil }}
+	store := &publicMonitorDurableFixture{row: &row, saveHook: func(_ context.Context, snapshot storage.RelayPublicMonitorSnapshot) error {
+		if snapshot.ScopeHash == inputs.scope && snapshot.SnapshotAt.After(original.UpdatedAt) {
+			select {
+			case saved <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	}}
 	repo, _ := newDegradationRunSQL(t, snapshotInputSteps(inputs)...)
 	service := NewService(repo, cipher)
 	service.publicMonitorSnapshotStore = store
@@ -823,14 +892,29 @@ func TestPublicMonitorPersistenceSuccessfulBackgroundRefreshSavesNewComplete(t *
 	awaitSnapshotSignal(t, saved)
 	awaitSnapshotRefreshFinished(t, service, fmt.Sprintf("1:90m:0:%s", inputs.scope))
 	_, writes, _ := store.observations()
-	if len(writes) != 1 || !writes[0].SnapshotAt.After(original.UpdatedAt) {
-		t.Fatal("background completed refresh did not advance durable collection")
+	if len(writes) != 3 || writes[1].ScopeHash != inputs.scope || !writes[1].SnapshotAt.After(original.UpdatedAt) {
+		t.Fatalf("background refresh did not save peer/complete frame/tail in order: writes=%+v", writes)
 	}
 	var fresh PublicGroupMonitor
-	if err := json.Unmarshal([]byte(writes[0].SnapshotJSON), &fresh); err != nil {
+	if err := json.Unmarshal([]byte(writes[1].SnapshotJSON), &fresh); err != nil {
 		t.Fatal(err)
 	}
-	if !publicMonitorComplete(fresh) || fresh.Stale || fresh.Refreshing || fresh.Groups[0].SuccessCount != 0 {
+	if !publicMonitorComplete(fresh) || fresh.Stale || fresh.Refreshing || fresh.Groups[0].SuccessCount != 0 || !fresh.UpdatedAt.Equal(writes[1].SnapshotAt) {
 		t.Fatalf("background persisted a partial/transient projection: %+v", fresh)
+	}
+	persistenceAssertPublic(t, fresh, inputs)
+	id := inputs.groups[0].ExternalID
+	first := persistenceAssertGroupWrite(t, writes[0], inputs, "90m", id, fresh.UpdatedAt)
+	tail := persistenceAssertGroupWrite(t, writes[2], inputs, "90m", id, fresh.UpdatedAt)
+	if !first.Group.UpdatedAt.Equal(fresh.Groups[0].UpdatedAt) || !tail.Group.UpdatedAt.Equal(first.Group.UpdatedAt) || first.Group.SuccessCount != 0 || tail.Group.SuccessCount != 0 {
+		t.Fatal("early/tail peer projections changed the actual completed frame or metrics")
+	}
+	storedWhole, ok := store.storedSnapshot(inputs.station.ID, "90m", inputs.scope)
+	if !ok || storedWhole.SnapshotJSON != writes[1].SnapshotJSON || !storedWhole.SnapshotAt.Equal(fresh.UpdatedAt) {
+		t.Fatal("source-scoped peer writes displaced the complete exact-set frame")
+	}
+	storedGroup, ok := store.storedSnapshot(inputs.station.ID, "90m", writes[0].ScopeHash)
+	if !ok || storedGroup.SnapshotJSON != writes[0].SnapshotJSON || !storedGroup.SnapshotAt.Equal(fresh.UpdatedAt) {
+		t.Fatal("same-timestamp tail write replaced the original completed peer")
 	}
 }

@@ -90,8 +90,14 @@ func TestPublicMonitorGroupHistoryRestoresOldMixedSnapshotsAndIsolatesScope(t *t
 	changedSet := inputs
 	changedSet.groups = append([]storage.RelayGroup(nil), inputs.groups[:2]...)
 	changedSet.scope = publicMonitorScope(changedSet.station, changedSet.groups)
-	if _, found := service.restorePublicMonitorGroups(context.Background(), changedSet, config); found {
-		t.Fatal("history crossed monitored group-set scope")
+	remaining, found := service.restorePublicMonitorGroups(context.Background(), changedSet, config)
+	if !found || len(remaining.Groups) != 2 || remaining.SummaryComplete || remaining.LastCompleteSummary != nil || remaining.ConfigurationKey == restored.ConfigurationKey {
+		t.Fatalf("same-source remaining groups lost owned history or borrowed a summary: %+v found=%v", remaining, found)
+	}
+	for i, group := range remaining.Groups {
+		if !group.Stale || !group.DataComplete || group.SuccessCount != 10+i || !group.collectedAt.Equal(captured.Add(time.Duration(i)*time.Minute)) {
+			t.Fatalf("set change rewrote group history: %+v", group)
+		}
 	}
 }
 

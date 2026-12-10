@@ -124,6 +124,9 @@ func (s *Service) restorePublicMonitorSnapshot(ctx context.Context, inputs publi
 		if err == nil && !ok {
 			view, ok = s.restoreLegacyPublicMonitorSnapshot(loadCtx, inputs, config)
 		}
+		if err == nil && !ok {
+			view, ok = s.restoreReconfiguredPublicMonitorSnapshot(loadCtx, inputs, config)
+		}
 		if err == nil {
 			if groups, found := s.restorePublicMonitorGroups(loadCtx, inputs, config); found {
 				if !ok {
@@ -323,6 +326,8 @@ func (s *Service) monitorRevision(stationID uint) uint64 {
 // hit. It prevents deleted/disabled groups or a changed source from remaining
 // visible during the longer last-known retention period.
 func (s *Service) monitorInputs(ctx context.Context, stationID uint) (publicMonitorInputs, uint64, error) {
+	s.publicMonitorConfigMu.RLock()
+	defer s.publicMonitorConfigMu.RUnlock()
 	before := s.monitorRevision(stationID)
 	station, groups, err := s.stations.MonitorInputs(ctx, stationID)
 	if err != nil {
@@ -334,13 +339,7 @@ func (s *Service) monitorInputs(ctx context.Context, stationID uint) (publicMoni
 	if s.publicMonitorRevisions[stationID] != before {
 		return publicMonitorInputs{}, 0, errMonitorConfigurationChanged
 	}
-	if previous, exists := s.publicMonitorScopes[stationID]; exists && previous != inputs.scope {
-		s.invalidatePublicMonitorLocked(stationID)
-	}
-	if s.publicMonitorScopes == nil {
-		s.publicMonitorScopes = make(map[uint]string)
-	}
-	s.publicMonitorScopes[stationID] = inputs.scope
+	s.observePublicMonitorInputsLocked(inputs)
 	return inputs, s.publicMonitorRevisions[stationID], nil
 }
 
@@ -608,6 +607,8 @@ func (s *Service) monitorBootstrapRunning(station storage.RelayStation, groups [
 // Queue at most two public refreshes, share a station/range/generation task, and
 // retain only bounded retry metadata. No unbounded worker or waiting queue exists.
 func (s *Service) persistPublicMonitorSnapshot(ctx context.Context, inputs publicMonitorInputs, config monitorWindowConfig, revision uint64, view PublicGroupMonitor) {
+	s.publicMonitorConfigMu.RLock()
+	defer s.publicMonitorConfigMu.RUnlock()
 	store := s.publicMonitorSnapshotStore
 	if store == nil || !publicMonitorComplete(view) || view.StationID != inputs.station.ID || view.Range != config.key || view.UpdatedAt.IsZero() {
 		return
@@ -706,9 +707,8 @@ func (s *Service) queuePublicMonitorRefresh(inputs publicMonitorInputs, config m
 			if publicMonitorComplete(view) {
 				s.persistPublicMonitorSnapshot(background, inputs, config, revision, view)
 				retry = publicMonitorRefreshAhead
-			} else {
-				s.persistPublicMonitorGroups(background, inputs, config, revision, view)
 			}
+			s.persistPublicMonitorGroups(background, inputs, config, revision, view)
 		}
 		s.publicMonitorMu.Lock()
 		if s.publicMonitorRefreshes[cacheKey] == refresh {

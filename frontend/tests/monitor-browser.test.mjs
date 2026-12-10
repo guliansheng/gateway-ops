@@ -719,6 +719,92 @@ try {
   assert.notEqual(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), newerTimestamp, "changed key is not mistaken for same-config timestamp continuity")
   console.log("PASS: configuration-key-only change prevents prior configuration metrics from leaking into new scope")
 
+  for (const [configuration, groupIDs] of [["AC", [101, 103]], ["ABC", [101, 102, 103]]]) {
+    const historyTimestamp = new Date(Date.parse(baselineTimestamp) - 180000).toISOString()
+    const originalAB = twoGroupMonitorView(1, "90m", { configurationKey: `mock-only-AB-before-${configuration}`, names: [`${configuration}保留甲组`, `${configuration}原乙组`], updatedAt: historyTimestamp })
+    monitorReplies.set("1:90m", originalAB)
+    await refreshAndWait()
+    await statePage.getByRole("heading", { name: `${configuration}原乙组`, exact: true }).waitFor()
+    await expectMetrics(["90.0%", "75.0%", "120ms"])
+    assert.match(await stateSummary.innerText(), /完整分组 2\/2/)
+    assert.match(await stateSummary.innerText(), /可用率 75\.0%/)
+    const groupCard = (id) => statePage.locator(`[data-monitor-group-id="${id}"]`)
+    const originalATitle = await groupCard(101).locator("header > span[title]").getAttribute("title")
+    const coldC = { ...singleMonitorView(1, "90m", `${configuration}新增丙组`, { cold: true }).groups[0], external_id: 103 }
+    const newScope = {
+      ...originalAB, configuration_key: `mock-only-${configuration}-after`, stale: true, refreshing: true, summary_complete: false,
+      groups: groupIDs.map((id) => id === 103 ? coldC : { ...structuredClone(originalAB.groups.find((group) => group.external_id === id)), stale: true }),
+      summary: { total: groupIDs.length, available: 0, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: groupIDs.length },
+    }
+    assert.equal(newScope.last_complete_summary, undefined, "the API does not relabel the former AB summary for a changed group set")
+    monitorReplies.set("1:90m", newScope)
+    await refreshAndWait()
+    await statePage.getByRole("heading", { name: `${configuration}新增丙组`, exact: true }).waitFor()
+    assert.equal(await statePage.locator("article").count(), groupIDs.length)
+    assert.deepEqual(await statePage.locator("[data-monitor-group-id]").evaluateAll((cards) => cards.map((card) => Number(card.dataset.monitorGroupId))), groupIDs)
+    await expectMetrics(["90.0%", "75.0%", "120ms"])
+    await expectMetricLabels(["上次可用率", "上次缓存率", "上次首 Token"])
+    assert.equal(await groupCard(101).getAttribute("data-monitor-group-stale"), "true")
+    assert.equal(await groupCard(101).locator("header > span[title]").getAttribute("title"), originalATitle, "API-validated A keeps its original per-group collection time")
+    assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), historyTimestamp)
+    if (configuration === "AC") {
+      assert.equal(await groupCard(102).count(), 0, "removed B is not restored from the previous client state")
+    } else {
+      assert.equal(await groupCard(102).getAttribute("data-monitor-group-stale"), "true")
+      assert.deepEqual(await groupCard(102).locator("[data-public-monitor-metrics]").evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), ["60.0%", "40.0%", "350ms"])
+    }
+    assert.deepEqual(await groupCard(103).locator("[data-public-monitor-metrics]").evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), ["—", "—", "—"])
+    assert.equal(await groupCard(103).getByText("未知", { exact: true }).count(), 1)
+    assert.notEqual(await groupCard(103).getAttribute("data-monitor-group-stale"), "true", "cold C is not represented as a completed historical sample")
+    const expectChangedScopeUnknownSummary = async () => {
+      const text = await stateSummary.innerText()
+      assert.match(text, new RegExp(`${groupIDs.length} 组 · 汇总 —`))
+      assert.match(text, /可用率 —/)
+      assert.match(text, new RegExp(`缓存率 — · 有效组 —/${groupIDs.length}`))
+      assert.doesNotMatch(text, /上次完整分组|上次可用率|上次缓存率|75\.0%/)
+    }
+    await expectChangedScopeUnknownSummary()
+    await expectNoMonitorStatusUi(statePage)
+    await expectMobile(`${configuration} configuration history`)
+    await statePage.setViewportSize({ width: 1760, height: 1080 })
+
+    const independentlyCompletedAt = new Date(Date.parse(historyTimestamp) + 30000).toISOString()
+    const independentC = { ...singleMonitorView(1, "90m", `${configuration}新增丙组`, { score: 20, cacheRate: 0.2, latency: 450, updatedAt: independentlyCompletedAt }).groups[0], external_id: 103 }
+    const independentlyCompleted = { ...newScope, updated_at: independentlyCompletedAt, groups: newScope.groups.map((group) => group.external_id === 103 ? independentC : group) }
+    assert.ok(independentlyCompleted.groups.every((group) => group.data_complete))
+    monitorReplies.set("1:90m", independentlyCompleted)
+    await refreshAndWait()
+    await statePage.waitForFunction(() => document.querySelector('[data-monitor-group-id="103"] [data-public-monitor-metrics]')?.textContent.includes("20.0%"))
+    assert.deepEqual(await groupCard(103).locator("[data-public-monitor-metrics]").evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), ["20.0%", "20.0%", "450ms"])
+    await expectMetrics(["90.0%", "75.0%", "120ms"])
+    assert.equal(await groupCard(101).locator("header > span[title]").getAttribute("title"), originalATitle)
+    await expectChangedScopeUnknownSummary()
+
+    const completedAt = new Date(Date.parse(historyTimestamp) + 60000).toISOString()
+    const scores = { 101: 80, 102: 40, 103: 100 }
+    const cacheRates = { 101: 0.4, 102: 0.25, 103: 0.8 }
+    const latencies = { 101: 250, 102: 350, 103: 500 }
+    const completed = {
+      ...newScope, updated_at: completedAt, stale: false, refreshing: false, summary_complete: true,
+      groups: groupIDs.map((id) => ({ ...singleMonitorView(1, "90m", newScope.groups.find((group) => group.external_id === id).name, { score: scores[id], cacheRate: cacheRates[id], latency: latencies[id], updatedAt: completedAt }).groups[0], external_id: id })),
+      summary: { total: groupIDs.length, available: groupIDs.length, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: 0 },
+    }
+    monitorReplies.set("1:90m", completed)
+    await refreshAndWait()
+    await expectMetrics(["80.0%", "40.0%", "250ms"])
+    assert.deepEqual(await groupCard(103).locator("[data-public-monitor-metrics]").evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), ["100.0%", "80.0%", "500ms"])
+    const completedSummary = await stateSummary.innerText()
+    assert.match(completedSummary, new RegExp(`完整分组 ${groupIDs.length}/${groupIDs.length}`))
+    assert.ok(completedSummary.includes(`可用率 ${(groupIDs.reduce((sum, id) => sum + scores[id], 0) / groupIDs.length).toFixed(1)}%`))
+    assert.ok(completedSummary.includes(`缓存率 ${(groupIDs.reduce((sum, id) => sum + cacheRates[id], 0) / groupIDs.length * 100).toFixed(1)}%`))
+    assert.doesNotMatch(completedSummary, /汇总 —|上次完整分组|上次可用率|上次缓存率/)
+    assert.equal(await statePage.locator('[data-public-page-header] time[datetime]').getAttribute("datetime"), completedAt)
+    assert.equal(await statePage.locator('[data-monitor-group-stale="true"]').count(), 0)
+    await expectMetricLabels(["可用率", "缓存率", "首 Token"])
+    await expectNoMonitorStatusUi(statePage)
+    console.log(`PASS: AB to ${configuration} accepts API-validated unchanged-group history, keeps cold groups unknown, removes absent groups and waits for a coherent new summary`)
+  }
+
   const authoritativeEmpty = { ...singleMonitorView(1, "90m", "unused", { configurationKey: "station-1-config-c", updatedAt: new Date(Date.parse(newerTimestamp) + 30000).toISOString() }), groups: [], summary: { total: 0, available: 0, degraded: 0, unavailable: 0, idle: 0, disabled: 0, unknown: 0 }, stale: false, refreshing: false }
   monitorReplies.set("1:90m", authoritativeEmpty)
   await clickRefresh()
