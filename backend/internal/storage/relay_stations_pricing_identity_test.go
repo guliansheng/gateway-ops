@@ -51,8 +51,8 @@ func TestReplaceSnapshotPricingIdentityPostgres(t *testing.T) {
 				{RelayStationID: id, ExternalID: 12, Name: "exclusive", Status: "active", IsExclusive: true, RateMultiplier: 2, SyncedAt: at},
 			},
 			[]RelayChannel{
-				{RelayStationID: id, ExternalID: 21, Name: "first", PricingHash: "unchanged-first", PricingJSON: `{"fixture":1}`, SyncedAt: at},
-				{RelayStationID: id, ExternalID: 22, Name: "second", PricingHash: "unchanged-second", PricingJSON: `{"fixture":2}`, SyncedAt: at},
+				{RelayStationID: id, ExternalID: 22, Name: "shared", PricingHash: "unchanged-second", PricingJSON: `{"fixture":2}`, SyncedAt: at},
+				{RelayStationID: id, ExternalID: 21, Name: "shared", PricingHash: "unchanged-first", PricingJSON: `{"fixture":1}`, SyncedAt: at},
 			},
 			[]RelaySnapshotLink{{ChannelExternalID: 21, GroupExternalID: 11}, {ChannelExternalID: 22, GroupExternalID: 12}},
 			[]RelayAccount{
@@ -93,6 +93,9 @@ func TestReplaceSnapshotPricingIdentityPostgres(t *testing.T) {
 		}
 		if len(groups) != 2 || len(channels) != 2 {
 			t.Fatalf("station %d: groups=%d channels=%d", id, len(groups), len(channels))
+		}
+		if channels[0].Name != "shared" || channels[1].Name != "shared" || channels[0].ExternalID != 21 || channels[1].ExternalID != 22 {
+			t.Fatalf("station %d: same-name channels are not ordered by external ID: %+v", id, channels)
 		}
 		groupByExternalID := make(map[int64]RelayGroup, len(groups))
 		channelByExternalID := make(map[int64]RelayChannel, len(channels))

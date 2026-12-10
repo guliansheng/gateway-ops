@@ -202,6 +202,9 @@ func forcePricingSnapshotRefresh(t *testing.T, svc *Service, stationID uint) Pub
 	svc.publicPricingCache[stationID] = cached
 	if refresh := svc.publicPricingRefreshes[stationID]; refresh != nil {
 		refresh.nextAttempt = time.Time{}
+		// This helper explicitly forces a complete fresh collection. Natural
+		// partial retries are tested independently without resetting this bit.
+		refresh.partial = false
 	}
 	svc.publicPricingMu.Unlock()
 	pricingSnapshotGet(t, svc, stationID)

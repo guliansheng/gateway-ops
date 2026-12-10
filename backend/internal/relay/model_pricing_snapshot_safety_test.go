@@ -381,17 +381,29 @@ func TestPublicPricingSnapshotSafetyConfigChangeRejectsBlockedCollection(t *test
 				gate.unblock()
 				awaitPricingSafetyIdle(t, svc, station.ID)
 				_, savesAfter := store.calls(groups[0].ID)
-				if savesAfter != savesBefore || !reflect.DeepEqual(store.durableRows(), rowsBefore) {
-					t.Fatalf("obsolete collection saved prices after %s changed during %s GET: saves=%d->%d before=%#v after=%#v", change, blockedRequest, savesBefore, savesAfter, rowsBefore, store.durableRows())
+				// The unchanged B group may finish and publish independently. No
+				// old or new scope for affected A may be saved by this old round.
+				rowsAfter := store.durableRows()
+				if savesAfter < savesBefore || len(rowsAfter) != len(rowsBefore) {
+					t.Fatalf("obsolete round added a scope after %s changed during %s GET", change, blockedRequest)
+				}
+				for key, row := range rowsAfter {
+					if row.GroupID == groups[0].ID && !reflect.DeepEqual(row, rowsBefore[key]) {
+						t.Fatalf("obsolete collection saved affected A after %s changed during %s GET", change, blockedRequest)
+					}
 				}
 				svc.publicPricingMu.Lock()
 				cached, published := svc.publicPricingCache[station.ID]
 				svc.publicPricingMu.Unlock()
-				if change == "visibility" && published {
-					t.Fatalf("obsolete collection republished the invalidated cache: %#v", cached)
-				}
-				if change == "rate" && (!published || !reflect.DeepEqual(cached.View, first)) {
-					t.Fatalf("obsolete collection replaced the existing memory projection: before=%#v after=%#v", first, cached)
+				if published {
+					for _, item := range cached.View.Items {
+						if item.Model == "pricing-model-a" {
+							t.Fatalf("obsolete A scope remained in current memory projection: %#v", cached.View)
+						}
+					}
+					if !reflect.DeepEqual(pricingSnapshotItem(t, cached.View, "B", "pricing-model-b"), pricingSnapshotItem(t, first, "B", "pricing-model-b")) {
+						t.Fatalf("unaffected B price changed: %#v", cached.View)
+					}
 				}
 
 				// Stop collection before the local read to inspect exactly what

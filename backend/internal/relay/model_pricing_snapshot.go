@@ -363,7 +363,12 @@ func (s *Service) loadPublicPricingSnapshotView(ctx context.Context, stationID u
 	if err != nil {
 		return PublicModelPricing{}, err
 	}
+	return s.loadPublicPricingViewFromConfig(ctx, config)
+}
+
+func (s *Service) loadPublicPricingViewFromConfig(ctx context.Context, config publicPricingConfig) (PublicModelPricing, error) {
 	station, groups := config.station, config.groups
+	stationID := station.ID
 	items := make([]PublicModelPricingItem, 0)
 	groupNames := make(map[uint]string, len(groups))
 	groupModels := make(map[uint]map[string]struct{}, len(groups))

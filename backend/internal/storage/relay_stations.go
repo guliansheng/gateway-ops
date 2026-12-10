@@ -851,7 +851,7 @@ func (r *RelayStations) ListChannels(stationID uint) ([]RelayChannel, error) {
 
 func (r *RelayStations) ListChannelsContext(ctx context.Context, stationID uint) ([]RelayChannel, error) {
 	var list []RelayChannel
-	err := r.db.WithContext(ctx).Where("relay_station_id = ?", stationID).Order("name ASC").Find(&list).Error
+	err := r.db.WithContext(ctx).Where("relay_station_id = ?", stationID).Order("name ASC").Order("external_id ASC").Find(&list).Error
 	return list, err
 }
 

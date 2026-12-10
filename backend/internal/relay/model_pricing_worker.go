@@ -2,12 +2,18 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
 const (
 	publicPricingRefreshConcurrency = 2
 	publicPricingRetryDelay         = 30 * time.Second
+	// Model discovery and per-model prices share the bounded upstream queue
+	// with inventory, monitoring and financial reads. Large stations need a
+	// background wall-clock budget that includes that queue; individual HTTP
+	// deadlines and the shared rate/concurrency limits remain unchanged.
+	publicPricingRefreshTimeout = 15 * time.Minute
 )
 
 func (s *Service) publicPricingRefreshRunning(stationID uint) bool {
@@ -43,6 +49,9 @@ func (s *Service) queuePublicPricingRefresh(stationID uint) bool {
 	refresh.running = true
 	s.publicPricingActiveRefreshes++
 	revision := s.publicPricingRevisions[stationID]
+	reuseBase := s.publicPricingInvalidated[stationID]
+	incremental := reuseBase || refresh.partial
+	delete(s.publicPricingInvalidated, stationID)
 	s.publicPricingMu.Unlock()
 
 	background, done, ok := s.beginMonitorBackgroundWork()
@@ -56,14 +65,38 @@ func (s *Service) queuePublicPricingRefresh(stationID uint) bool {
 	}
 	go func() {
 		defer done()
-		ctx, cancel := context.WithTimeout(background, 2*time.Minute)
+		ctx, cancel := context.WithTimeout(background, publicPricingRefreshTimeout)
 		defer cancel()
-		view, err := s.buildPublicModelPricing(ctx, stationID)
+		started := time.Now()
+		ctx = context.WithValue(ctx, publicPricingBaseReuseKey{}, reuseBase)
+		view, err := s.buildIncrementalPublicModelPricing(ctx, stationID, incremental)
 		s.publicPricingMu.Lock()
 		defer s.publicPricingMu.Unlock()
 		refresh.running = false
 		s.publicPricingActiveRefreshes--
-		if err != nil || s.publicPricingRevisions[stationID] != revision {
+		changed := s.publicPricingRevisions[stationID] != revision
+		if s.adminReadLogger != nil {
+			outcome := "complete"
+			switch {
+			case changed:
+				outcome = "configuration_changed"
+			case errors.Is(err, context.DeadlineExceeded):
+				outcome = "timeout"
+			case errors.Is(err, context.Canceled):
+				outcome = "canceled"
+			case err != nil:
+				outcome = "failed"
+			case !view.DataComplete:
+				outcome = "partial"
+			}
+			s.adminReadLogger.Info("public model pricing refresh finished", "station_id", stationID,
+				"outcome", outcome, "elapsed_ms", time.Since(started).Milliseconds(),
+				"groups", len(view.PublicGroups), "items", len(view.Items))
+		}
+		refresh.partial = !view.DataComplete || err != nil || changed
+		if err != nil || changed {
+			// Successful groups are already saved and visible. Never overwrite
+			// them with an obsolete round projection at worker completion.
 			refresh.nextAttempt = time.Now().Add(publicPricingRetryDelay)
 			return
 		}
@@ -73,18 +106,16 @@ func (s *Service) queuePublicPricingRefresh(stationID uint) bool {
 			return
 		}
 		view.Refreshing = false
-		view.Stale = !view.DataComplete
+		view = pricingViewMarkPending(view, nil)
+		refresh.partial = !view.DataComplete
 		cache := s.publicPricingCache[stationID]
 		if !cache.View.UpdatedAt.IsZero() && view.UpdatedAt.Before(cache.View.UpdatedAt) {
 			refresh.nextAttempt = time.Now().Add(publicPricingRetryDelay)
 			return
 		}
-		ttl := publicModelPricingTTL
-		if !view.DataComplete {
-			ttl = publicPricingRetryDelay
-		}
-		s.publicPricingCache[stationID] = publicModelPricingCacheEntry{ExpiresAt: time.Now().Add(ttl), View: view, SnapshotLoaded: true}
-		refresh.nextAttempt = time.Now().Add(ttl)
+		expiresAt := publicPricingViewExpiresAt(view, time.Now())
+		s.publicPricingCache[stationID] = publicModelPricingCacheEntry{ExpiresAt: expiresAt, View: view, SnapshotLoaded: true}
+		refresh.nextAttempt = expiresAt
 		if view.DataComplete {
 			refresh.nextAttempt = refresh.nextAttempt.Add(-time.Minute)
 		}

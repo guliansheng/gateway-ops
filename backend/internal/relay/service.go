@@ -130,6 +130,15 @@ type Service struct {
 	monitorBootstraps              map[string]*monitorBootstrap
 	publicPricingMu                sync.Mutex
 	publicPricingConfigMu          sync.Mutex
+	publicPricingSyncInputs        map[uint]string          // protected by publicPricingConfigMu
+	publicPricingDiscoveryInputs   map[uint]map[uint]string // protected by publicPricingConfigMu
+	publicPricingDirectories       map[uint]map[uint]publicPricingDirectory
+	publicPricingCompletedInputs   map[uint]map[uint]string
+	publicPricingDependencies      map[uint]map[uint]publicPricingDependency
+	publicPricingInvalidated       map[uint]bool // protected by publicPricingMu
+	publicPricingBaseMu            sync.Mutex
+	publicPricingBaseCache         map[publicPricingBaseCacheKey]publicPricingBaseCacheEntry
+	publicPricingBaseBytes         int
 	publicPricingCache             map[uint]publicModelPricingCacheEntry
 	publicPricingSnapshotStore     publicPricingSnapshotStore
 	publicPricingRefreshes         map[uint]*publicPricingRefresh
@@ -500,6 +509,13 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error)
 		return nil, err
 	}
 	s.advanceStationSourceRevision(id)
+	// Observe every committed source/credential change, including A -> B -> A,
+	// before an earlier group's result can attempt to publish again.
+	if config, loadErr := s.loadPublicPricingConfig(context.Background(), id); loadErr == nil {
+		s.observePublicPricingDependencies(config)
+	} else {
+		s.invalidatePublicPricingDependencies(id)
+	}
 	s.invalidatePublicModelPricing(id)
 	s.invalidatePublicMonitor(id)
 	return station, nil
@@ -525,6 +541,7 @@ func (s *Service) Delete(id uint) error {
 		return err
 	}
 	s.advanceStationSourceRevision(id)
+	delete(s.publicPricingSyncInputs, id)
 	s.invalidatePublicModelPricing(id)
 	s.invalidatePublicMonitor(id)
 	return nil
@@ -983,6 +1000,11 @@ func (s *Service) UpdateGroup(ctx context.Context, stationID uint, externalID in
 		return nil, err
 	}
 	s.invalidatePublicMonitor(stationID)
+	if config, loadErr := s.loadPublicPricingConfig(ctx, stationID); loadErr == nil {
+		s.observePublicPricingDependencies(config)
+	} else {
+		s.invalidatePublicPricingDependencies(stationID)
+	}
 	s.invalidatePublicModelPricing(stationID)
 	return group, nil
 }
@@ -1176,21 +1198,22 @@ func decodeRemoteEnvelope(body io.Reader, envelope *remoteEnvelope) error {
 }
 
 type remoteGroup struct {
-	ID                   int64    `json:"id"`
-	Name                 string   `json:"name"`
-	Description          string   `json:"description"`
-	Platform             string   `json:"platform"`
-	Status               string   `json:"status"`
-	IsExclusive          bool     `json:"is_exclusive"`
-	RequireOAuthOnly     bool     `json:"require_oauth_only"`
-	SortOrder            int      `json:"sort_order"`
-	RateMultiplier       float64  `json:"rate_multiplier"`
-	AllowImageGeneration bool     `json:"allow_image_generation"`
-	ImageRateIndependent bool     `json:"image_rate_independent"`
-	ImageRateMultiplier  float64  `json:"image_rate_multiplier"`
-	ImagePrice1K         *float64 `json:"image_price_1k"`
-	ImagePrice2K         *float64 `json:"image_price_2k"`
-	ImagePrice4K         *float64 `json:"image_price_4k"`
+	ID                   int64                     `json:"id"`
+	Name                 string                    `json:"name"`
+	Description          string                    `json:"description"`
+	Platform             string                    `json:"platform"`
+	Status               string                    `json:"status"`
+	IsExclusive          bool                      `json:"is_exclusive"`
+	RequireOAuthOnly     bool                      `json:"require_oauth_only"`
+	SortOrder            int                       `json:"sort_order"`
+	RateMultiplier       float64                   `json:"rate_multiplier"`
+	AllowImageGeneration bool                      `json:"allow_image_generation"`
+	ImageRateIndependent bool                      `json:"image_rate_independent"`
+	ImageRateMultiplier  float64                   `json:"image_rate_multiplier"`
+	ImagePrice1K         *float64                  `json:"image_price_1k"`
+	ImagePrice2K         *float64                  `json:"image_price_2k"`
+	ImagePrice4K         *float64                  `json:"image_price_4k"`
+	ModelAllowlist       remoteGroupModelAllowlist `json:"model_allowlist"`
 }
 
 // remoteAccount 是 Sub2API 管理端账户列表的最小稳定字段集。group_ids 由
@@ -4878,7 +4901,7 @@ func (s *Service) syncSnapshotLocked(ctx context.Context, stationID uint) error 
 		_ = s.stations.SetSyncError(station.ID, err.Error())
 		return err
 	}
-	s.invalidatePublicModelPricing(station.ID)
+	s.invalidatePublicPricingAfterSync(ctx, station.ID, groups, accounts)
 	s.publicPricingConfigMu.Unlock()
 	if err := s.ReconcileManualChannelLinks(); err != nil {
 		_ = s.stations.SetSyncError(station.ID, err.Error())

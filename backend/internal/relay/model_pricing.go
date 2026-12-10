@@ -161,6 +161,7 @@ type publicPricingRefresh struct {
 	running     bool
 	scope       string
 	nextAttempt time.Time
+	partial     bool // retry only incomplete groups, without extending successful samples
 }
 
 type publicPricingGroupSnapshot struct {
@@ -234,7 +235,8 @@ func (s *Service) PublicModelPricing(ctx context.Context, stationID uint) (Publi
 	s.queuePublicPricingRefresh(stationID)
 	view := cached.View
 	view.Refreshing = s.publicPricingRefreshRunning(stationID)
-	view.Stale = !view.DataComplete || (!view.UpdatedAt.IsZero() && time.Now().After(view.UpdatedAt.Add(publicModelPricingTTL)))
+	view.DataComplete = view.DataComplete && allPublicPricingGroupsFresh(view.PublicGroups)
+	view.Stale = !view.DataComplete
 	if view.Stale {
 		view.PublicGroups = append([]PublicPricingGroup(nil), view.PublicGroups...)
 		for index := range view.PublicGroups {
@@ -249,6 +251,10 @@ func (s *Service) PublicModelPricing(ctx context.Context, stationID uint) (Publi
 func (s *Service) invalidatePublicModelPricing(stationID uint) {
 	s.publicPricingMu.Lock()
 	delete(s.publicPricingCache, stationID)
+	if s.publicPricingInvalidated == nil {
+		s.publicPricingInvalidated = make(map[uint]bool)
+	}
+	s.publicPricingInvalidated[stationID] = true
 	if s.publicPricingRevisions == nil {
 		s.publicPricingRevisions = make(map[uint]uint64)
 	}
@@ -499,7 +505,7 @@ func (s *Service) buildStationModelPricingFromConfig(ctx context.Context, config
 			}
 		}
 	}
-	defaults, pricingErrors := s.fetchDefaultModelPricingDetailed(ctx, station.BaseURL, apiKey, sortedKeys(lookupGroups), includeImageModes)
+	defaults, pricingErrors := s.pricingRoundDefaults(ctx, station.BaseURL, apiKey, sortedKeys(lookupGroups), includeImageModes)
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
