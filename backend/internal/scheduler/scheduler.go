@@ -92,6 +92,7 @@ type Scheduler struct {
 	relayRateRunning           atomic.Bool
 	relaySnapshotRunning       atomic.Bool
 	dynamicMonitorRunning      atomic.Bool
+	userRiskRunning            atomic.Bool
 	accountDegradationRunning  atomic.Bool
 }
 
@@ -296,9 +297,8 @@ func (s *Scheduler) configureSyncJobs() error {
 		s.relaySnapshotSyncID = 0
 	}
 	if settings.RelaySnapshotConfigured && settings.RelaySnapshotEnabled {
-		// The snapshot job is registered first so short intervals start promptly.
-		// Per-job running flags prevent queued invocations while the shared relay
-		// mutex serializes a snapshot refresh with a rate probe.
+		// Inventory snapshots run independently of billing probes and policy jobs.
+		// The relay service orders each station's publication and mutations.
 		s.relaySnapshotSyncID, err = s.cron.AddFunc(fmt.Sprintf("@every %ds", settings.RelaySnapshotIntervalSeconds), s.runRelaySnapshotSync)
 		if err != nil {
 			return err
@@ -472,7 +472,10 @@ func (s *Scheduler) runRelayRateSync() {
 		return
 	}
 	defer s.relayRateRunning.Store(false)
-	s.relaySyncMu.Lock()
+	if !s.relaySyncMu.TryLock() {
+		s.log.Warn("skip relay rate sync while another policy job is running")
+		return
+	}
 	defer s.relaySyncMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -488,8 +491,6 @@ func (s *Scheduler) runRelaySnapshotSync() {
 		return
 	}
 	defer s.relaySnapshotRunning.Store(false)
-	s.relaySyncMu.Lock()
-	defer s.relaySyncMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -499,7 +500,13 @@ func (s *Scheduler) runRelaySnapshotSync() {
 }
 
 func (s *Scheduler) runUserRiskEvaluation() {
-	s.relaySyncMu.Lock()
+	if !s.userRiskRunning.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.userRiskRunning.Store(false)
+	if !s.relaySyncMu.TryLock() {
+		return
+	}
 	defer s.relaySyncMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -515,8 +522,10 @@ func (s *Scheduler) runDynamicMonitorAutoOpen() {
 		return
 	}
 	defer s.dynamicMonitorRunning.Store(false)
-	// 与快照同步、倍率探测共用一把锁，避免同时改写同一个账号的调度状态。
-	s.relaySyncMu.Lock()
+	// 倍率探测、用户风险和自动重开继续互斥；库存同步由站点 gate 排序。
+	if !s.relaySyncMu.TryLock() {
+		return
+	}
 	defer s.relaySyncMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

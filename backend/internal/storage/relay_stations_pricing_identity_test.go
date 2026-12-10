@@ -174,8 +174,8 @@ func TestReplaceSnapshotPricingIdentityPostgres(t *testing.T) {
 		}
 		wantAccountLinks := make(map[RelayAccountGroup]bool, len(accounts))
 		for _, account := range accounts {
-			if account.ID == accountIDs[account.ExternalID] || account.ModelType != "manual" || !account.UserChargeExcluded {
-				t.Fatalf("sync %d changed existing account replacement/settings behavior: %+v", pass, account)
+			if account.ID != accountIDs[account.ExternalID] || account.ModelType != "manual" || !account.UserChargeExcluded {
+				t.Fatalf("sync %d changed surviving account identity/settings: %+v", pass, account)
 			}
 			accountIDs[account.ExternalID] = account.ID
 			wantAccountLinks[RelayAccountGroup{RelayAccountID: account.ID, RelayGroupID: groups[account.ExternalID-20].ID}] = true

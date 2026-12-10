@@ -524,15 +524,22 @@ func (r *RelayStations) ReplaceSnapshot(
 			newAccountModelType := resolveNewAccountModelTypes(groups, eligibleLinks)
 			for i := range accounts {
 				if old, ok := previousAccountByExternalID[accounts[i].ExternalID]; ok {
+					sameProvider := accounts[i].BaseURL == old.BaseURL && accounts[i].Type == old.Type && accounts[i].Platform == old.Platform
+					if sameProvider {
+						// A surviving provider keeps its identity; A -> B -> A gets
+						// a new ID so A's old background result cannot reach it.
+						accounts[i].ID = old.ID
+						accounts[i].LatencySamplesJSON = old.LatencySamplesJSON
+						accounts[i].CacheHitRate = old.CacheHitRate
+						accounts[i].SuccessRate = old.SuccessRate
+						accounts[i].MetricsObservedAt = old.MetricsObservedAt
+					}
 					accounts[i].ModelType = old.ModelType
 					accounts[i].UserChargeExcluded = old.UserChargeExcluded
-					accounts[i].CacheHitRate = old.CacheHitRate
-					accounts[i].SuccessRate = old.SuccessRate
-					accounts[i].MetricsObservedAt = old.MetricsObservedAt
 					if accounts[i].CreatedAt == nil {
 						accounts[i].CreatedAt = old.CreatedAt
 					}
-					if accounts[i].RateMultiplier == nil && old.RateMultiplier != nil && old.RateSource == "upstream_probe" {
+					if sameProvider && accounts[i].RateMultiplier == nil && old.RateMultiplier != nil && old.RateSource == "upstream_probe" {
 						value := *old.RateMultiplier
 						accounts[i].RateMultiplier = &value
 						accounts[i].RateSource = old.RateSource
@@ -849,8 +856,12 @@ func (r *RelayStations) ListChannelsContext(ctx context.Context, stationID uint)
 }
 
 func (r *RelayStations) ListAccounts(stationID uint) ([]RelayAccount, error) {
+	return r.ListAccountsContext(context.Background(), stationID)
+}
+
+func (r *RelayStations) ListAccountsContext(ctx context.Context, stationID uint) ([]RelayAccount, error) {
 	var list []RelayAccount
-	err := r.db.Where("relay_station_id = ?", stationID).Order("name ASC, external_id ASC").Find(&list).Error
+	err := r.db.WithContext(ctx).Where("relay_station_id = ?", stationID).Order("name ASC, external_id ASC").Find(&list).Error
 	return list, err
 }
 
@@ -1132,7 +1143,11 @@ type RelayAccountRateUpdate struct {
 // UpdateAccountRates changes only probe-derived billing fields so a rate job
 // cannot replace group, scheduling, pricing, or latency snapshot data.
 func (r *RelayStations) UpdateAccountRates(stationID uint, updates []RelayAccountRateUpdate, syncedAt time.Time) error {
-	return r.db.Transaction(func(tx *gorm.DB) error {
+	return r.UpdateAccountRatesContext(context.Background(), stationID, updates, syncedAt)
+}
+
+func (r *RelayStations) UpdateAccountRatesContext(ctx context.Context, stationID uint, updates []RelayAccountRateUpdate, syncedAt time.Time) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, update := range updates {
 			values := map[string]any{"synced_at": syncedAt}
 			if update.RateMultiplier != nil {
@@ -1225,10 +1240,20 @@ func (r *RelayStations) SetAccountModelTypes(stationID uint, accountExternalIDs 
 	return r.db.Model(&RelayAccount{}).Where("relay_station_id = ? AND external_id IN ?", stationID, accountExternalIDs).Update("model_type", modelType).Error
 }
 
+// SetAccountLatencySamples updates only a surviving account's optional samples.
+// The caller holds the station gate and compares the samples' original times.
+func (r *RelayStations) SetAccountLatencySamples(ctx context.Context, stationID uint, externalID int64, accountID uint, samples string) error {
+	return r.db.WithContext(ctx).Model(&RelayAccount{}).
+		Where("relay_station_id = ? AND external_id = ? AND id = ?", stationID, externalID, accountID).
+		Update("latency_samples_json", samples).Error
+}
+
 // AccountTrafficMetrics 是一个账号的近 1 小时流量指标。
 // CacheHitRate/SuccessRate 为 nil 表示该窗口内没有可用数据。
 type AccountTrafficMetrics struct {
 	AccountExternalID int64
+	AccountID         uint
+	ObservedAt        time.Time
 	CacheHitRate      *float64
 	SuccessRate       *float64
 }
@@ -1236,18 +1261,33 @@ type AccountTrafficMetrics struct {
 // SetAccountTrafficMetrics 批量写入账号的缓存命中率与成功率。
 // 逐条更新，避免把不同账号的不同数值合并成同一条语句。
 func (r *RelayStations) SetAccountTrafficMetrics(stationID uint, observedAt time.Time, metrics []AccountTrafficMetrics) error {
+	return r.SetAccountTrafficMetricsContext(context.Background(), stationID, observedAt, metrics)
+}
+
+func (r *RelayStations) SetAccountTrafficMetricsContext(ctx context.Context, stationID uint, observedAt time.Time, metrics []AccountTrafficMetrics) error {
 	if len(metrics) == 0 {
 		return nil
 	}
-	return r.db.Transaction(func(tx *gorm.DB) error {
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, item := range metrics {
-			if err := tx.Model(&RelayAccount{}).
+			at := item.ObservedAt
+			if at.IsZero() {
+				at = observedAt
+			}
+			if at.IsZero() {
+				continue
+			}
+			query := tx.Model(&RelayAccount{}).
 				Where("relay_station_id = ? AND external_id = ?", stationID, item.AccountExternalID).
-				Updates(map[string]any{
-					"cache_hit_rate":      item.CacheHitRate,
-					"success_rate":        item.SuccessRate,
-					"metrics_observed_at": observedAt,
-				}).Error; err != nil {
+				Where("metrics_observed_at IS NULL OR metrics_observed_at < ?", at)
+			if item.AccountID != 0 {
+				query = query.Where("id = ?", item.AccountID)
+			}
+			if err := query.Updates(map[string]any{
+				"cache_hit_rate":      item.CacheHitRate,
+				"success_rate":        item.SuccessRate,
+				"metrics_observed_at": at,
+			}).Error; err != nil {
 				return err
 			}
 		}

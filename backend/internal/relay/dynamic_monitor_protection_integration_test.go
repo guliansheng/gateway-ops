@@ -6,34 +6,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/guliansheng/gateway-ops/internal/crypto"
 	"github.com/guliansheng/gateway-ops/internal/storage"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
 )
 
 func TestDynamicMonitorProtectionAndDisabledRulesServiceLifecycle(t *testing.T) {
-	dsn := os.Getenv("GATEWAYOPS_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set GATEWAYOPS_TEST_DATABASE_URL to a disposable PostgreSQL database")
-	}
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sqlDB.Close()
-	if err := db.AutoMigrate(&storage.RelayStation{}, &storage.RelayAccount{}, &storage.RelayGroup{}, &storage.RelayAccountGroup{}, &storage.RelayAccountAdjustmentLog{}); err != nil {
-		t.Fatal(err)
-	}
+	db := financialHistoryPostgresDB(t)
 	type action struct {
 		ID          int64
 		Schedulable bool
@@ -58,7 +40,7 @@ func TestDynamicMonitorProtectionAndDisabledRulesServiceLifecycle(t *testing.T) 
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"code":0,"data":null}`))
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
 	cipher, err := crypto.NewCipher("dynamic-protection-lifecycle-test")
 	if err != nil {
 		t.Fatal(err)
@@ -99,6 +81,7 @@ func TestDynamicMonitorProtectionAndDisabledRulesServiceLifecycle(t *testing.T) 
 		}
 	}
 	svc := NewService(repo, cipher)
+	t.Cleanup(svc.StopMonitorBackgroundWork)
 	config = ParseDynamicMonitorConfig(station.DynamicMonitorConfig)
 	firstID := config.ErrorGroups[0].ID
 	config.ErrorGroups[0].Enabled = dynamicMonitorEnabled(false)

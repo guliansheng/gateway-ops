@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/guliansheng/gateway-ops/internal/crypto"
+	"github.com/guliansheng/gateway-ops/internal/storage"
 )
 
 const accountCopySecret = "fixture-copy-full-secret-do-not-leak"
@@ -101,7 +102,10 @@ func accountCopySnapshotSteps(t *testing.T) []degradationRunSQLStep {
 
 func TestAccountCopySuccessPreservesPortableConfigurationWithoutBindings(t *testing.T) {
 	cipher, station := accountCopyStationStep(t, 1, 2)
-	steps := append([]degradationRunSQLStep{station, accountCopySourceStep("apikey")}, accountCopySnapshotSteps(t)...)
+	sourceRecheck, targetRecheck := station, station
+	sourceRecheck.rows = station.rows[:1]
+	targetRecheck.rows = station.rows[1:2]
+	steps := append([]degradationRunSQLStep{station, accountCopySourceStep("apikey"), sourceRecheck, targetRecheck, targetRecheck}, accountCopySnapshotSteps(t)...)
 	repo, state := newDegradationRunSQL(t, steps...)
 	posts, gets := 0, 0
 	svc := &Service{stations: repo, cipher: cipher, client: &http.Client{Transport: degradationTestTransport(func(req *http.Request) (*http.Response, error) {
@@ -224,7 +228,11 @@ func TestAccountCopyImportUsesSub2APIDataRoute(t *testing.T) {
 
 func TestAccountCopyPartialFailureAndRefreshFailuresAreVisibleAndSanitized(t *testing.T) {
 	cipher, station := accountCopyStationStep(t, 1, 2, 3)
-	repo, _ := newDegradationRunSQL(t, station, accountCopySourceStep("apikey"))
+	sourceRecheck, targetTwo, targetThree := station, station, station
+	sourceRecheck.rows = station.rows[:1]
+	targetTwo.rows = station.rows[1:2]
+	targetThree.rows = station.rows[2:3]
+	repo, _ := newDegradationRunSQL(t, station, accountCopySourceStep("apikey"), sourceRecheck, targetTwo, targetThree, targetTwo, targetThree)
 	posts, refreshes := map[string]int{}, map[string]int{}
 	svc := &Service{stations: repo, cipher: cipher, client: &http.Client{Transport: degradationTestTransport(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
@@ -332,7 +340,13 @@ func TestAccountCopyRejectsOAuthAndUnsafeExportsWithoutImport(t *testing.T) {
 			if mode == "oauth" {
 				typ = "oauth"
 			}
-			repo, _ := newDegradationRunSQL(t, station, accountCopySourceStep(typ))
+			steps := []degradationRunSQLStep{station, accountCopySourceStep(typ)}
+			if mode != "oauth" {
+				sourceRecheck := station
+				sourceRecheck.rows = station.rows[:1]
+				steps = append(steps, sourceRecheck)
+			}
+			repo, _ := newDegradationRunSQL(t, steps...)
 			svc := &Service{stations: repo, cipher: cipher, client: &http.Client{Transport: degradationTestTransport(func(req *http.Request) (*http.Response, error) {
 				if req.Method != http.MethodGet {
 					t.Fatal("unsupported account was imported")
@@ -405,14 +419,63 @@ func TestAccountCopyHTTPRejectsRedirectsAndNeverReplaysPOST(t *testing.T) {
 	}
 }
 
+func TestAccountCopyRechecksStationBeforeEachRemoteOperation(t *testing.T) {
+	for _, operation := range []string{"export", "import", "refresh"} {
+		for _, change := range []string{"source", "credential", "unsynced mirror"} {
+			t.Run(operation+"/"+change, func(t *testing.T) {
+				cipher, current := accountCopyStationStep(t, 2)
+				captured := copyStation{
+					station: storage.RelayStation{ID: 2, BaseURL: "https://station-2.test", APIKeyCipher: current.rows[0][3].(string)},
+					baseURL: "https://station-2.test", apiKey: "station-2-private-key",
+				}
+				switch change {
+				case "source":
+					current.rows[0][2] = "https://changed-station.test"
+				case "credential":
+					rotated, err := cipher.Encrypt("rotated-fixture-key")
+					if err != nil {
+						t.Fatal(err)
+					}
+					current.rows[0][3] = rotated
+				case "unsynced mirror":
+					current.columns = append(current.columns, "financial_source_key")
+					current.rows[0] = append(current.rows[0], accountFinancialSourceKey("https://previous-station.test"))
+				}
+				repo, _ := newDegradationRunSQL(t, current)
+				httpCalls := 0
+				svc := &Service{stations: repo, cipher: cipher, client: &http.Client{Transport: degradationTestTransport(func(*http.Request) (*http.Response, error) {
+					httpCalls++
+					return nil, errors.New("offline fixture forbids HTTP after station change")
+				})}}
+				// Intentionally leave financial history disabled: source and key
+				// validation must also protect callers without a history store.
+				var err error
+				switch operation {
+				case "export":
+					_, err = svc.exportCopyAccount(context.Background(), captured, storage.RelayAccount{ExternalID: 11, Type: "apikey"})
+				case "import":
+					err = svc.importCopyTargetAccount(context.Background(), captured, copyAccountData{})
+				case "refresh":
+					err = svc.syncAccountCopyTarget(context.Background(), captured)
+				}
+				if !errors.Is(err, ErrAccountCopyUnavailable) || httpCalls != 0 {
+					t.Fatalf("changed station reached HTTP or escaped validation: err=%v calls=%d", err, httpCalls)
+				}
+			})
+		}
+	}
+}
+
 func TestAccountCopyInvalidSnapshotDoesNotDeleteLocalInventory(t *testing.T) {
 	for _, data := range []any{map[string]any{}, map[string]any{"items": nil}, map[string]any{"page": 2, "items": []any{}}, map[string]any{"page": 1, "pages": 1, "total": 2, "items": []any{map[string]int{"id": 1}}}, map[string]any{"page": 1, "pages": 1, "items": []any{map[string]int{"id": 1}, map[string]int{"id": 1}}}, map[string]any{"page": 1, "total": 4, "items": []any{}}} {
 		t.Run(fmt.Sprint(data), func(t *testing.T) {
-			repo, _ := newDegradationRunSQL(t)
+			_, station := accountCopyStationStep(t, 2)
+			repo, _ := newDegradationRunSQL(t, station)
 			svc := &Service{stations: repo, client: &http.Client{Transport: degradationTestTransport(func(*http.Request) (*http.Response, error) { return accountCopyEnvelope(t, data), nil })}}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			if svc.syncAccountCopyTarget(ctx, copyStation{baseURL: "https://station-2.test"}) == nil {
+			target := copyStation{station: storage.RelayStation{ID: 2, APIKeyCipher: station.rows[0][3].(string)}, baseURL: "https://station-2.test"}
+			if svc.syncAccountCopyTarget(ctx, target) == nil {
 				t.Fatal("invalid snapshot was persisted")
 			}
 		})

@@ -169,7 +169,7 @@ func (s *Service) CopyAccounts(ctx context.Context, stationID uint, in CopyAccou
 			pairErr := exportErr
 			if pairErr == nil {
 				attempted[targetID] = true
-				pairErr = s.importCopyAccount(ctx, target, data)
+				pairErr = s.importCopyTargetAccount(ctx, target, data)
 			}
 			if pairErr == nil {
 				item.Success = true
@@ -202,6 +202,14 @@ func (s *Service) exportCopyAccount(ctx context.Context, source copyStation, loc
 	var exported copyAccountData
 	if !batchCloneAccountTypeAllowed(local.Type) {
 		return exported, errors.New("仅支持复制非 OAuth 渠道账号")
+	}
+	unlock, err := s.lockStation(ctx, source.station.ID)
+	if err != nil {
+		return exported, ErrAccountCopyUnavailable
+	}
+	defer unlock()
+	if err := s.checkCopyStation(ctx, source); err != nil {
+		return exported, err
 	}
 	var detail remoteAccount
 	path := "/api/v1/admin/accounts/" + strconv.FormatInt(local.ExternalID, 10)
@@ -239,6 +247,38 @@ func (s *Service) exportCopyAccount(ctx context.Context, source copyStation, loc
 func copySecretRedacted(value string) bool {
 	v := strings.ToLower(strings.TrimSpace(value))
 	return strings.Contains(v, "***") || strings.Contains(v, "•••") || v == "<redacted>" || v == "[redacted]" || v == "redacted"
+}
+
+// Import one target under the same lock order as endpoint edits and deletion.
+// Never hold a source station gate while waiting for a target station gate.
+func (s *Service) importCopyTargetAccount(ctx context.Context, target copyStation, account copyAccountData) error {
+	probeUnlock, err := s.lockStationProbe(ctx, target.station.ID)
+	if err != nil {
+		return ErrAccountCopyUnavailable
+	}
+	defer probeUnlock()
+	unlock, err := s.lockStation(ctx, target.station.ID)
+	if err != nil {
+		return ErrAccountCopyUnavailable
+	}
+	defer unlock()
+	if err := s.checkCopyStation(ctx, target); err != nil {
+		return err
+	}
+	return s.importCopyAccount(ctx, target, account)
+}
+
+// Caller holds this station's gate through the corresponding remote operation.
+func (s *Service) checkCopyStation(ctx context.Context, captured copyStation) error {
+	station, err := s.stations.FindByIDContext(ctx, captured.station.ID)
+	if err != nil {
+		return ErrAccountCopyUnavailable
+	}
+	source := accountFinancialSourceKey(station.BaseURL)
+	if s.checkAccountFinancialSource(*station) != nil || source == "" || source != accountFinancialSourceKey(captured.baseURL) || station.APIKeyCipher != captured.station.APIKeyCipher {
+		return ErrAccountCopyUnavailable
+	}
+	return nil
 }
 
 func (s *Service) importCopyAccount(ctx context.Context, target copyStation, account copyAccountData) error {
@@ -374,16 +414,21 @@ func copyTransientExtra(key string) bool {
 }
 
 func (s *Service) syncAccountCopyTarget(ctx context.Context, target copyStation) error {
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
-	if s.accountFinancialStore != nil {
-		station, err := s.stations.FindByIDContext(ctx, target.station.ID)
-		if err != nil || s.checkAccountFinancialSource(*station) != nil || accountFinancialSourceKey(station.BaseURL) != accountFinancialSourceKey(target.baseURL) {
-			return ErrAccountCopyUnavailable
-		}
-		if err := s.observeStationFinancialBindings(ctx, station.ID); err != nil {
-			return ErrAccountCopyUnavailable
-		}
+	probeUnlock, err := s.lockStationProbe(ctx, target.station.ID)
+	if err != nil {
+		return err
+	}
+	defer probeUnlock()
+	unlock, err := s.lockStation(ctx, target.station.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.checkCopyStation(ctx, target); err != nil {
+		return err
+	}
+	if err := s.observeStationFinancialBindings(ctx, target.station.ID); err != nil {
+		return ErrAccountCopyUnavailable
 	}
 	accounts := make([]remoteAccount, 0)
 	seen := make(map[int64]bool)
@@ -458,7 +503,7 @@ func (s *Service) syncAccountCopyTarget(ctx context.Context, target copyStation)
 		return ErrAccountCopyUnavailable
 	}
 	s.accountFinancialMu.Lock()
-	err := s.stations.RefreshAccountCopySnapshot(ctx, target.station.ID, local, links, now)
+	err = s.stations.RefreshAccountCopySnapshot(ctx, target.station.ID, local, links, now)
 	s.accountFinancialMu.Unlock()
 	if err != nil {
 		return ErrAccountCopyUnavailable

@@ -14,8 +14,11 @@ import (
 // 运营口径：远端中转站和账号自身的扣费明细保持不变，只有首页 KPI、运营收支等
 // 汇总会剔除这些账号，用于“账号 A 实际走已关联渠道 B，避免重复统计”的场景。
 func (s *Service) SetUserChargeExcludedBatch(stationID uint, accountExternalIDs []int64, excluded bool) (AccountBatchActionResult, error) {
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
+	unlock, err := s.lockStation(context.Background(), stationID)
+	if err != nil {
+		return AccountBatchActionResult{}, err
+	}
+	defer unlock()
 	station, err := s.stations.FindByID(stationID)
 	if err != nil {
 		return AccountBatchActionResult{}, err

@@ -319,8 +319,16 @@ func evaluateAccountRiskWithOptions(account storage.RelayAccount, currentGroups,
 }
 
 func (s *Service) ApplySuggestion(ctx context.Context, stationID uint, accountExternalID int64) error {
-	station, err := s.stations.FindByID(stationID)
+	unlock, err := s.lockStation(ctx, stationID)
 	if err != nil {
+		return err
+	}
+	defer unlock()
+	station, err := s.stations.FindByIDContext(ctx, stationID)
+	if err != nil {
+		return err
+	}
+	if err := s.checkAccountFinancialSource(*station); err != nil {
 		return err
 	}
 	risks, err := s.Risks(stationID)
@@ -339,8 +347,16 @@ func (s *Service) ApplySuggestion(ctx context.Context, stationID uint, accountEx
 }
 
 func (s *Service) SetGroups(ctx context.Context, stationID uint, accountExternalID int64, groupExternalIDs []int64) error {
-	station, err := s.stations.FindByID(stationID)
+	unlock, err := s.lockStation(ctx, stationID)
 	if err != nil {
+		return err
+	}
+	defer unlock()
+	station, err := s.stations.FindByIDContext(ctx, stationID)
+	if err != nil {
+		return err
+	}
+	if err := s.checkAccountFinancialSource(*station); err != nil {
 		return err
 	}
 	accounts, err := s.stations.ListAccounts(stationID)
@@ -411,8 +427,16 @@ func (s *Service) AddGroup(ctx context.Context, stationID uint, accountExternalI
 // requested group in one remote update. This preserves assignments that may
 // have changed since the local snapshot and avoids partial multi-group state.
 func (s *Service) addGroups(ctx context.Context, stationID uint, accountExternalID int64, groupExternalIDs []int64, recommendedGroupID *int64) error {
-	station, err := s.stations.FindByID(stationID)
+	unlock, err := s.lockStation(ctx, stationID)
 	if err != nil {
+		return err
+	}
+	defer unlock()
+	station, err := s.stations.FindByIDContext(ctx, stationID)
+	if err != nil {
+		return err
+	}
+	if err := s.checkAccountFinancialSource(*station); err != nil {
 		return err
 	}
 	account, err := s.stations.FindAccountByExternalID(stationID, accountExternalID)
@@ -528,54 +552,26 @@ func (s *Service) SetGroupsBatch(ctx context.Context, stationID uint, accountExt
 // SetSchedulable updates the remote account scheduling flag and keeps the local
 // snapshot plus adjustment audit log in sync with the remote result.
 func (s *Service) SetSchedulable(ctx context.Context, stationID uint, accountExternalID int64, schedulable bool) error {
-	station, err := s.stations.FindByID(stationID)
-	if err != nil {
-		return err
-	}
-	account, err := s.stations.FindAccountByExternalID(stationID, accountExternalID)
-	if err != nil {
-		return errors.New("中转站账号不存在或快照已过期")
-	}
-	if account.Schedulable == schedulable {
-		return nil
-	}
-	groups, err := s.accountCurrentGroups(stationID, account.ID)
-	if err != nil {
-		return err
-	}
-	return s.setScheduling(ctx, station, *account, groups, schedulable, "manual")
+	_, err := s.setManualScheduling(ctx, stationID, accountExternalID, schedulable)
+	return err
 }
 
 // SetSchedulableBatch applies the scheduling state to the current filtered
 // account IDs. Each account keeps its own remote update and audit record.
 func (s *Service) SetSchedulableBatch(ctx context.Context, stationID uint, accountExternalIDs []int64, schedulable bool) (AccountBatchActionResult, error) {
-	station, err := s.stations.FindByID(stationID)
-	if err != nil {
+	if _, err := s.stations.FindByIDContext(ctx, stationID); err != nil {
 		return AccountBatchActionResult{}, err
 	}
-	risks, err := s.Risks(stationID)
-	if err != nil {
-		return AccountBatchActionResult{}, err
-	}
-	riskByAccount := make(map[int64]AccountRisk, len(risks))
-	for _, risk := range risks {
-		riskByAccount[risk.Account.ExternalID] = risk
-	}
-
 	result := AccountBatchActionResult{}
 	for _, accountID := range uniqueAccountIDs(accountExternalIDs) {
 		result.Requested++
-		risk, ok := riskByAccount[accountID]
-		if !ok {
-			result.addFailure(accountID, errors.New("账号不存在或快照已过期"))
-			continue
-		}
-		if risk.Account.Schedulable == schedulable {
-			result.Skipped++
-			continue
-		}
-		if err := s.setScheduling(ctx, station, risk.Account, risk.CurrentGroups, schedulable, "manual"); err != nil {
+		applied, err := s.setManualScheduling(ctx, stationID, accountID, schedulable)
+		if err != nil {
 			result.addFailure(accountID, err)
+			continue
+		}
+		if !applied {
+			result.Skipped++
 			continue
 		}
 		result.Applied++
@@ -594,8 +590,16 @@ func (s *Service) ApplySuggestionsBatch(ctx context.Context, stationID uint, acc
 // optionally narrowed per account by the operator. Empty or missing selections
 // skip that account instead of replacing it with no groups.
 func (s *Service) ApplySuggestionsBatchWithSelections(ctx context.Context, stationID uint, accountExternalIDs []int64, selectedGroupIDs map[int64][]int64) (AccountBatchActionResult, error) {
-	station, err := s.stations.FindByID(stationID)
+	unlock, err := s.lockStation(ctx, stationID)
 	if err != nil {
+		return AccountBatchActionResult{}, err
+	}
+	defer unlock()
+	station, err := s.stations.FindByIDContext(ctx, stationID)
+	if err != nil {
+		return AccountBatchActionResult{}, err
+	}
+	if err := s.checkAccountFinancialSource(*station); err != nil {
 		return AccountBatchActionResult{}, err
 	}
 	risks, err := s.Risks(stationID)
@@ -757,8 +761,19 @@ func (s *Service) setRuntimeSettingsBatch(ctx context.Context, stationID uint, a
 	if poolModeRetryCount != nil && (*poolModeRetryCount < 0 || *poolModeRetryCount > 10) {
 		return errors.New("同账号重试次数必须在 0 到 10 之间")
 	}
-	station, err := s.stations.FindByID(stationID)
+	// 自动优先级调整由站点同步任务持有 gate，手动参数修改自行进入。
+	if source == "manual" {
+		unlock, err := s.lockStation(ctx, stationID)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	station, err := s.stations.FindByIDContext(ctx, stationID)
 	if err != nil {
+		return err
+	}
+	if err := s.checkAccountFinancialSource(*station); err != nil {
 		return err
 	}
 	apiKey, decryptErr := s.cipher.Decrypt(station.APIKeyCipher)
@@ -1141,11 +1156,47 @@ func (s *Service) disableScheduling(ctx context.Context, station *storage.RelayS
 }
 
 func (s *Service) setScheduling(ctx context.Context, station *storage.RelayStation, account storage.RelayAccount, groups []storage.RelayGroup, schedulable bool, source string) error {
-	// 自动调组与动态监测在快照/定时任务内已持锁，手动开关也需串行化。
 	if source == "manual" {
-		s.dynamicMonitorMu.Lock()
-		defer s.dynamicMonitorMu.Unlock()
+		_, err := s.setManualScheduling(ctx, station.ID, account.ExternalID, schedulable)
+		return err
 	}
+	return s.setSchedulingLocked(ctx, station, account, groups, schedulable, source)
+}
+
+// setManualScheduling checks and applies the operation under the same station
+// gate. Both single and batch callers count skips from this fresh local state.
+func (s *Service) setManualScheduling(ctx context.Context, stationID uint, accountExternalID int64, schedulable bool) (bool, error) {
+	unlock, err := s.lockStation(ctx, stationID)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	station, err := s.stations.FindByIDContext(ctx, stationID)
+	if err != nil {
+		return false, err
+	}
+	if err := s.checkAccountFinancialSource(*station); err != nil {
+		return false, err
+	}
+	account, err := s.stations.FindAccountByExternalID(stationID, accountExternalID)
+	if err != nil {
+		return false, errors.New("中转站账号不存在或快照已过期")
+	}
+	if account.Schedulable == schedulable {
+		return false, nil
+	}
+	groups, err := s.accountCurrentGroups(stationID, account.ID)
+	if err != nil {
+		return false, err
+	}
+	if err := s.setSchedulingLocked(ctx, station, *account, groups, schedulable, "manual"); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Automatic policy and dynamic-monitor callers already hold the station gate.
+func (s *Service) setSchedulingLocked(ctx context.Context, station *storage.RelayStation, account storage.RelayAccount, groups []storage.RelayGroup, schedulable bool, source string) error {
 	oldIDs := groupIDs(groups)
 	encoded, _ := json.Marshal(oldIDs)
 	action := "disable_scheduling"

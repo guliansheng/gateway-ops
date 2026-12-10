@@ -87,7 +87,14 @@ type Service struct {
 	channelStatisticsWaiting       [2][]*channelStatisticsCollectionWaiter
 	channelStatisticsTodayRuns     int
 	accountModelFlights            singleflight.Group
-	dynamicMonitorMu               sync.Mutex
+	stationWorkMu                  sync.Mutex
+	stationWork                    map[uint]*relayStationGate
+	stationSourceRevisions         map[uint]uint64
+	stationProbeMu                 sync.Mutex
+	stationProbes                  map[uint]*relayStationGate
+	snapshotWorkMu                 sync.Mutex
+	snapshotWork                   map[uint]*relaySnapshotWork
+	snapshotWorkSlots              chan struct{}
 	groupDegradationDueMu          sync.Mutex
 	newAccountCacheMu              sync.Mutex
 	newAccountDegradationMu        sync.Mutex
@@ -141,7 +148,7 @@ type Service struct {
 	usageSync             func(context.Context, degradationUsageJob)
 	accountFinancialStore accountFinancialHistoryStore
 	// Short local source/mirror/financial projection lock. Never hold during
-	// upstream I/O. Lock order: dynamicMonitorMu -> publicPricingConfigMu -> this.
+	// upstream I/O. Lock order: station gate -> publicPricingConfigMu -> this.
 	accountFinancialMu sync.Mutex
 }
 
@@ -306,7 +313,6 @@ type ipLocationCacheEntry struct {
 
 type latencyCacheEntry struct {
 	ExpiresAt time.Time
-	Samples   map[int64]string
 }
 
 // userEmailCacheEntry 缓存「站点 + 上游用户 ID → 邮箱」，空邮箱同样占位，
@@ -404,9 +410,16 @@ func (s *Service) Create(in CreateInput) (*storage.RelayStation, error) {
 }
 
 func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error) {
-	// Serialize endpoint changes with account deletion and snapshot commits.
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
+	probeUnlock, err := s.lockStationProbe(context.Background(), id)
+	if err != nil {
+		return nil, err
+	}
+	defer probeUnlock()
+	unlock, err := s.lockStation(context.Background(), id)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	s.publicPricingConfigMu.Lock()
 	defer s.publicPricingConfigMu.Unlock()
 	station, err := s.stations.FindByID(id)
@@ -486,22 +499,32 @@ func (s *Service) Update(id uint, in UpdateInput) (*storage.RelayStation, error)
 	if err != nil {
 		return nil, err
 	}
+	s.advanceStationSourceRevision(id)
 	s.invalidatePublicModelPricing(id)
 	s.invalidatePublicMonitor(id)
 	return station, nil
 }
 
 func (s *Service) Delete(id uint) error {
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
+	probeUnlock, err := s.lockStationProbe(context.Background(), id)
+	if err != nil {
+		return err
+	}
+	defer probeUnlock()
+	unlock, err := s.lockStation(context.Background(), id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	s.publicPricingConfigMu.Lock()
 	defer s.publicPricingConfigMu.Unlock()
 	s.accountFinancialMu.Lock()
-	err := s.stations.Delete(id)
+	err = s.stations.Delete(id)
 	s.accountFinancialMu.Unlock()
 	if err != nil {
 		return err
 	}
+	s.advanceStationSourceRevision(id)
 	s.invalidatePublicModelPricing(id)
 	s.invalidatePublicMonitor(id)
 	return nil
@@ -512,8 +535,16 @@ func (s *Service) Delete(id uint) error {
 // attribution before deletion and keep it independent of the live account list.
 // The local lookup protects against deleting an ID from a different station.
 func (s *Service) DeleteAccount(ctx context.Context, stationID uint, externalID int64) error {
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
+	probeUnlock, err := s.lockStationProbe(ctx, stationID)
+	if err != nil {
+		return err
+	}
+	defer probeUnlock()
+	unlock, err := s.lockStation(ctx, stationID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if externalID <= 0 {
 		return errors.New("无效的账号 ID")
 	}
@@ -535,6 +566,7 @@ func (s *Service) DeleteAccount(ctx context.Context, stationID uint, externalID 
 	if err := s.deleteRemote(ctx, endpoint, apiKey); err != nil {
 		return fmt.Errorf("删除中转站账号失败: %w", err)
 	}
+	s.advanceStationSourceRevision(stationID)
 	if err := s.markAccountFinancialDeleted(ctx, *station, externalID); err != nil {
 		return errors.New("账号已从中转站删除，但保存本地删除标记失败；历史财务关联已保留")
 	}
@@ -543,7 +575,7 @@ func (s *Service) DeleteAccount(ctx context.Context, stationID uint, externalID 
 			return fmt.Errorf("账号已从中转站删除，但清理本地成本覆盖失败: %w", err)
 		}
 	}
-	if err := s.syncSnapshotLocked(ctx, stationID, false); err != nil {
+	if err := s.syncSnapshotLocked(ctx, stationID); err != nil {
 		return fmt.Errorf("账号已从中转站删除，但刷新本地快照失败: %w", err)
 	}
 	return nil
@@ -801,8 +833,16 @@ func sanitizeBatchCloneError(err error, credentials ...string) string {
 // DeleteAllAccounts removes every account in one remote workflow and refreshes
 // the local snapshot once at the end.
 func (s *Service) DeleteAllAccounts(ctx context.Context, stationID uint) (int, error) {
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
+	probeUnlock, err := s.lockStationProbe(ctx, stationID)
+	if err != nil {
+		return 0, err
+	}
+	defer probeUnlock()
+	unlock, err := s.lockStation(ctx, stationID)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	station, err := s.stations.FindByID(stationID)
 	if err != nil {
 		return 0, err
@@ -824,6 +864,7 @@ func (s *Service) DeleteAllAccounts(ctx context.Context, stationID uint) (int, e
 			return deleted, fmt.Errorf("删除账号“%s”失败: %w", account.Name, err)
 		}
 		deleted++
+		s.advanceStationSourceRevision(stationID)
 		if err := s.markAccountFinancialDeleted(ctx, *station, account.ExternalID); err != nil {
 			return deleted, errors.New("账号已从中转站删除，但保存本地删除标记失败；历史财务关联已保留")
 		}
@@ -833,7 +874,7 @@ func (s *Service) DeleteAllAccounts(ctx context.Context, stationID uint) (int, e
 			}
 		}
 	}
-	if err := s.syncSnapshotLocked(ctx, stationID, false); err != nil {
+	if err := s.syncSnapshotLocked(ctx, stationID); err != nil {
 		return deleted, fmt.Errorf("账号已删除，但刷新本地快照失败: %w", err)
 	}
 	return deleted, nil
@@ -1264,11 +1305,13 @@ func upstreamProbeCost(extra map[string]any) (*float64, *time.Time) {
 // previously known cost into an unknown cost. The original observation time
 // remains unchanged so callers can still see that the retained value is old.
 func retainLastProbeCost(cost *float64, observed *time.Time, previous storage.RelayAccount) (*float64, *time.Time) {
-	if cost != nil {
+	if previous.RateMultiplier == nil || previous.RateSource != "upstream_probe" || *previous.RateMultiplier < 0 {
 		return cost, observed
 	}
-	if previous.RateMultiplier == nil || previous.RateSource != "upstream_probe" || *previous.RateMultiplier < 0 {
-		return nil, nil
+	// An inventory read may have started before a concurrent billing probe.
+	// Never replace its newer confirmed cost with an older or undated result.
+	if cost != nil && (previous.RateObservedAt == nil || (observed != nil && !observed.Before(*previous.RateObservedAt))) {
+		return cost, observed
 	}
 	value := *previous.RateMultiplier
 	return &value, previous.RateObservedAt
@@ -4597,10 +4640,10 @@ func usageStatsURL(baseURL string, accountID *int64, since, until time.Time) str
 	return strings.TrimRight(baseURL, "/") + "/api/v1/admin/usage/stats?" + query.Encode()
 }
 
-// Sync keeps the manual action comprehensive: it probes current rates and then
-// replaces the complete relay snapshot.
+// Sync publishes inventory first. Billing probes keep their independent schedule;
+// optional telemetry and automatic policies run in bounded background work.
 func (s *Service) Sync(ctx context.Context, stationID uint) error {
-	return s.syncSnapshot(ctx, stationID, true)
+	return s.SyncSnapshot(ctx, stationID)
 }
 
 // ReconcileManualChannelLinks persists the safe subset of URL matches for
@@ -4689,20 +4732,20 @@ func automaticManualChannelBindings(channels []storage.Channel, station storage.
 	return bindings
 }
 
-// SyncSnapshot refreshes groups, channels, accounts, assignments, and latency
-// samples without starting a billing probe.
+// SyncSnapshot refreshes the complete inventory without waiting for optional
+// per-account telemetry, billing probes or automatic policy network requests.
 func (s *Service) SyncSnapshot(ctx context.Context, stationID uint) error {
-	return s.syncSnapshot(ctx, stationID, false)
+	unlock, err := s.lockStation(ctx, stationID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.syncSnapshotLocked(ctx, stationID)
 }
 
-func (s *Service) syncSnapshot(ctx context.Context, stationID uint, probeRates bool) error {
-	// Serialize complete snapshot reads with explicit deletion and source edits.
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
-	return s.syncSnapshotLocked(ctx, stationID, probeRates)
-}
-
-func (s *Service) syncSnapshotLocked(ctx context.Context, stationID uint, probeRates bool) error {
+// Caller holds the station inventory gate through collection and publication.
+// Deletion and endpoint edits therefore cannot be overtaken by an old mirror.
+func (s *Service) syncSnapshotLocked(ctx context.Context, stationID uint) error {
 	station, err := s.stations.FindByID(stationID)
 	if err != nil {
 		return err
@@ -4732,39 +4775,17 @@ func (s *Service) syncSnapshotLocked(ctx context.Context, stationID uint, probeR
 		_ = s.stations.SetSyncError(station.ID, err.Error())
 		return err
 	}
-	if probeRates {
-		if err := s.probeAPIKeyAccounts(ctx, station.BaseURL, apiKey, accounts); err != nil {
-			_ = s.stations.SetSyncError(station.ID, err.Error())
-			return err
-		}
-		// 探测会异步写回账号 extra/rate snapshot，必须重新读取账号列表。
-		if len(accounts) > 0 {
-			accounts, err = s.fetchAccounts(ctx, station.BaseURL, apiKey)
-			if err != nil {
-				_ = s.stations.SetSyncError(station.ID, err.Error())
-				return err
-			}
-		}
-	}
 	previousAccounts, err := s.stations.ListAccounts(station.ID)
 	if err != nil {
 		_ = s.stations.SetSyncError(station.ID, err.Error())
 		return fmt.Errorf("读取上一次账号成本快照失败: %w", err)
 	}
 	previousAccountByExternalID := make(map[int64]storage.RelayAccount, len(previousAccounts))
-	previousLatency := make(map[int64]string, len(previousAccounts))
 	for _, account := range previousAccounts {
-		if sourceChanged {
-			continue
-		}
-		previousAccountByExternalID[account.ExternalID] = account
-		if account.LatencySamplesJSON != "" {
-			previousLatency[account.ExternalID] = account.LatencySamplesJSON
+		if !sourceChanged {
+			previousAccountByExternalID[account.ExternalID] = account
 		}
 	}
-	latencySnapshots := s.fetchAccountLatencies(ctx, station.BaseURL, apiKey, accounts, groups)
-	// 近 1 小时的缓存命中率与成功率：与延迟抓取一并读取，落库在快照替换之后。
-	trafficMetrics := s.fetchAccountTrafficMetrics(ctx, station.BaseURL, apiKey, accounts)
 
 	now := time.Now().UTC()
 	localGroups := make([]storage.RelayGroup, 0, len(groups))
@@ -4811,10 +4832,10 @@ func (s *Service) syncSnapshotLocked(ctx context.Context, stationID uint, probeR
 	accountLinks := make([]storage.RelayAccountSnapshotLink, 0)
 	for _, account := range accounts {
 		cost, observed := upstreamProbeCost(account.Extra)
-		cost, observed = retainLastProbeCost(cost, observed, previousAccountByExternalID[account.ID])
-		latencyJSON := latencySnapshots[account.ID]
-		if latencyJSON == "" {
-			latencyJSON = previousLatency[account.ID]
+		latencyJSON := ""
+		if previous, ok := previousAccountByExternalID[account.ID]; ok && sameRemoteWorkAccount(account, previous) {
+			cost, observed = retainLastProbeCost(cost, observed, previous)
+			latencyJSON = previous.LatencySamplesJSON
 		}
 		localAccounts = append(localAccounts, storage.RelayAccount{
 			RelayStationID: station.ID, ExternalID: account.ID, Name: account.Name,
@@ -4841,7 +4862,7 @@ func (s *Service) syncSnapshotLocked(ctx context.Context, stationID uint, probeR
 			return errors.New("保存账号历史财务关联失败，本地账号快照未替换")
 		}
 	}
-	// Lock order: dynamicMonitorMu -> publicPricingConfigMu -> publicPricingMu.
+	// Lock order: station gate -> publicPricingConfigMu -> publicPricingMu.
 	// The configuration and its invalidation become one local commit relative
 	// to pricing collectors, while all upstream requests stay outside this lock.
 	s.publicPricingConfigMu.Lock()
@@ -4859,12 +4880,6 @@ func (s *Service) syncSnapshotLocked(ctx context.Context, stationID uint, probeR
 	}
 	s.invalidatePublicModelPricing(station.ID)
 	s.publicPricingConfigMu.Unlock()
-	// 指标属于可选遥测：写入失败只记录同步错误，不让整次同步失败。
-	if len(trafficMetrics) > 0 {
-		if err := s.stations.SetAccountTrafficMetrics(station.ID, now, trafficMetrics); err != nil {
-			_ = s.stations.SetSyncError(station.ID, fmt.Sprintf("写入账号流量指标失败: %v", err))
-		}
-	}
 	if err := s.ReconcileManualChannelLinks(); err != nil {
 		_ = s.stations.SetSyncError(station.ID, err.Error())
 		return fmt.Errorf("同步手动渠道账号关联失败: %w", err)
@@ -4872,102 +4887,41 @@ func (s *Service) syncSnapshotLocked(ctx context.Context, stationID uint, probeR
 	if err := s.observeStationFinancialBindingsConfirmed(ctx, station.ID, true); err != nil {
 		return errors.New("账号同步完成，但更新历史财务关联失败")
 	}
-	if station.AutoAdjustEnabled || station.AutoAdjustNoProfitEnabled {
-		if err := s.applyAutomaticAdjustments(ctx, station); err != nil {
-			_ = s.stations.SetSyncError(station.ID, err.Error())
-			return err
-		}
-	}
-	if station.AutoPriorityEnabled {
-		if err := s.applyAutomaticPriorities(ctx, station); err != nil {
-			_ = s.stations.SetSyncError(station.ID, err.Error())
-			return err
-		}
-	}
-	// 快照同步刚刷新首字延迟样本，此时执行账号动态监测的关闭判断与“分组最少保留账号数”补开。
-	if err := s.applyDynamicMonitor(ctx, station); err != nil {
-		_ = s.stations.SetSyncError(station.ID, err.Error())
-		return err
-	}
+	s.queueSnapshotWork(relaySnapshotInput{
+		station: *station, apiKey: apiKey, accounts: accounts, groups: groups, identities: localAccounts,
+		revision: s.stationSourceRevision(station.ID),
+	})
 	return nil
 }
 
 // SyncRates probes billing declarations and updates only the local account
 // multiplier fields. Snapshot membership and latency data remain untouched.
 func (s *Service) SyncRates(ctx context.Context, stationID uint) error {
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
-	station, err := s.stations.FindByID(stationID)
+	probeUnlock, err := s.lockStationProbe(ctx, stationID)
 	if err != nil {
 		return err
 	}
-	if err := s.checkAccountFinancialSource(*station); err != nil {
+	defer probeUnlock()
+	input, err := s.captureRateWork(ctx, stationID)
+	if err != nil {
 		return err
 	}
-	if err := s.observeStationFinancialBindings(ctx, stationID); err != nil {
-		return errors.New("保存账号历史财务关联失败，未更新倍率")
-	}
-	apiKey, err := s.cipher.Decrypt(station.APIKeyCipher)
+	// The independent probe gate orders billing POSTs with deletion and source
+	// edits. Inventory reads can proceed while these network calls are running.
+	accounts, err := s.fetchAccounts(ctx, input.station.BaseURL, input.apiKey)
 	if err != nil {
-		return fmt.Errorf("decrypt admin API key: %w", err)
-	}
-	accounts, err := s.fetchAccounts(ctx, station.BaseURL, apiKey)
-	if err != nil {
-		_ = s.stations.SetSyncError(station.ID, err.Error())
 		return err
 	}
-	if err := s.probeAPIKeyAccounts(ctx, station.BaseURL, apiKey, accounts); err != nil {
-		_ = s.stations.SetSyncError(station.ID, err.Error())
+	if err := s.probeAPIKeyAccounts(ctx, input.station.BaseURL, input.apiKey, accounts); err != nil {
 		return err
 	}
 	if len(accounts) > 0 {
-		accounts, err = s.fetchAccounts(ctx, station.BaseURL, apiKey)
+		accounts, err = s.fetchAccounts(ctx, input.station.BaseURL, input.apiKey)
 		if err != nil {
-			_ = s.stations.SetSyncError(station.ID, err.Error())
 			return err
 		}
 	}
-	now := time.Now().UTC()
-	previousAccounts, err := s.stations.ListAccounts(station.ID)
-	if err != nil {
-		_ = s.stations.SetSyncError(station.ID, err.Error())
-		return fmt.Errorf("读取上一次账号成本快照失败: %w", err)
-	}
-	previousAccountByExternalID := make(map[int64]storage.RelayAccount, len(previousAccounts))
-	for _, account := range previousAccounts {
-		previousAccountByExternalID[account.ExternalID] = account
-	}
-	updates := make([]storage.RelayAccountRateUpdate, 0, len(accounts))
-	for _, account := range accounts {
-		cost, observed := upstreamProbeCost(account.Extra)
-		cost, observed = retainLastProbeCost(cost, observed, previousAccountByExternalID[account.ID])
-		source := ""
-		if cost != nil {
-			source = "upstream_probe"
-		}
-		updates = append(updates, storage.RelayAccountRateUpdate{
-			ExternalID: account.ID, RateMultiplier: cost,
-			RateSource: source, RateObservedAt: observed,
-		})
-	}
-	s.accountFinancialMu.Lock()
-	err = s.stations.UpdateAccountRates(station.ID, updates, now)
-	s.accountFinancialMu.Unlock()
-	if err != nil {
-		_ = s.stations.SetSyncError(station.ID, err.Error())
-		return err
-	}
-	if err := s.ReconcileManualChannelLinks(); err != nil {
-		_ = s.stations.SetSyncError(station.ID, err.Error())
-		return fmt.Errorf("同步手动渠道账号关联失败: %w", err)
-	}
-	if station.AutoAdjustEnabled || station.AutoAdjustNoProfitEnabled {
-		if err := s.applyAutomaticAdjustments(ctx, station); err != nil {
-			_ = s.stations.SetSyncError(station.ID, err.Error())
-			return err
-		}
-	}
-	return s.stations.SetSyncError(station.ID, "")
+	return s.commitRateWork(ctx, input, accounts, true)
 }
 
 func channelPricing(channel remoteChannel) (string, string, string, int, int, error) {
@@ -5069,65 +5023,42 @@ func (s *Service) syncAll(ctx context.Context, syncStation func(context.Context,
 // running the station-wide probe. Account groups and latency history are left
 // untouched because the operation only targets the billing declaration.
 func (s *Service) ProbeAccount(ctx context.Context, stationID uint, accountExternalID int64) error {
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
-	station, err := s.stations.FindByID(stationID)
+	probeUnlock, err := s.lockStationProbe(ctx, stationID)
 	if err != nil {
-		return errors.New("中转站不存在")
-	}
-	if err := s.checkAccountFinancialSource(*station); err != nil {
 		return err
 	}
-	if err := s.observeStationFinancialBindings(ctx, stationID); err != nil {
-		return errors.New("保存账号历史财务关联失败，未更新倍率")
-	}
-	account, err := s.stations.FindAccountByExternalID(stationID, accountExternalID)
+	defer probeUnlock()
+	input, err := s.captureRateWork(ctx, stationID)
 	if err != nil {
+		return err
+	}
+	var account *storage.RelayAccount
+	for i := range input.identities {
+		if input.identities[i].ExternalID == accountExternalID {
+			account = &input.identities[i]
+			break
+		}
+	}
+	if account == nil {
 		return errors.New("中转站账号不存在或快照已过期")
 	}
 	if !strings.EqualFold(strings.TrimSpace(account.Type), "apikey") {
 		return errors.New("只有 API Key 类型账号支持上游倍率探测")
 	}
-	apiKey, err := s.cipher.Decrypt(station.APIKeyCipher)
-	if err != nil {
-		return fmt.Errorf("decrypt admin API key: %w", err)
-	}
-	if err := s.probeAPIKeyAccounts(ctx, station.BaseURL, apiKey, []remoteAccount{{
-		ID: accountExternalID, Type: "apikey",
-	}}); err != nil {
+	input.identities = []storage.RelayAccount{*account}
+	if err := s.probeAPIKeyAccounts(ctx, input.station.BaseURL, input.apiKey, []remoteAccount{{ID: accountExternalID, Type: "apikey"}}); err != nil {
 		return err
 	}
-	accounts, err := s.fetchAccounts(ctx, station.BaseURL, apiKey)
+	remote, err := s.fetchAccount(ctx, input.station.BaseURL, input.apiKey, accountExternalID)
 	if err != nil {
 		return err
 	}
-	for _, remote := range accounts {
-		if remote.ID != accountExternalID {
-			continue
-		}
-		cost, observedAt := upstreamProbeCost(remote.Extra)
-		if cost == nil {
-			return errors.New("本次未探测到有效成本，已保留上一次成功结果")
-		}
-		source := ""
-		if cost != nil {
-			source = "upstream_probe"
-		}
-		s.accountFinancialMu.Lock()
-		err = s.stations.UpdateAccountProbe(stationID, accountExternalID, storage.RelayAccount{
-			Name: remote.Name, BaseURL: remote.Credentials.BaseURL,
-			Platform: remote.Platform, Type: remote.Type, Status: remote.Status,
-			Schedulable: remote.Schedulable, Concurrency: remote.Concurrency, Priority: remote.Priority,
-			RateMultiplier: cost, RateSource: source,
-			RateObservedAt: observedAt, SyncedAt: time.Now().UTC(),
-		})
-		s.accountFinancialMu.Unlock()
-		if err != nil {
-			return err
-		}
-		return s.ReconcileManualChannelLinks()
+	if cost, _ := upstreamProbeCost(remote.Extra); cost == nil {
+		return errors.New("本次未探测到有效成本，已保留上一次成功结果")
 	}
-	return errors.New("远端账号不存在或已被删除")
+	// Only rate columns are committed; concurrent inventory/runtime changes
+	// cannot be overwritten by the pre-probe account response.
+	return s.commitRateWork(ctx, input, []remoteAccount{*remote}, false)
 }
 
 func (s *Service) fetchGroups(ctx context.Context, baseURL, apiKey string) ([]remoteGroup, error) {
@@ -5217,18 +5148,65 @@ func (s *Service) probeAPIKeyAccounts(ctx context.Context, baseURL, apiKey strin
 // fetchAccountLatencies reads a bounded usage window for each API Key account.
 // Usage is optional telemetry: one account failing or an older Sub2API build
 // lacking the endpoint must not make an otherwise valid station sync fail.
-func (s *Service) fetchAccountLatencies(ctx context.Context, baseURL, apiKey string, accounts []remoteAccount, groups []remoteGroup) map[int64]string {
-	cacheKey := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+func (s *Service) fetchAccountLatencies(ctx context.Context, baseURL, apiKey string, accounts []remoteAccount, groups []remoteGroup, identityScope ...string) map[int64]string {
+	if ctx.Err() != nil {
+		return nil
+	}
+	eligible := false
+	for _, account := range accounts {
+		if strings.EqualFold(strings.TrimSpace(account.Type), "apikey") && strings.EqualFold(strings.TrimSpace(account.Status), "active") && account.Schedulable && account.ID > 0 {
+			eligible = true
+			break
+		}
+	}
+	if !eligible {
+		return nil
+	}
+	// Neither another credential nor a deleted/recreated account may reuse an
+	// old optional sample. The worker supplies stable local account identities.
+	type accountScope struct {
+		ID                              int64
+		BaseURL, Type, Platform, Status string
+		Schedulable                     bool
+	}
+	targets := make([]accountScope, 0, len(accounts))
+	for _, account := range accounts {
+		targets = append(targets, accountScope{account.ID, account.Credentials.BaseURL, account.Type, account.Platform, account.Status, account.Schedulable})
+	}
+	scope, _ := json.Marshal(struct {
+		Source     string
+		Identities []string
+		Accounts   []accountScope
+		Groups     []remoteGroup
+	}{monitorSourceKey(baseURL, apiKey), identityScope, targets, groups})
+	sum := sha256.Sum256(scope)
+	cacheKey := hex.EncodeToString(sum[:])
 	now := time.Now()
 	s.latencyMu.Lock()
 	if cached, ok := s.latencyCache[cacheKey]; ok && cached.ExpiresAt.After(now) {
-		result := make(map[int64]string, len(cached.Samples))
-		for accountID, samples := range cached.Samples {
-			result[accountID] = samples
-		}
 		s.latencyMu.Unlock()
-		return result
+		return nil // A skipped attempt must not manufacture a new sample time.
 	}
+	if s.latencyCache == nil {
+		s.latencyCache = make(map[string]latencyCacheEntry)
+	}
+	for key, cached := range s.latencyCache {
+		if !cached.ExpiresAt.After(now) {
+			delete(s.latencyCache, key)
+		}
+	}
+	if len(s.latencyCache) >= monitorWindowCacheEntries {
+		oldestKey := ""
+		var oldest time.Time
+		for key, cached := range s.latencyCache {
+			if oldestKey == "" || cached.ExpiresAt.Before(oldest) {
+				oldestKey, oldest = key, cached.ExpiresAt
+			}
+		}
+		delete(s.latencyCache, oldestKey)
+	}
+	// Register before I/O, including failures, to coalesce concurrent attempts.
+	s.latencyCache[cacheKey] = latencyCacheEntry{ExpiresAt: now.Add(latencyCacheTTL)}
 	s.latencyMu.Unlock()
 
 	userEmails := make(map[int64]string)
@@ -5332,9 +5310,6 @@ func (s *Service) fetchAccountLatencies(ctx context.Context, baseURL, apiKey str
 	for result := range results {
 		snapshots[result.id] = result.json
 	}
-	s.latencyMu.Lock()
-	s.latencyCache[cacheKey] = latencyCacheEntry{ExpiresAt: time.Now().Add(latencyCacheTTL), Samples: snapshots}
-	s.latencyMu.Unlock()
 	return snapshots
 }
 
@@ -5414,7 +5389,7 @@ func (s *Service) fetchAccountTrafficMetrics(ctx context.Context, baseURL, apiKe
 				}
 				// 即使两项都为空也要写入：让“近 1 小时无数据”如实清空，而不是留着过期值。
 				select {
-				case results <- storage.AccountTrafficMetrics{AccountExternalID: account.ID, CacheHitRate: cacheHitRate, SuccessRate: successRate}:
+				case results <- storage.AccountTrafficMetrics{AccountExternalID: account.ID, ObservedAt: until, CacheHitRate: cacheHitRate, SuccessRate: successRate}:
 				case <-ctx.Done():
 					return
 				}

@@ -6,37 +6,40 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/guliansheng/gateway-ops/internal/crypto"
 	"github.com/guliansheng/gateway-ops/internal/storage"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
 )
+
+func waitDynamicMonitorSnapshotWork(t *testing.T, svc *Service, stationID uint) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		svc.snapshotWorkMu.Lock()
+		_, running := svc.snapshotWork[stationID]
+		svc.snapshotWorkMu.Unlock()
+		if !running {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("station %d snapshot background work did not finish within 10 seconds", stationID)
+		case <-ticker.C:
+		}
+	}
+}
 
 // Uses an explicitly supplied disposable database, never application credentials.
 func TestDynamicMonitorServiceReopenPersistsFreshWindow(t *testing.T) {
-	dsn := os.Getenv("GATEWAYOPS_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set GATEWAYOPS_TEST_DATABASE_URL to a disposable PostgreSQL database")
-	}
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sqlDB.Close()
-	if err := db.AutoMigrate(&storage.RelayStation{}, &storage.RelayAccount{}, &storage.RelayGroup{}, &storage.RelayAccountGroup{}, &storage.RelayAccountAdjustmentLog{}); err != nil {
-		t.Fatal(err)
-	}
 	for _, mode := range []string{"timer", "minimum", "manual"} {
 		t.Run(mode, func(t *testing.T) {
+			db := financialHistoryPostgresDB(t)
 			var actions []bool
 			failNext := true
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -62,7 +65,7 @@ func TestDynamicMonitorServiceReopenPersistsFreshWindow(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = w.Write([]byte(`{"code":0,"data":null}`))
 			}))
-			defer server.Close()
+			t.Cleanup(server.Close)
 			cipher, err := crypto.NewCipher("dynamic-monitor-integration-test")
 			if err != nil {
 				t.Fatal(err)
@@ -99,6 +102,7 @@ func TestDynamicMonitorServiceReopenPersistsFreshWindow(t *testing.T) {
 				t.Fatal(err)
 			}
 			svc := NewService(repo, cipher)
+			t.Cleanup(svc.StopMonitorBackgroundWork)
 			ctx := context.Background()
 			reopen := func() error {
 				switch mode {
@@ -134,7 +138,9 @@ func TestDynamicMonitorServiceReopenPersistsFreshWindow(t *testing.T) {
 				t.Fatalf("reopen did not persist fresh boundary: %+v", state)
 			}
 			// A fresh service and the stale caller station must reload the saved boundary.
+			svc.StopMonitorBackgroundWork()
 			svc = NewService(repo, cipher)
+			t.Cleanup(svc.StopMonitorBackgroundWork)
 			for i := 0; i < 3; i++ {
 				if err := svc.ApplyDynamicMonitor(ctx, station); err != nil {
 					t.Fatal(err)
@@ -170,26 +176,6 @@ func TestDynamicMonitorServiceReopenPersistsFreshWindow(t *testing.T) {
 // Verify the real snapshot/clone paths, not just the in-memory assignment plan.
 // This database must be disposable, as in the reopen integration test above.
 func TestDynamicMonitorAccountAssignmentPersistsAcrossSnapshots(t *testing.T) {
-	dsn := os.Getenv("GATEWAYOPS_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("set GATEWAYOPS_TEST_DATABASE_URL to a disposable PostgreSQL database")
-	}
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sqlDB, err := db.DB()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sqlDB.Close()
-	if err := db.AutoMigrate(
-		&storage.RelayStation{}, &storage.RelayAccount{}, &storage.RelayGroup{},
-		&storage.RelayAccountGroup{}, &storage.RelayChannel{}, &storage.RelayChannelGroup{},
-		&storage.RelayChannelPricingChange{}, &storage.RelayAccountAdjustmentLog{},
-	); err != nil {
-		t.Fatal(err)
-	}
 	for _, test := range []struct {
 		name          string
 		batchClone    bool
@@ -204,6 +190,7 @@ func TestDynamicMonitorAccountAssignmentPersistsAcrossSnapshots(t *testing.T) {
 		{name: "batch_clone_before_baseline", batchClone: true, coldStart: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			db := financialHistoryPostgresDB(t)
 			var remoteMu sync.Mutex
 			remoteAccounts := []remoteAccount{
 				{ID: 11, Name: "source", Type: "apikey", Status: "active", GroupIDs: []int64{101, 202}},
@@ -259,7 +246,7 @@ func TestDynamicMonitorAccountAssignmentPersistsAcrossSnapshots(t *testing.T) {
 					t.Error(err)
 				}
 			}))
-			defer server.Close()
+			t.Cleanup(server.Close)
 			cipher, err := crypto.NewCipher("dynamic-monitor-assignment-test")
 			if err != nil {
 				t.Fatal(err)
@@ -287,12 +274,14 @@ func TestDynamicMonitorAccountAssignmentPersistsAcrossSnapshots(t *testing.T) {
 				t.Fatal(err)
 			}
 			svc := NewService(repo, cipher)
+			t.Cleanup(svc.StopMonitorBackgroundWork)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
 			// Seed the local snapshot before enabling monitoring, as the UI does.
 			if err := svc.SyncSnapshot(ctx, station.ID); err != nil {
 				t.Fatal(err)
 			}
+			waitDynamicMonitorSnapshotWork(t, svc, station.ID)
 			config.Enabled = true
 			if _, err := svc.SaveDynamicMonitorConfig(station.ID, config); err != nil {
 				t.Fatal(err)
@@ -311,6 +300,7 @@ func TestDynamicMonitorAccountAssignmentPersistsAcrossSnapshots(t *testing.T) {
 				if err != nil || result.SyncError != "" || result.Succeeded != 1 || result.Failed != 0 {
 					t.Fatalf("clone failed: result=%+v err=%v", result, err)
 				}
+				waitDynamicMonitorSnapshotWork(t, svc, station.ID)
 			} else {
 				remoteMu.Lock()
 				if test.delayedGroups {
@@ -321,6 +311,7 @@ func TestDynamicMonitorAccountAssignmentPersistsAcrossSnapshots(t *testing.T) {
 				if err := svc.SyncSnapshot(ctx, station.ID); err != nil {
 					t.Fatal(err)
 				}
+				waitDynamicMonitorSnapshotWork(t, svc, station.ID)
 				if test.delayedGroups {
 					stored, err := repo.FindByID(station.ID)
 					if err != nil {
@@ -335,16 +326,20 @@ func TestDynamicMonitorAccountAssignmentPersistsAcrossSnapshots(t *testing.T) {
 					if err := svc.SyncSnapshot(ctx, station.ID); err != nil {
 						t.Fatal(err)
 					}
+					waitDynamicMonitorSnapshotWork(t, svc, station.ID)
 				}
 			}
 
 			for round := 0; round < 3; round++ {
 				if round > 0 {
 					// A fresh service must reload persisted membership, with no duplicate IDs.
+					svc.StopMonitorBackgroundWork()
 					svc = NewService(repo, cipher)
+					t.Cleanup(svc.StopMonitorBackgroundWork)
 					if err := svc.SyncSnapshot(ctx, station.ID); err != nil {
 						t.Fatal(err)
 					}
+					waitDynamicMonitorSnapshotWork(t, svc, station.ID)
 				}
 				stored, err := repo.FindByID(station.ID)
 				if err != nil {
@@ -372,6 +367,7 @@ func TestDynamicMonitorAccountAssignmentPersistsAcrossSnapshots(t *testing.T) {
 			if err := svc.SyncSnapshot(ctx, station.ID); err != nil {
 				t.Fatal(err)
 			}
+			waitDynamicMonitorSnapshotWork(t, svc, station.ID)
 			stored, err := repo.FindByID(station.ID)
 			if err != nil {
 				t.Fatal(err)

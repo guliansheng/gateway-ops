@@ -32,7 +32,7 @@ type accountFinancialSourceMarkerStore interface {
 func (s *Service) EnableAccountFinancialHistory() { s.accountFinancialStore = s.stations }
 
 func (s *Service) checkAccountFinancialSource(station storage.RelayStation) error {
-	if s.accountFinancialStore != nil && station.FinancialSourceKey != "" && station.FinancialSourceKey != accountFinancialSourceKey(station.BaseURL) {
+	if station.FinancialSourceKey != "" && station.FinancialSourceKey != accountFinancialSourceKey(station.BaseURL) {
 		return errors.New("中转站来源已变更，请先成功同步账号快照；原历史财务数据保持不变")
 	}
 	return nil
@@ -315,8 +315,11 @@ func sameFinancialAttribution(archive storage.RelayAccountUsageArchive, binding 
 // snapshot replacement. Prior confirmed values are retained before any change.
 // A nil override clears only the current operator override, not durable history.
 func (s *Service) SetAccountCostOverrides(ctx context.Context, stationID uint, accountIDs []int64, override *storage.RelayAccountCostOverride) error {
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
+	unlock, err := s.lockStation(ctx, stationID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if len(accountIDs) == 0 || len(accountIDs) > 100 {
 		return errors.New("请选择 1 到 100 个账号")
 	}

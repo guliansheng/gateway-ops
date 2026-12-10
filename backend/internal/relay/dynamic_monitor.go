@@ -887,8 +887,11 @@ func (s *Service) AssignNewAccountsToRuleGroups(stationID uint, accountExternalI
 	if len(accountExternalIDs) == 0 {
 		return nil
 	}
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
+	unlock, err := s.lockStation(context.Background(), stationID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	station, err := s.stations.FindByID(stationID)
 	if err != nil {
 		return err
@@ -1150,8 +1153,11 @@ func (s *Service) SaveDynamicMonitorConfig(stationID uint, config DynamicMonitor
 	if err != nil {
 		return DynamicMonitorConfig{}, fmt.Errorf("编码动态监测规则失败: %w", err)
 	}
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
+	unlock, err := s.lockStation(context.Background(), stationID)
+	if err != nil {
+		return DynamicMonitorConfig{}, err
+	}
+	defer unlock()
 	previous, err := s.stations.FindByID(stationID)
 	if err != nil {
 		return DynamicMonitorConfig{}, err
@@ -1188,8 +1194,11 @@ func validateGroupRuleGroupRange(assignments map[string]int, groupCount int) err
 
 // ApplyDynamicMonitor 在快照同步末尾执行关闭判断与“最少保留账号”补开。
 func (s *Service) ApplyDynamicMonitor(ctx context.Context, station *storage.RelayStation) error {
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
+	unlock, err := s.lockStation(ctx, station.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return s.applyDynamicMonitor(ctx, station)
 }
 
@@ -1281,6 +1290,24 @@ func (s *Service) applyDynamicMonitor(ctx context.Context, station *storage.Rela
 		nextState.ClosedAccounts = append(nextState.ClosedAccounts, closure)
 		nextState.consumeSamples(account, now)
 	}
+	for _, externalID := range plan.Reopen {
+		account, ok := accountByExternalID[externalID]
+		if !ok {
+			continue
+		}
+		if err := s.setScheduling(ctx, station, account, accountGroups[account.ID], true, sourceDynamicMonitor); err != nil {
+			// 计划为旧记录补上的下界也不能消费失败重开的原采样状态。
+			if judged, exists := state.Judged[externalID]; exists {
+				nextState.Judged[externalID] = judged
+			} else {
+				delete(nextState.Judged, externalID)
+			}
+			failures = append(failures, fmt.Sprintf("账号 %s 保底开启调度: %v", account.Name, err))
+			continue
+		}
+		nextState.ClosedAccounts = removeDynamicMonitorClosure(nextState.ClosedAccounts, externalID)
+		nextState.consumeSamples(account, time.Now().UTC())
+	}
 	if err := s.persistDynamicMonitorStateIfChanged(station.ID, state, nextState); err != nil {
 		failures = append(failures, fmt.Sprintf("保存动态监测状态: %v", err))
 	}
@@ -1292,81 +1319,105 @@ func (s *Service) applyDynamicMonitor(ctx context.Context, station *storage.Rela
 
 // ReopenTimedDynamicAccounts 由每分钟的独立任务调用：按关闭记录里的自动开启时间开启账号。
 func (s *Service) ReopenTimedDynamicAccounts(ctx context.Context) error {
-	s.dynamicMonitorMu.Lock()
-	defer s.dynamicMonitorMu.Unlock()
 	stations, err := s.stations.List()
 	if err != nil {
 		return err
 	}
 	var failures []string
-	now := time.Now().UTC()
-	for index := range stations {
-		station := &stations[index]
-		config := ParseDynamicMonitorConfig(station.DynamicMonitorConfig)
-		if !config.Enabled {
-			continue
+	for _, station := range stations {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		state := ParseDynamicMonitorState(station.DynamicMonitorState)
-		if len(state.ClosedAccounts) == 0 {
-			continue
-		}
-		accounts, err := s.stations.ListAccounts(station.ID)
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s 读取账号快照: %v", station.Name, err))
-			continue
-		}
-		links, err := s.stations.ListAccountLinks(station.ID)
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s 读取账号分组关联: %v", station.Name, err))
-			continue
-		}
-		accountByExternalID := make(map[int64]storage.RelayAccount, len(accounts))
-		for _, account := range accounts {
-			accountByExternalID[account.ExternalID] = account
-		}
-		groupByLocalID := make(map[uint]storage.RelayGroup)
-		if groups, err := s.stations.ListGroups(station.ID); err == nil {
-			for _, group := range groups {
-				groupByLocalID[group.ID] = group
-			}
-		}
-		accountGroups := make(map[uint][]storage.RelayGroup, len(links))
-		for _, link := range links {
-			if group, ok := groupByLocalID[link.RelayGroupID]; ok {
-				accountGroups[link.RelayAccountID] = append(accountGroups[link.RelayAccountID], group)
-			}
-		}
-
-		nextState := retainedDynamicMonitorState(state, accounts)
-		for _, closure := range state.ClosedAccounts {
-			account, ok := accountByExternalID[closure.AccountExternalID]
-			// 账号已删除或已被手动开启：这条记录可以清掉。
-			if !ok {
-				continue
-			}
-			nextState.advanceJudged(account.ExternalID, closure.ClosedAt)
-			if account.Schedulable {
-				nextState.consumeSamples(account, now)
-				continue
-			}
-			deadline := dynamicMonitorClosureDeadline(closure, config)
-			if deadline == nil || now.Before(*deadline) {
-				nextState.ClosedAccounts = append(nextState.ClosedAccounts, closure)
-				continue
-			}
-			if err := s.setScheduling(ctx, station, account, accountGroups[account.ID], true, sourceDynamicMonitor); err != nil {
-				nextState.ClosedAccounts = append(nextState.ClosedAccounts, closure)
-				failures = append(failures, fmt.Sprintf("%s 账号 %s 自动开启: %v", station.Name, account.Name, err))
-				continue
-			}
-			nextState.consumeSamples(account, now)
-		}
-		if err := s.persistDynamicMonitorStateIfChanged(station.ID, state, nextState); err != nil {
-			failures = append(failures, fmt.Sprintf("%s 保存动态监测状态: %v", station.Name, err))
+		if err := s.reopenTimedDynamicStationAccounts(ctx, station.ID); err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", station.Name, err))
 		}
 	}
 	if len(failures) > 0 {
 		return fmt.Errorf("账号动态监测自动开启部分失败: %s", strings.Join(failures, "; "))
+	}
+	return nil
+}
+
+func (s *Service) reopenTimedDynamicStationAccounts(ctx context.Context, stationID uint) error {
+	unlock, err := s.lockStation(ctx, stationID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// 等待 gate 期间同步或手动操作可能已更新规则、关闭记录或来源。
+	station, err := s.stations.FindByIDContext(ctx, stationID)
+	if err != nil {
+		return err
+	}
+	if err := s.checkAccountFinancialSource(*station); err != nil {
+		return err
+	}
+	config := ParseDynamicMonitorConfig(station.DynamicMonitorConfig)
+	if !config.Enabled {
+		return nil
+	}
+	state := ParseDynamicMonitorState(station.DynamicMonitorState)
+	if len(state.ClosedAccounts) == 0 {
+		return nil
+	}
+	accounts, err := s.stations.ListAccounts(stationID)
+	if err != nil {
+		return fmt.Errorf("读取账号快照: %w", err)
+	}
+	links, err := s.stations.ListAccountLinks(stationID)
+	if err != nil {
+		return fmt.Errorf("读取账号分组关联: %w", err)
+	}
+	groups, err := s.stations.ListGroups(stationID)
+	if err != nil {
+		return fmt.Errorf("读取分组快照: %w", err)
+	}
+	accountByExternalID := make(map[int64]storage.RelayAccount, len(accounts))
+	for _, account := range accounts {
+		accountByExternalID[account.ExternalID] = account
+	}
+	groupByLocalID := make(map[uint]storage.RelayGroup, len(groups))
+	for _, group := range groups {
+		groupByLocalID[group.ID] = group
+	}
+	accountGroups := make(map[uint][]storage.RelayGroup, len(links))
+	for _, link := range links {
+		if group, ok := groupByLocalID[link.RelayGroupID]; ok {
+			accountGroups[link.RelayAccountID] = append(accountGroups[link.RelayAccountID], group)
+		}
+	}
+
+	now := time.Now().UTC()
+	var failures []string
+	nextState := retainedDynamicMonitorState(state, accounts)
+	for _, closure := range state.ClosedAccounts {
+		account, ok := accountByExternalID[closure.AccountExternalID]
+		// 账号已删除或已被手动开启：这条记录可以清掉。
+		if !ok {
+			continue
+		}
+		nextState.advanceJudged(account.ExternalID, closure.ClosedAt)
+		if account.Schedulable {
+			nextState.consumeSamples(account, now)
+			continue
+		}
+		deadline := dynamicMonitorClosureDeadline(closure, config)
+		if deadline == nil || now.Before(*deadline) {
+			nextState.ClosedAccounts = append(nextState.ClosedAccounts, closure)
+			continue
+		}
+		if err := s.setScheduling(ctx, station, account, accountGroups[account.ID], true, sourceDynamicMonitor); err != nil {
+			nextState.ClosedAccounts = append(nextState.ClosedAccounts, closure)
+			failures = append(failures, fmt.Sprintf("账号 %s 自动开启: %v", account.Name, err))
+			continue
+		}
+		nextState.consumeSamples(account, now)
+	}
+	if err := s.persistDynamicMonitorStateIfChanged(stationID, state, nextState); err != nil {
+		failures = append(failures, fmt.Sprintf("保存动态监测状态: %v", err))
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("%s", strings.Join(failures, "; "))
 	}
 	return nil
 }
