@@ -29,7 +29,6 @@ func monitorWindowPageLimit(ctx context.Context) int {
 
 const minCacheSampleRequests = 50
 const minCachePromptTokens = 10_000_000
-const recentCacheSampleRequests = 20
 
 const publicMonitorDefaultRange = "90m"
 
@@ -369,19 +368,13 @@ func (s *Service) fetchMonitorInterval(ctx context.Context, baseURL, key string,
 }
 
 type cacheRateSummary struct {
-	Rate               *float64
-	SampleCount        int
-	PromptTokens       int64
-	ReadTokens         int64
-	RatePromptTokens   int64
-	RateReadTokens     int64
-	RecentSampleCount  int
-	RecentPromptTokens int64
-	RecentReadTokens   int64
+	Rate         *float64
+	SampleCount  int
+	PromptTokens int64
+	ReadTokens   int64
 }
 
 type cacheRateSample struct {
-	createdAt    time.Time
 	promptTokens int64
 	readTokens   int64
 }
@@ -438,7 +431,7 @@ func buildMonitorBucketsFromEvents(events []monitorEvent, complete, cacheComplet
 		if event.stream && !isCacheSampleModelExcluded(event.model) {
 			promptTokens := event.inputTokens + event.cacheReadTokens + event.cacheCreationTokens
 			if promptTokens > 0 {
-				cacheSamples = append(cacheSamples, cacheRateSample{createdAt: event.createdAt, promptTokens: promptTokens, readTokens: event.cacheReadTokens})
+				cacheSamples = append(cacheSamples, cacheRateSample{promptTokens: promptTokens, readTokens: event.cacheReadTokens})
 			}
 		}
 		if event.firstTokenMS != nil && *event.firstTokenMS >= 0 {
@@ -487,26 +480,8 @@ func summarizeCacheRateSamples(samples []cacheRateSample, complete bool) cacheRa
 		return summary
 	}
 
-	summary.RatePromptTokens = summary.PromptTokens
-	summary.RateReadTokens = summary.ReadTokens
-	overallRate := float64(summary.ReadTokens) / float64(summary.PromptTokens)
-	summary.Rate = &overallRate
-
-	if len(samples) < recentCacheSampleRequests {
-		return summary
-	}
-	recent := latestMonitorItems(samples, recentCacheSampleRequests, func(sample cacheRateSample) time.Time { return sample.createdAt })
-	for _, sample := range recent {
-		summary.RecentSampleCount++
-		summary.RecentPromptTokens += sample.promptTokens
-		summary.RecentReadTokens += sample.readTokens
-	}
-	recentRate := float64(summary.RecentReadTokens) / float64(summary.RecentPromptTokens)
-	if recentRate > overallRate {
-		summary.Rate = &recentRate
-		summary.RatePromptTokens = summary.RecentPromptTokens
-		summary.RateReadTokens = summary.RecentReadTokens
-	}
+	rate := float64(summary.ReadTokens) / float64(summary.PromptTokens)
+	summary.Rate = &rate
 	return summary
 }
 

@@ -37,7 +37,7 @@ func publicMonitorCompleteSummary(view PublicGroupMonitor) *PublicGroupMonitorLa
 		}
 	}
 	// Use the existing status classification rather than reclassifying a
-	// historical sample from current metadata or a shorter recent-call sample.
+	// historical sample from current metadata.
 	frame := view
 	setPublicMonitorSummary(&frame, true)
 	summary.Summary = frame.Summary

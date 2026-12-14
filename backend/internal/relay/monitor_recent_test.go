@@ -40,17 +40,22 @@ func TestLatestMonitorItemsMatchesStableSort(t *testing.T) {
 	}
 }
 
-func TestRecentCacheTiedBoundaryKeepsStableWeights(t *testing.T) {
+func TestCacheRateUsesAllSampleWeightsRegardlessOfOrder(t *testing.T) {
 	samples := make([]cacheRateSample, 60)
 	for index := range samples {
-		samples[index] = cacheRateSample{createdAt: time.Unix(100, 0), promptTokens: 300_000}
-		if index < recentCacheSampleRequests {
+		samples[index] = cacheRateSample{promptTokens: 300_000}
+		if index < 20 {
 			samples[index].readTokens = 300_000
 		}
 	}
-	summary := summarizeCacheRateSamples(samples, true)
-	if summary.RecentReadTokens != 6_000_000 || summary.RecentPromptTokens != 6_000_000 || summary.Rate == nil || *summary.Rate != 1 {
-		t.Fatalf("equal-time cache sample weights changed: %+v", summary)
+	for pass := 0; pass < 2; pass++ {
+		summary := summarizeCacheRateSamples(samples, true)
+		if summary.ReadTokens != 6_000_000 || summary.PromptTokens != 18_000_000 || summary.Rate == nil || *summary.Rate != float64(1)/3 {
+			t.Fatalf("whole-window cache sample weights changed: %+v", summary)
+		}
+		for left, right := 0, len(samples)-1; left < right; left, right = left+1, right-1 {
+			samples[left], samples[right] = samples[right], samples[left]
+		}
 	}
 }
 

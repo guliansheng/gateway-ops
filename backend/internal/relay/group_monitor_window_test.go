@@ -13,14 +13,13 @@ import (
 
 func TestMonitorBucketsKeepAllRequestsAndFiveMinuteBoundaries(t *testing.T) {
 	now := time.Date(2026, 10, 21, 12, 3, 0, 0, time.UTC)
-	first := int64(1000)
 	usage := make([]monitorEvent, 0, 82)
 	for index := 0; index < 80; index++ {
-		readTokens := int64(100_000)
+		readTokens, firstToken := int64(100_000), int64(1000)
 		if index >= 40 {
-			readTokens = 300_000
+			readTokens, firstToken = 300_000, 100
 		}
-		usage = append(usage, monitorEvent{success: true, createdAt: now.Add(-time.Duration(80-index) * time.Second), requestID: fmt.Sprint(index), firstTokenMS: &first, stream: true, cacheReadTokens: readTokens, inputTokens: 100_000})
+		usage = append(usage, monitorEvent{success: true, createdAt: now.Add(-time.Duration(80-index) * time.Second), requestID: fmt.Sprint(index), firstTokenMS: &firstToken, stream: true, cacheReadTokens: readTokens, inputTokens: 100_000})
 	}
 	usage = append(usage, monitorEvent{success: true, createdAt: now.Add(-time.Minute), requestID: "sync-with-large-cache", cacheReadTokens: 100_000, inputTokens: 100_000})
 	usage = append(usage, monitorEvent{success: true, createdAt: time.Date(2026, 10, 21, 10, 35, 0, 0, time.UTC)})
@@ -41,14 +40,11 @@ func TestMonitorBucketsKeepAllRequestsAndFiveMinuteBoundaries(t *testing.T) {
 	if last.Total != 82 || last.SuccessCount != 81 || last.FailureCount != 1 {
 		t.Fatalf("last bucket = %#v", last)
 	}
-	if cache == nil || *cache != 0.75 || latency == nil || *latency != 1000 {
+	if cache == nil || *cache != float64(16_000_000)/24_000_000 || latency == nil || *latency != 550 {
 		t.Fatalf("cache=%v latency=%v", cache, latency)
 	}
 	if cacheSummary.SampleCount != 80 || cacheSummary.PromptTokens != 24_000_000 || cacheSummary.ReadTokens != 16_000_000 {
 		t.Fatalf("window cache samples = %d/%d/%d", cacheSummary.SampleCount, cacheSummary.PromptTokens, cacheSummary.ReadTokens)
-	}
-	if cacheSummary.RatePromptTokens != 8_000_000 || cacheSummary.RateReadTokens != 6_000_000 || cacheSummary.RecentSampleCount != recentCacheSampleRequests {
-		t.Fatalf("selected recent cache summary = %#v", cacheSummary)
 	}
 	if last.Availability == nil || *last.Availability != float64(81)/82 {
 		t.Fatalf("availability = %v", last.Availability)
@@ -166,35 +162,26 @@ func TestCacheThresholdAppliesAcrossSelectedWindowAndBucketsExposeNoCacheFields(
 
 }
 
-func TestRecentCacheRateUsesNewestTwentyEligibleSamples(t *testing.T) {
-	now := time.Date(2026, 10, 21, 12, 3, 0, 0, time.UTC)
+func TestCacheRateUsesWholeWindowEvenWhenRecentSamplesAreHigher(t *testing.T) {
 	samples := make([]cacheRateSample, 0, 60)
 	for index := 0; index < 60; index++ {
 		readTokens := int64(50_000)
-		createdAt := now.Add(-time.Duration(100-index) * time.Second)
 		if index >= 40 {
 			readTokens = 150_000
-			createdAt = now.Add(-time.Duration(20-(index-40)) * time.Second)
 		}
-		samples = append(samples, cacheRateSample{createdAt: createdAt, promptTokens: 200_000, readTokens: readTokens})
+		samples = append(samples, cacheRateSample{promptTokens: 200_000, readTokens: readTokens})
 	}
 
 	summary := summarizeCacheRateSamples(samples, true)
-	if summary.Rate == nil || *summary.Rate != 0.75 {
-		t.Fatalf("selected cache rate = %v, want 75%%", summary.Rate)
+	if summary.Rate == nil || *summary.Rate != float64(5_000_000)/12_000_000 {
+		t.Fatalf("selected-window cache rate = %v, want 5/12", summary.Rate)
 	}
 	if summary.SampleCount != 60 || summary.PromptTokens != 12_000_000 || summary.ReadTokens != 5_000_000 {
 		t.Fatalf("window totals = %#v", summary)
 	}
-	if summary.RecentSampleCount != recentCacheSampleRequests || summary.RecentPromptTokens != 4_000_000 || summary.RecentReadTokens != 3_000_000 {
-		t.Fatalf("recent batch = %#v", summary)
-	}
-	if summary.RatePromptTokens != summary.RecentPromptTokens || summary.RateReadTokens != summary.RecentReadTokens {
-		t.Fatalf("display-rate weights do not match recent batch: %#v", summary)
-	}
 }
 
-func TestRecentCacheRateFallsBackToOverallWhenNotHigher(t *testing.T) {
+func TestCacheRateAlwaysUsesWholeWindow(t *testing.T) {
 	for _, test := range []struct {
 		name       string
 		oldRead    int64
@@ -202,7 +189,8 @@ func TestRecentCacheRateFallsBackToOverallWhenNotHigher(t *testing.T) {
 		wantRate   float64
 	}{
 		{name: "equal", oldRead: 100_000, recentRead: 100_000, wantRate: 0.5},
-		{name: "lower", oldRead: 150_000, recentRead: 50_000, wantRate: float64(7) / 12},
+		{name: "recent lower", oldRead: 150_000, recentRead: 50_000, wantRate: float64(7) / 12},
+		{name: "recent higher", oldRead: 50_000, recentRead: 150_000, wantRate: float64(5) / 12},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			samples := make([]cacheRateSample, 0, 60)
@@ -211,38 +199,31 @@ func TestRecentCacheRateFallsBackToOverallWhenNotHigher(t *testing.T) {
 				if index >= 40 {
 					readTokens = test.recentRead
 				}
-				samples = append(samples, cacheRateSample{createdAt: time.Unix(int64(index), 0), promptTokens: 200_000, readTokens: readTokens})
+				samples = append(samples, cacheRateSample{promptTokens: 200_000, readTokens: readTokens})
 			}
 			summary := summarizeCacheRateSamples(samples, true)
 			if summary.Rate == nil || *summary.Rate != test.wantRate {
 				t.Fatalf("cache rate = %v, want %v", summary.Rate, test.wantRate)
 			}
-			if summary.RatePromptTokens != summary.PromptTokens || summary.RateReadTokens != summary.ReadTokens {
-				t.Fatalf("fallback should use overall token weights: %#v", summary)
-			}
 		})
 	}
 }
 
-func TestRecentBatchCannotBypassOverallCacheThreshold(t *testing.T) {
+func TestCacheRateThresholdUsesWholeWindow(t *testing.T) {
 	samples := make([]cacheRateSample, 0, minCacheSampleRequests+1)
 	for index := 0; index < minCacheSampleRequests+1; index++ {
 		promptTokens := int64(196_078)
 		if index == 0 {
 			promptTokens = 196_100
 		}
-		readTokens := int64(0)
-		if index >= minCacheSampleRequests+1-recentCacheSampleRequests {
-			readTokens = promptTokens
-		}
-		samples = append(samples, cacheRateSample{createdAt: time.Unix(int64(index), 0), promptTokens: promptTokens, readTokens: readTokens})
+		samples = append(samples, cacheRateSample{promptTokens: promptTokens, readTokens: promptTokens})
 	}
 	summary := summarizeCacheRateSamples(samples, true)
 	if summary.PromptTokens != minCachePromptTokens {
 		t.Fatalf("fixture prompt tokens = %d, want exact threshold %d", summary.PromptTokens, minCachePromptTokens)
 	}
 	if summary.Rate != nil || cacheSampleStatus(summary.SampleCount, summary.PromptTokens, true) != cacheSampleStatusInsufficient {
-		t.Fatalf("recent high cache rate bypassed overall threshold: %#v", summary)
+		t.Fatalf("cache rate bypassed overall threshold: %#v", summary)
 	}
 }
 

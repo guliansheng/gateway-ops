@@ -249,6 +249,12 @@ func legacyPublicMonitorScope(station storage.RelayStation, groups []storage.Rel
 
 func projectPublicMonitorMetadata(view PublicGroupMonitor, inputs publicMonitorInputs) (PublicGroupMonitor, bool) {
 	view = clonePublicGroupMonitor(view)
+	// Older persisted projections used a recent-call cache rate when it exceeded
+	// the selected-window rate. Their full-window token totals are still stored,
+	// so normalize both group cards and any summary derived from this frame.
+	for i := range view.Groups {
+		normalizePublicMonitorCacheRate(&view.Groups[i])
+	}
 	byID := make(map[int64]PublicGroupMonitorGroup, len(view.Groups))
 	for _, group := range view.Groups {
 		if _, duplicate := byID[group.ExternalID]; duplicate {
@@ -289,6 +295,19 @@ func projectPublicMonitorMetadata(view PublicGroupMonitor, inputs publicMonitorI
 	}
 	setPublicMonitorSummary(&view, view.SummaryComplete)
 	return view, true
+}
+
+func normalizePublicMonitorCacheRate(group *PublicGroupMonitorGroup) {
+	if group == nil {
+		return
+	}
+	group.CacheRatePromptTokens, group.CacheRateReadTokens = group.CachePromptTokens, group.CacheReadTokens
+	if group.CacheSampleStatus != cacheSampleStatusReady || group.CachePromptTokens <= 0 || group.CacheReadTokens < 0 || group.CacheReadTokens > group.CachePromptTokens {
+		group.CacheRate = nil
+		return
+	}
+	rate := float64(group.CacheReadTokens) / float64(group.CachePromptTokens)
+	group.CacheRate = &rate
 }
 
 func setPublicMonitorSummary(view *PublicGroupMonitor, complete bool) {

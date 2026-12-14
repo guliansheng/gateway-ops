@@ -132,7 +132,7 @@ func persistenceCompleteView(inputs publicMonitorInputs, at time.Time) PublicGro
 	view.Summary = PublicGroupMonitorSummary{Total: len(inputs.groups), Available: len(inputs.groups)}
 	for index := range view.Groups {
 		group := &view.Groups[index]
-		percentage, availability := 75.0, 87.5
+		percentage, availability := .75, .875
 		first, duration := int64(123), int64(456)
 		latest := at.Add(-time.Second)
 		group.Status, group.DataComplete, group.CollectionIssue = "available", true, ""

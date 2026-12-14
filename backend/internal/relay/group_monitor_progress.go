@@ -53,7 +53,7 @@ func monitorGroupFromFetch(group storage.RelayGroup, state monitorGroupFetchStat
 	var summary cacheRateSummary
 	item.Buckets, item.CacheRate, item.FirstTokenMS, summary = buildMonitorBucketsFromEvents(events, complete, state.usageOK, now, config)
 	item.CacheSampleCount, item.CachePromptTokens, item.CacheReadTokens = summary.SampleCount, summary.PromptTokens, summary.ReadTokens
-	item.CacheRatePromptTokens, item.CacheRateReadTokens = summary.RatePromptTokens, summary.RateReadTokens
+	item.CacheRatePromptTokens, item.CacheRateReadTokens = summary.PromptTokens, summary.ReadTokens
 	item.CacheSampleStatus = cacheSampleStatus(item.CacheSampleCount, item.CachePromptTokens, state.usageOK)
 	return item
 }

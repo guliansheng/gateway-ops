@@ -41,9 +41,10 @@ func summarySnapshotCompleteView(inputs publicMonitorInputs, at time.Time) Publi
 		}
 		rate := float64(read) / float64(prompt)
 		group.CacheRate = &rate
+		group.CachePromptTokens, group.CacheReadTokens = prompt, read
 		group.CacheRatePromptTokens, group.CacheRateReadTokens = prompt, read
-		// These full-window counters intentionally differ from the recent-call
-		// fields to detect aggregation from the wrong request sample.
+		// Availability uses all requests in the selected window, not the
+		// recent calls represented by the separate success/failure counts.
 		group.Buckets[0].Total, group.Buckets[0].SuccessCount, group.Buckets[0].FailureCount = total, success, total-success
 		group.SuccessCount, group.FailureCount = 1, 0
 	}
