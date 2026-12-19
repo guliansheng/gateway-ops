@@ -36,6 +36,21 @@ func TestAccountDegradationProtocolAndMapping(t *testing.T) {
 	}
 }
 
+func TestAccountDegradationKeepsOriginalGenerationTimeout(t *testing.T) {
+	var gotTimeout time.Duration
+	chat := func(_ context.Context, _, _, _, _ string, timeout time.Duration, _ int) (string, error) {
+		gotTimeout = timeout
+		return "21", nil
+	}
+	config := storage.GroupDegradationConfig{Method: "candy", Model: "candidate"}
+	result := (&Service{}).evaluateDegradationWithGenerationTimeout(
+		context.Background(), config, storage.DefaultDegradationPromptSettings(), chat, accountDegradationGenerationTimeout,
+	)
+	if result.Status != "normal" || gotTimeout != 6*time.Minute {
+		t.Fatalf("result=%+v generation timeout=%s", result, gotTimeout)
+	}
+}
+
 func TestAccountDegradationNativeProtocols(t *testing.T) {
 	for _, protocol := range []string{"anthropic", "gemini"} {
 		t.Run(protocol, func(t *testing.T) {

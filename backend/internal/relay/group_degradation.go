@@ -19,13 +19,20 @@ const (
 	groupDegradationOutputLimit       = 1 << 20
 	groupDegradationJudgeOutputLimit  = 64 << 10
 	groupDegradationGenerationTimeout = 6 * time.Minute
+	// Pelican generation can emit a large SVG document; observed same-group
+	// successful requests occasionally take close to six minutes, so give this
+	// long-form check headroom without extending short-answer candy checks.
+	groupDegradationPelicanGenerationTimeout = 8 * time.Minute
+	accountDegradationGenerationTimeout      = 6 * time.Minute
 	// The review gets its own deadline. Generation alone regularly takes minutes,
 	// and while both steps shared one budget a complete 30KB drawing left the
 	// judge less time than it needs, which surfaced as「评审失败：模型请求超时」
 	// for drawings that were actually usable.
 	groupDegradationJudgeTimeout = 3 * time.Minute
-	groupDegradationRunTimeout   = 10 * time.Minute
-	groupDegradationLease        = 12 * time.Minute
+	groupDegradationRunTimeout   = 14 * time.Minute
+	accountDegradationRunTimeout = 10 * time.Minute
+	groupDegradationLease        = 16 * time.Minute
+	accountDegradationLease      = 12 * time.Minute
 )
 
 // Compatibility names for default-only callers/tests. Station settings are the
@@ -366,6 +373,18 @@ func (s *Service) evaluateGroupDegradationWithPrompts(ctx context.Context, baseU
 }
 
 func (s *Service) evaluateDegradation(ctx context.Context, config storage.GroupDegradationConfig, prompts storage.DegradationPromptSettings, chat func(context.Context, string, string, string, string, time.Duration, int) (string, error), secrets ...string) storage.GroupDegradationResult {
+	method := config.RunMethod
+	if method == "" {
+		method = config.Method
+	}
+	generationTimeout := groupDegradationGenerationTimeout
+	if method == "pelican" || method == "both" {
+		generationTimeout = groupDegradationPelicanGenerationTimeout
+	}
+	return s.evaluateDegradationWithGenerationTimeout(ctx, config, prompts, chat, generationTimeout, secrets...)
+}
+
+func (s *Service) evaluateDegradationWithGenerationTimeout(ctx context.Context, config storage.GroupDegradationConfig, prompts storage.DegradationPromptSettings, chat func(context.Context, string, string, string, string, time.Duration, int) (string, error), generationTimeout time.Duration, secrets ...string) storage.GroupDegradationResult {
 	judgeModel := config.JudgeModel
 	if judgeModel == "" {
 		judgeModel = config.Model
@@ -379,7 +398,7 @@ func (s *Service) evaluateDegradation(ctx context.Context, config storage.GroupD
 	if method == "candy" {
 		prompt = prompts.CandyPrompt
 	}
-	output, err := chat(ctx, config.Model, config.Effort, "", prompt, groupDegradationGenerationTimeout, groupDegradationOutputLimit)
+	output, err := chat(ctx, config.Model, config.Effort, "", prompt, generationTimeout, groupDegradationOutputLimit)
 	if err != nil {
 		result.Reason = "生成失败：" + err.Error()
 		return result

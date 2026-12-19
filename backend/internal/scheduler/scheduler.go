@@ -541,9 +541,9 @@ func (s *Scheduler) runGroupDegradation() {
 	}
 	defer s.groupDegradationRunning.Store(false)
 	// Independent of relaySyncMu: model generation must not delay snapshots. The
-	// cap sits just above the relay's ten-minute run budget so a run is never cut
-	// short between generation and its detached review step.
-	ctx, cancel := context.WithTimeout(context.Background(), 11*time.Minute)
+	// cap sits just above the relay's fourteen-minute group-check budget so a run
+	// is never cut short between generation and its detached review step.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 	if err := s.relay.RunDueGroupDegradation(ctx); err != nil {
 		s.log.Warn("group degradation checks failed", "err", err)

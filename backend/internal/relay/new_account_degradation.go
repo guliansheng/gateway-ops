@@ -126,7 +126,7 @@ func (s *Service) runNewAccountDegradationTask(ctx context.Context, task storage
 		return "pending", "并发池忙，确认未发送请求；等待下一轮", 0, ""
 	}
 	defer release()
-	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), groupDegradationRunTimeout)
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountDegradationRunTimeout)
 	defer cancel()
 	judge := ""
 	if template.Method != "candy" {
@@ -151,7 +151,7 @@ func (s *Service) runNewAccountDegradationTask(ctx context.Context, task storage
 		if runCtx.Err() != nil {
 			return "failed", "自动降智测试已达到运行时限；不会自动重试", resultID, resultJSON
 		}
-		claimed, claimErr := s.stations.ClaimAccountDegradation(runCtx, task.StationID, task.AccountExternalID, groupDegradationLease)
+		claimed, claimErr := s.stations.ClaimAccountDegradation(runCtx, task.StationID, task.AccountExternalID, accountDegradationLease)
 		if errors.Is(claimErr, storage.ErrGroupDegradationBusy) && len(ids) == 0 {
 			return "pending", "账号测试忙，确认未发送请求；等待下一轮", 0, ""
 		}

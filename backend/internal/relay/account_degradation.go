@@ -50,7 +50,7 @@ func (s *Service) RunAccountDegradation(ctx context.Context, stationID uint, acc
 		return storage.AccountDegradationResult{}, storage.ErrGroupDegradationBusy
 	}
 	defer release()
-	claimed, err := s.stations.ClaimAccountDegradation(ctx, stationID, accountID, groupDegradationLease)
+	claimed, err := s.stations.ClaimAccountDegradation(ctx, stationID, accountID, accountDegradationLease)
 	if err != nil {
 		return storage.AccountDegradationResult{}, err
 	}
@@ -58,7 +58,7 @@ func (s *Service) RunAccountDegradation(ctx context.Context, stationID uint, acc
 }
 
 func (s *Service) runClaimedAccountDegradation(ctx context.Context, stationID uint, accountID int64, claimed storage.AccountDegradationRun, config storage.GroupDegradationConfig, fallback string, historyLimit int) (storage.AccountDegradationResult, error) {
-	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), groupDegradationRunTimeout)
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), accountDegradationRunTimeout)
 	defer cancel()
 	return s.runClaimedAccountDegradationInContext(runCtx, stationID, accountID, claimed, config, fallback, historyLimit)
 }
@@ -102,7 +102,7 @@ func (s *Service) runClaimedAccountDegradationInContext(runCtx context.Context, 
 				}
 				return client.degradationChat(callCtx, endpoint, key, model, effort, system, prompt, timeout, limit, protocol)
 			}
-			result.GroupDegradationResult = s.evaluateDegradation(runCtx, config, prompts, chat, secrets...)
+			result.GroupDegradationResult = s.evaluateDegradationWithGenerationTimeout(runCtx, config, prompts, chat, accountDegradationGenerationTimeout, secrets...)
 		}
 	}
 	result.StartedAt = &started
@@ -129,7 +129,7 @@ func (s *Service) RunDueAccountDegradation(ctx context.Context) error {
 		return nil
 	}
 	defer release()
-	configs, err := s.stations.ClaimDueAccountDegradation(ctx, 4, groupDegradationLease)
+	configs, err := s.stations.ClaimDueAccountDegradation(ctx, 4, accountDegradationLease)
 	if err != nil {
 		return err
 	}
@@ -137,7 +137,7 @@ func (s *Service) RunDueAccountDegradation(ctx context.Context) error {
 	for _, scheduled := range configs {
 		method := scheduled.RunMethod
 		config := storage.GroupDegradationConfig{Enabled: true, Method: scheduled.Method, RunMethod: method, Model: scheduled.Model, JudgeModel: scheduled.JudgeModel, Effort: scheduled.Effort, Protocol: scheduled.Protocol, HistoryLimit: scheduled.HistoryLimit}
-		claimed, claimErr := s.stations.ClaimAccountDegradation(ctx, scheduled.StationID, scheduled.AccountExternalID, groupDegradationLease)
+		claimed, claimErr := s.stations.ClaimAccountDegradation(ctx, scheduled.StationID, scheduled.AccountExternalID, accountDegradationLease)
 		if claimErr != nil {
 			combined = errors.Join(combined, claimErr)
 			completeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)

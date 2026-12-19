@@ -286,13 +286,13 @@ func TestGroupDegradationManualCancellationAndCronCancellation(t *testing.T) {
 							claimedToken = value
 						}
 					case time.Time:
-						if until := time.Until(value); until > 11*time.Minute && until <= 12*time.Minute {
+						if until := time.Until(value); until > 15*time.Minute && until <= 16*time.Minute {
 							claimedUntil = value
 						}
 					}
 				}
 				if claimedToken == "" || claimedUntil.IsZero() {
-					t.Errorf("claim did not create a twelve-minute lease: %+v", args)
+					t.Errorf("claim did not create a sixteen-minute lease: %+v", args)
 				}
 			}})
 			// The run starts after the claim commits; cancel during credential
@@ -300,8 +300,8 @@ func TestGroupDegradationManualCancellationAndCronCancellation(t *testing.T) {
 			steps = append(steps,
 				degradationRunSQLStep{contains: `FROM "relay_stations"`, columns: []string{"id"}, rows: [][]driver.Value{{int64(1)}}, check: func(ctx context.Context, _ string, _ []driver.NamedValue) {
 					deadline, ok := ctx.Deadline()
-					if !ok || time.Until(deadline) > 10*time.Minute || time.Until(deadline) < 9*time.Minute || ctx.Value(contextKey("request")) != "kept" {
-						t.Fatal("run context must preserve values and have a ten-minute timeout")
+					if !ok || time.Until(deadline) > 14*time.Minute || time.Until(deadline) < 13*time.Minute || ctx.Value(contextKey("request")) != "kept" {
+						t.Fatal("run context must preserve values and have a fourteen-minute timeout")
 					}
 				}},
 				degradationRunSQLStep{contains: `FROM "degradation_prompt_settings"`, columns: []string{"candy_prompt", "candy_expected_answer", "pelican_prompt"}, rows: [][]driver.Value{{"question", "42", "draw"}}},

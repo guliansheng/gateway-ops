@@ -427,8 +427,12 @@ func TestGroupDegradationEvaluateInjectedChat(t *testing.T) {
 					if method == "pelican" {
 						want = prompts.PelicanPrompt
 					}
-					if model != "candidate" || system != "" || prompt != want || timeout != 6*time.Minute || limit != groupDegradationOutputLimit {
-						t.Fatalf("wrong generation arguments: %q %q %q %v %d", model, system, prompt, timeout, limit)
+					wantTimeout := groupDegradationGenerationTimeout
+					if method == "pelican" {
+						wantTimeout = groupDegradationPelicanGenerationTimeout
+					}
+					if model != "candidate" || system != "" || prompt != want || timeout != wantTimeout || limit != groupDegradationOutputLimit {
+						t.Fatalf("wrong generation arguments: %q %q %q %v want timeout %v limit %d", model, system, prompt, timeout, wantTimeout, limit)
 					}
 					if method == "pelican" {
 						return "<html>\n  <svg id=\"injected-secret\"/>\n</html>", nil
@@ -450,8 +454,17 @@ func TestGroupDegradationEvaluateInjectedChat(t *testing.T) {
 			}
 		})
 	}
+	if groupDegradationGenerationTimeout != 6*time.Minute || groupDegradationPelicanGenerationTimeout != 8*time.Minute || groupDegradationRunTimeout != 14*time.Minute || groupDegradationLease != 16*time.Minute {
+		t.Fatal("group degradation timeout budget no longer accommodates the measured long-tail Pelican response")
+	}
 	if groupDegradationRunTimeout < groupDegradationGenerationTimeout+groupDegradationJudgeTimeout+20*time.Second || groupDegradationLease < groupDegradationRunTimeout+30*time.Second {
-		t.Fatal("run timeout and lease do not leave time for discovery and persistence")
+		t.Fatal("group run timeout and lease do not leave time for generation, review, discovery, and persistence")
+	}
+	if accountDegradationGenerationTimeout != 6*time.Minute || accountDegradationRunTimeout != 10*time.Minute || accountDegradationLease != 12*time.Minute {
+		t.Fatal("account degradation timeout budget changed unexpectedly")
+	}
+	if accountDegradationRunTimeout < accountDegradationGenerationTimeout+groupDegradationJudgeTimeout+20*time.Second || accountDegradationLease < accountDegradationRunTimeout+30*time.Second {
+		t.Fatal("account run timeout and lease do not leave time for generation, review, and persistence")
 	}
 }
 
