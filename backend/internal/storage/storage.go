@@ -132,6 +132,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&relayMonitorCoverageRow{},
 		&RelayPublicPricingSnapshot{},
 		&RelayUserAutoDisableLog{},
+		&RelayDistillationObservation{},
 		&RelayRegistrationAuditEvidence{},
 		&RelayGroup{},
 		&GroupDegradationConfig{},
