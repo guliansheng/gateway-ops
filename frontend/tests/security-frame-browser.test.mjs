@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 // documents and API fixtures are intercepted; child HTML/assets are real.
 const pw = await import(process.env.PLAYWRIGHT_MODULE_PATH || 'playwright')
 const chromium = pw.chromium || pw.default.chromium
-const target = process.env.SECURITY_TEST_TARGET || 'https://gatewayops.qidian7.de5.net'
+const target = process.env.SECURITY_TEST_TARGET || 'https://gls.ccwu.cc'
 const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] })
 const context = await browser.newContext()
 const fixturePath = '/__gatewayops_security_frame_test'
