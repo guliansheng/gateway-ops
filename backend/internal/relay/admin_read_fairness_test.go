@@ -37,7 +37,7 @@ func fairAdminReadWaitState(t *testing.T, svc *Service, condition func(*adminRea
 	t.Fatal("fair admin read queue state timed out")
 }
 
-func TestAdminReadFairnessContextHasOnlyTwoInternalClasses(t *testing.T) {
+func TestAdminReadFairnessContextAcceptsOnlyInternalClasses(t *testing.T) {
 	base := context.Background()
 	cases := []struct {
 		ctx  context.Context
@@ -45,6 +45,9 @@ func TestAdminReadFairnessContextHasOnlyTwoInternalClasses(t *testing.T) {
 	}{
 		{base, adminReadOther},
 		{withFinancialAdminRead(base), adminReadFinancial},
+		{withMonitorAdminRead(base), adminReadMonitor},
+		{withMonitorAdminRead(withFinancialAdminRead(base)), adminReadFinancial},
+		{withFinancialAdminRead(withMonitorAdminRead(base)), adminReadFinancial},
 		{context.WithValue(base, "financial", true), adminReadOther},
 		{context.WithValue(base, adminReadClassContextKey{}, "financial"), adminReadOther},
 		{context.WithValue(base, adminReadClassContextKey{}, adminReadClass(255)), adminReadOther},
@@ -133,6 +136,103 @@ func TestAdminReadFairnessHTTPThreeToOneFIFOAndBorrowing(t *testing.T) {
 	}
 	if len(svc.monitorPageSlots) != 0 {
 		t.Fatal("weighted or borrowed reads leaked global slots")
+	}
+}
+
+func TestAdminReadFairnessHTTPMonitorAlternatesWithinOrdinaryShare(t *testing.T) {
+	t.Parallel()
+	server, starts := adminReadBudgetFixture(t)
+	svc := NewService(nil, nil)
+	svc.adminReadInterval = 8 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	source := monitorSourceKey(server.URL, "shared-key")
+	svc.channelStatisticsBudgetMu.Lock()
+	svc.channelStatisticsNextRead = map[string]time.Time{source: time.Now().Add(time.Hour)}
+	svc.channelStatisticsBudgetMu.Unlock()
+
+	paths := []string{"o0", "o1", "o2", "o3", "o4", "o5", "m0", "m1", "f0", "f1", "f2", "f3", "f4", "f5"}
+	results := make(chan error, len(paths))
+	var workers sync.WaitGroup
+	defer func() { cancel(); workers.Wait() }()
+	for i, path := range paths {
+		callCtx, kind := ctx, "get"
+		if strings.HasPrefix(path, "m") {
+			kind = "monitor"
+		} else if strings.HasPrefix(path, "f") {
+			callCtx, kind = withFinancialAdminRead(ctx), "financial"
+		}
+		workers.Add(1)
+		go func(path, kind string, callCtx context.Context) {
+			defer workers.Done()
+			results <- adminReadBudgetCall(callCtx, svc, server.URL+"/"+path, "shared-key", kind)
+		}(path, kind, callCtx)
+		queued := i + 1
+		fairAdminReadWaitState(t, svc, func(state *adminReadFairnessState) bool { return state.queued == queued })
+	}
+	svc.channelStatisticsBudgetMu.Lock()
+	svc.channelStatisticsNextRead[source] = time.Now()
+	svc.signalFairAdminReadsLocked()
+	svc.channelStatisticsBudgetMu.Unlock()
+
+	var order []string
+	var previous time.Time
+	for range paths {
+		start := adminReadBudgetReceive(t, starts)
+		order = append(order, strings.TrimPrefix(start.path, "/"))
+		if !previous.IsZero() && start.at.Sub(previous) < svc.adminReadInterval/2 {
+			t.Fatal("monitor lane bypassed the shared source pacing")
+		}
+		previous = start.at
+	}
+	want := []string{"f0", "f1", "f2", "m0", "f3", "f4", "f5", "o0", "m1", "o1", "o2", "o3", "o4", "o5"}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("monitor/metadata rotation with financial weight=%v, want %v", order, want)
+	}
+	for range paths {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(svc.monitorPageSlots) != 0 {
+		t.Fatal("monitor rotation leaked a global HTTP slot")
+	}
+}
+
+func TestAdminReadFairnessMonitorQueueCapacityAndCancellation(t *testing.T) {
+	t.Parallel()
+	svc := NewService(nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	endpoint, key := "https://monitor-capacity.example.test", "key"
+	source := monitorSourceKey(endpoint, key)
+	var waiters []*adminReadFairWaiter
+	defer func() {
+		for _, waiter := range waiters {
+			svc.removeFairAdminRead(waiter)
+		}
+	}()
+	for range adminReadFairnessMaxSourceQueue {
+		waiter, err := svc.enqueueFairAdminRead(withMonitorAdminRead(ctx), endpoint, key, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waiters = append(waiters, waiter)
+	}
+	overCtx, cancelOver := context.WithTimeout(ctx, 20*time.Millisecond)
+	_, err := svc.enqueueFairAdminRead(overCtx, endpoint, key, source)
+	cancelOver()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("monitor lane bypassed the combined source queue bound: %v", err)
+	}
+	cancel()
+	svc.channelStatisticsBudgetMu.Lock()
+	svc.pruneFairAdminReadsLocked(time.Now())
+	queued := svc.adminReadFairness.queued
+	sources := len(svc.adminReadFairness.sources)
+	svc.channelStatisticsBudgetMu.Unlock()
+	if queued != 0 || sources != 0 || len(svc.monitorPageSlots) != 0 {
+		t.Fatal("canceled monitor waiters retained queue capacity or HTTP slots")
 	}
 }
 

@@ -13,6 +13,7 @@ type adminReadClass uint8
 const (
 	adminReadOther adminReadClass = iota
 	adminReadFinancial
+	adminReadMonitor
 	adminReadClassCount
 )
 
@@ -22,9 +23,16 @@ func withFinancialAdminRead(ctx context.Context) context.Context {
 	return context.WithValue(ctx, adminReadClassContextKey{}, adminReadFinancial)
 }
 
+func withMonitorAdminRead(ctx context.Context) context.Context {
+	if adminReadClassForContext(ctx) == adminReadFinancial {
+		return ctx
+	}
+	return context.WithValue(ctx, adminReadClassContextKey{}, adminReadMonitor)
+}
+
 func adminReadClassForContext(ctx context.Context) adminReadClass {
-	if class, ok := ctx.Value(adminReadClassContextKey{}).(adminReadClass); ok && class == adminReadFinancial {
-		return adminReadFinancial
+	if class, ok := ctx.Value(adminReadClassContextKey{}).(adminReadClass); ok && (class == adminReadFinancial || class == adminReadMonitor) {
+		return class
 	}
 	return adminReadOther
 }
@@ -52,6 +60,7 @@ type adminReadFairnessState struct {
 type adminReadFairSource struct {
 	queues       [adminReadClassCount][]*adminReadFairWaiter
 	financialRun int
+	lastOrdinary adminReadClass
 }
 
 type adminReadFairWaiter struct {
@@ -62,10 +71,10 @@ type adminReadFairWaiter struct {
 	queued bool
 }
 
-// acquireFairAdminRead gives each source two FIFO queues. When both are ready,
-// three financial sends are followed by one ordinary send. An empty or currently
-// slot-blocked class lends its turn, without accumulating future credits. Across
-// sources the oldest eligible queue head wins, not the fastest waking goroutine.
+// Financial sends keep their 3:1 weight against combined ordinary work. Monitor
+// pages and other ordinary reads alternate within that ordinary share, with FIFO
+// order in each lane. An idle lane lends its turn. Across sources the oldest
+// eligible lane head wins. Waiting never reserves a future grant or HTTP slot.
 func (s *Service) acquireFairAdminRead(ctx context.Context, endpoint, key string) (func(), error) {
 	source := monitorSourceKey(endpoint, key)
 	s.monitorPageOnce.Do(func() { s.monitorPageSlots = make(chan struct{}, monitorPageConcurrency) })
@@ -189,7 +198,7 @@ func (s *Service) tryFairAdminRead(waiter *adminReadFairWaiter, endpoint, key st
 	s.channelStatisticsNextRead[waiter.source] = now.Add(interval)
 	group := s.adminReadFairness.sources[waiter.source]
 	if waiter.class == adminReadFinancial {
-		if len(group.queues[adminReadOther]) > 0 {
+		if fairAdminReadOrdinaryHead(group) != nil {
 			group.financialRun = min(adminReadFinancialWeight, group.financialRun+1)
 		} else {
 			group.financialRun = 0
@@ -197,6 +206,7 @@ func (s *Service) tryFairAdminRead(waiter *adminReadFairWaiter, endpoint, key st
 		s.adminReadFairness.financialInFlight++
 	} else {
 		group.financialRun = 0
+		group.lastOrdinary = waiter.class
 	}
 	s.removeFairAdminReadLocked(waiter)
 	s.signalFairAdminReadsLocked()
@@ -231,19 +241,13 @@ func (s *Service) nextFairAdminReadLocked(now time.Time) *adminReadFairWaiter {
 			continue
 		}
 		financial := group.queues[adminReadFinancial]
-		other := group.queues[adminReadOther]
-		class := adminReadOther
-		if len(financial) > 0 && (len(other) == 0 || group.financialRun < adminReadFinancialWeight || ordinaryBlocked) {
-			class = adminReadFinancial
-		}
-		if class == adminReadOther && ordinaryBlocked {
+		head := fairAdminReadOrdinaryHead(group)
+		if len(financial) > 0 && (head == nil || group.financialRun < adminReadFinancialWeight || ordinaryBlocked) {
+			head = financial[0]
+		} else if ordinaryBlocked {
 			continue
 		}
-		queue := group.queues[class]
-		if len(queue) == 0 {
-			continue
-		}
-		if head := queue[0]; selected == nil || head.ticket < selected.ticket {
+		if head != nil && (selected == nil || head.ticket < selected.ticket) {
 			selected = head
 		}
 	}
@@ -308,7 +312,7 @@ func (s *Service) removeFairAdminReadLocked(waiter *adminReadFairWaiter) bool {
 		if waiter.class == adminReadFinancial {
 			s.adminReadFairness.financialQueued--
 		}
-		if len(group.queues[adminReadOther]) == 0 {
+		if fairAdminReadOrdinaryHead(group) == nil {
 			group.financialRun = 0
 		}
 		return true
@@ -343,8 +347,20 @@ func (s *Service) pruneFairAdminReadsLocked(now time.Time) {
 	}
 }
 
+func fairAdminReadOrdinaryHead(group *adminReadFairSource) *adminReadFairWaiter {
+	other := group.queues[adminReadOther]
+	monitor := group.queues[adminReadMonitor]
+	if len(other) > 0 && (len(monitor) == 0 || group.lastOrdinary == adminReadMonitor) {
+		return other[0]
+	}
+	if len(monitor) > 0 {
+		return monitor[0]
+	}
+	return nil
+}
+
 func fairAdminReadSourceQueued(group *adminReadFairSource) int {
-	return len(group.queues[adminReadOther]) + len(group.queues[adminReadFinancial])
+	return len(group.queues[adminReadOther]) + len(group.queues[adminReadFinancial]) + len(group.queues[adminReadMonitor])
 }
 
 func (s *Service) fairAdminReadChangedLocked() <-chan struct{} {

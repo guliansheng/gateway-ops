@@ -26,10 +26,10 @@ func (e *UpstreamRateLimitError) Unwrap() error {
 }
 
 // Admin metadata, optional telemetry, financial reads and monitor pages share
-// one source/credential budget and six actual HTTP slots. The two finite classes
-// use FIFO queues and a work-conserving 3:1 financial/ordinary grant order. Pacing
-// and fairness waits hold no slot; a grant is committed only after obtaining and
-// rechecking an available slot. Existing in-flight reads are never canceled.
+// one source/credential budget and six actual HTTP slots. Financial reads keep
+// a work-conserving 3:1 weight against ordinary work; monitor pages and metadata
+// alternate within the ordinary share, with FIFO in each lane. Pacing and fairness
+// waits hold no slot. Grants are rechecked after obtaining an available slot.
 func (s *Service) acquireAdminRead(ctx context.Context, endpoint, key string) (func(), error) {
 	return s.acquireFairAdminRead(ctx, endpoint, key)
 }
