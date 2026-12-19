@@ -24,7 +24,7 @@ const SessionRefreshThreshold = 5 * time.Minute
 
 // tokenSessionTTL token 模式下"假装"给 AuthSession 的有效期。
 // token 由用户提供，我们没法续期，这里设一年只是为了避免 SessionRefreshThreshold 把它判过期。
-// 真正失效检测靠 connector.CheckAuth + 上游 401/403。
+// 真正失效检测依赖 connector.CheckAuth 返回的明确 HTTP 401；网络错误不能证明凭据失效。
 const tokenSessionTTL = 365 * 24 * time.Hour
 
 var tokenRefreshLocks sync.Map
@@ -875,7 +875,7 @@ func (s *Service) EnsureSession(
 		}
 		// 走一次 CheckAuth 确认 token 仍有效。失败立即标 last_error，调用方往上抛错。
 		if err := conn.CheckAuth(ctx, resolved, session); err != nil {
-			if c.Type == storage.ChannelTypeSub2API && strings.TrimSpace(session.RefreshToken) != "" {
+			if c.Type == storage.ChannelTypeSub2API && connector.IsUnauthorized(err) && strings.TrimSpace(session.RefreshToken) != "" {
 				progress.Start(ctx, progress.StageSession, "Access Token 无效，尝试 Refresh Token 刷新…")
 				fresh, refreshErr := s.refreshSub2APIToken(ctx, c, resolved, conn, sessionKey, session, true)
 				if refreshErr == nil {
@@ -890,9 +890,11 @@ func (s *Service) EnsureSession(
 					err = fmt.Errorf("%v；Refresh Token 刷新失败: %w", err, refreshErr)
 				}
 			}
-			msg := "token 已失效，请重新粘贴凭据：" + err.Error()
+			msg, credentialRejected := tokenCheckFailure(err)
 			progress.Fail(ctx, progress.StageSession, msg)
-			s.setCredentialError(c, msg)
+			if credentialRejected || !errors.Is(err, context.Canceled) {
+				s.setCredentialError(c, msg)
+			}
 			return nil, errors.New(msg)
 		}
 		s.setCredentialError(c, "")
@@ -918,6 +920,13 @@ func (s *Service) EnsureSession(
 		progress.OK(ctx, progress.StageSession, "会话已失效，重新登录")
 	}
 	return s.login(ctx, c, resolved, conn)
+}
+
+func tokenCheckFailure(err error) (message string, credentialRejected bool) {
+	if connector.IsUnauthorized(err) {
+		return "token 已失效，请重新粘贴凭据：" + err.Error(), true
+	}
+	return "token 校验失败，无法确认凭据状态：" + err.Error(), false
 }
 
 func (s *Service) reloadTokenChannel(c *storage.Channel) (*storage.Channel, error) {

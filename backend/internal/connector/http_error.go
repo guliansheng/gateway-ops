@@ -2,18 +2,43 @@ package connector
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
 const maxHTTPErrorSummaryRunes = 300
 
-func HTTPStatusError(statusCode int, body []byte) error {
-	summary := summarizeHTTPErrorBody(body)
-	if summary == "" {
-		return fmt.Errorf("status %d", statusCode)
+// UpstreamHTTPError preserves an upstream HTTP status so callers can tell an
+// authentication rejection from transport failures or unrelated HTTP errors.
+type UpstreamHTTPError struct {
+	StatusCode int
+	Summary    string
+}
+
+func (e *UpstreamHTTPError) Error() string {
+	if e == nil {
+		return "upstream HTTP error"
 	}
-	return fmt.Errorf("status %d: %s", statusCode, summary)
+	if e.Summary == "" {
+		return fmt.Sprintf("status %d", e.StatusCode)
+	}
+	return fmt.Sprintf("status %d: %s", e.StatusCode, e.Summary)
+}
+
+// IsUnauthorized reports an explicit HTTP 401 response. Other failures,
+// including timeouts and 403 responses, do not prove that credentials expired.
+func IsUnauthorized(err error) bool {
+	var statusErr *UpstreamHTTPError
+	return errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized
+}
+
+func HTTPStatusError(statusCode int, body []byte) error {
+	return &UpstreamHTTPError{
+		StatusCode: statusCode,
+		Summary:    summarizeHTTPErrorBody(body),
+	}
 }
 
 func summarizeHTTPErrorBody(body []byte) string {
