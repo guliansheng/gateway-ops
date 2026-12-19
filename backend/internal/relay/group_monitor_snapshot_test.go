@@ -280,15 +280,122 @@ func TestPublicMonitorRefreshGenerationCapacityAndStop(t *testing.T) {
 	}
 }
 
+func TestPublicMonitorStatisticsRefreshSerializesRangesPerStation(t *testing.T) {
+	cipher, firstInputs := snapshotFixtureInputs(t, 1)
+	_, secondInputs := snapshotFixtureInputs(t, 2)
+	secondInputs.station.BaseURL = "https://second.offline.invalid"
+	secondInputs.scope = publicMonitorScope(secondInputs.station, secondInputs.groups)
+
+	service := NewService(nil, cipher)
+	t.Cleanup(service.StopMonitorBackgroundWork)
+	service.monitorStatisticsStore = &monitorStatisticsMemoryStore{}
+	service.publicMonitorScopes = map[uint]string{firstInputs.station.ID: firstInputs.scope, secondInputs.station.ID: secondInputs.scope}
+	arrived := make(chan string, 16)
+	release := map[string]chan struct{}{
+		"offline.invalid":        make(chan struct{}),
+		"second.offline.invalid": make(chan struct{}),
+	}
+	service.client = &http.Client{Transport: snapshotTestTransport(func(request *http.Request) (*http.Response, error) {
+		arrived <- request.URL.Host
+		select {
+		case <-release[request.URL.Host]:
+		case <-request.Context().Done():
+			return nil, request.Context().Err()
+		}
+		return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})}
+
+	firstConfig, _ := monitorWindowConfigFor("24h")
+	otherRangeConfig, _ := monitorWindowConfigFor("yesterday")
+	if !service.queuePublicMonitorRefresh(firstInputs, firstConfig, 0) {
+		t.Fatal("first station refresh was not queued")
+	}
+	awaitMonitorRefreshHost(t, arrived, "offline.invalid")
+	if service.queuePublicMonitorRefresh(firstInputs, otherRangeConfig, 0) {
+		t.Fatal("same-station range refresh overlapped a running statistics refresh")
+	}
+
+	if !service.queuePublicMonitorRefresh(secondInputs, firstConfig, 0) {
+		t.Fatal("different station could not use the second refresh slot")
+	}
+	awaitMonitorRefreshHost(t, arrived, "second.offline.invalid")
+
+	close(release["offline.invalid"])
+	firstKey := fmt.Sprintf("1:24h:0:%s", firstInputs.scope)
+	awaitSnapshotRefreshFinished(t, service, firstKey)
+	close(release["second.offline.invalid"])
+	secondKey := fmt.Sprintf("2:24h:0:%s", secondInputs.scope)
+	awaitSnapshotRefreshFinished(t, service, secondKey)
+
+	if !service.queuePublicMonitorRefresh(firstInputs, otherRangeConfig, 0) {
+		t.Fatal("same-station range did not queue after the previous refresh exited")
+	}
+	awaitMonitorRefreshHost(t, arrived, "offline.invalid")
+	otherKey := fmt.Sprintf("1:yesterday:0:%s", firstInputs.scope)
+	awaitSnapshotRefreshFinished(t, service, otherKey)
+}
+
+func awaitMonitorRefreshHost(t *testing.T, arrived <-chan string, expected string) {
+	t.Helper()
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case host := <-arrived:
+			if host == expected {
+				return
+			}
+		case <-deadline.C:
+			t.Fatalf("refresh did not reach host %q", expected)
+		}
+	}
+}
+
 func TestPublicMonitorWarmupAdvancesCursorUnderSaturation(t *testing.T) {
 	_, inputs := snapshotFixtureInputs(t, 3)
 	steps := []degradationRunSQLStep{{contains: `FROM "relay_stations"`, columns: []string{"id"}, rows: [][]driver.Value{{int64(3)}}}}
 	steps = append(steps, snapshotInputSteps(inputs)...)
 	repo, _ := newDegradationRunSQL(t, steps...)
-	service := &Service{stations: repo, publicMonitorRefreshes: map[string]*publicMonitorRefresh{"busy-a": {running: true}, "busy-b": {running: true}}}
+	service := &Service{
+		stations: repo, monitorStatisticsStore: &monitorStatisticsMemoryStore{},
+		publicMonitorRefreshes:  map[string]*publicMonitorRefresh{"busy-a": {running: true}, "busy-b": {running: true}},
+		publicMonitorWarmRanges: map[uint]int{3: 2},
+	}
 	queued, err := service.WarmPublicMonitors(context.Background())
 	if err != nil || queued != 0 || service.monitorWarmCursor != 3 {
 		t.Fatalf("queued=%d cursor=%d error=%v", queued, service.monitorWarmCursor, err)
+	}
+	if service.publicMonitorWarmRanges[3] != 2 {
+		t.Fatal("saturated scan consumed a range turn without queuing work")
+	}
+}
+
+func TestPublicMonitorWarmupAdvancesAfterTheRangeActuallyQueued(t *testing.T) {
+	cipher, inputs := snapshotFixtureInputs(t, 1)
+	steps := []degradationRunSQLStep{{contains: `FROM "relay_stations"`, columns: []string{"id"}, rows: [][]driver.Value{{int64(1)}}}}
+	steps = append(steps, snapshotInputSteps(inputs)...)
+	repo, _ := newDegradationRunSQL(t, steps...)
+	service := NewService(repo, cipher)
+	t.Cleanup(service.StopMonitorBackgroundWork)
+	service.monitorStatisticsStore = &monitorStatisticsMemoryStore{}
+	service.publicMonitorWarmRanges = map[uint]int{1: 1}
+	yesterdayKey := fmt.Sprintf("1:yesterday:0:%s", inputs.scope)
+	service.publicMonitorRefreshes = map[string]*publicMonitorRefresh{
+		yesterdayKey: {revision: 0, scope: inputs.scope, nextAttempt: time.Now().Add(time.Hour)},
+	}
+	service.client = &http.Client{Transport: snapshotTestTransport(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	})}
+	queued, err := service.WarmPublicMonitors(context.Background())
+	if err != nil || queued != 1 {
+		t.Fatalf("queued=%d error=%v", queued, err)
+	}
+	awaitSnapshotRefreshFinished(t, service, fmt.Sprintf("1:24h:0:%s", inputs.scope))
+	service.publicMonitorMu.Lock()
+	next := service.publicMonitorWarmRanges[1]
+	service.publicMonitorMu.Unlock()
+	if next != 0 {
+		t.Fatalf("next range index=%d, want the range after the queued 24h turn", next)
 	}
 }
 

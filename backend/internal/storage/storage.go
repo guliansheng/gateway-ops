@@ -128,6 +128,8 @@ func AutoMigrate(db *gorm.DB) error {
 		&OperationStatisticsSnapshot{},
 		&RelayStation{},
 		&RelayPublicMonitorSnapshot{},
+		&relayMonitorMetricFact{},
+		&relayMonitorCoverageRow{},
 		&RelayPublicPricingSnapshot{},
 		&RelayUserAutoDisableLog{},
 		&RelayRegistrationAuditEvidence{},

@@ -56,6 +56,37 @@ func TestMonitorPagesBusyUsageReadsSequentially(t *testing.T) {
 	}
 }
 
+func TestMonitorPagesLiveOffsetDuplicateNeverClaimsCompleteCoverage(t *testing.T) {
+	now := time.Date(2026, 11, 30, 3, 0, 0, 0, time.UTC)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pageNumber, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		requests.Add(1)
+		page := remoteUsagePage{Page: pageNumber, PageSize: 1000, Total: 2000, Pages: 2}
+		if pageNumber == 1 {
+			for index := 0; index < 1000; index++ {
+				id := int64(2000 - index)
+				page.Items = append(page.Items, remoteUsage{ID: id, GroupID: 6, CreatedAt: now.Add(-time.Duration(2000-id) * time.Millisecond).Format(time.RFC3339Nano)})
+			}
+		} else {
+			// A live row inserted ahead of OFFSET 1000 shifted this prior row onto
+			// page two. Deduplicating it would silently omit another row while
+			// reporting complete coverage.
+			page.Items = append(page.Items, remoteUsage{ID: 1001, GroupID: 6, CreatedAt: now.Add(-999 * time.Millisecond).Format(time.RFC3339Nano)})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": page})
+	}))
+	defer server.Close()
+	service := &Service{client: server.Client(), adminReadInterval: time.Nanosecond}
+	events, err := service.fetchMonitorInterval(context.Background(), server.URL, "fake-key", 6, monitorFetchUsage, now.Add(-time.Hour), now)
+	if !errors.Is(err, errMonitorInvalidPagination) || len(events) != 1000 || requests.Load() != 2 {
+		t.Fatalf("offset duplicate: events=%d requests=%d err=%v", len(events), requests.Load(), err)
+	}
+	if len(service.monitorWindows) != 0 {
+		t.Fatal("unstable OFFSET scan claimed complete coverage")
+	}
+}
+
 func TestMonitorPagesSpeculativeErrorCannotCorruptCompleteWindow(t *testing.T) {
 	now := time.Date(2026, 11, 30, 3, 0, 0, 0, time.UTC)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

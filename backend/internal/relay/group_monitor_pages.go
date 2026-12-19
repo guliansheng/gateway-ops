@@ -171,5 +171,10 @@ func (p *monitorIntervalPages) load(ctx context.Context, endpoint string) (resul
 		}
 		result.events = errorMonitorEvents(page.Items.values, p.groupID)
 	}
+	// This is charged in the loader because the rows were actually fetched,
+	// even if the page later becomes speculative and is discarded after a 429.
+	if err := budget.claimRows(len(result.rows)); err != nil {
+		return monitorIntervalPage{}, err
+	}
 	return result, nil
 }

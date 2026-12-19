@@ -1034,6 +1034,8 @@ export interface PublicGroupMonitorGroup {
 	cache_rate_read_tokens: number
 	cache_sample_status: "ready" | "insufficient" | "incomplete"
 	first_token_ms?: number | null
+	source_collected_at?: string | null
+	source_updated_at?: string | null
 }
 
 export interface PublicGroupMonitorSummary {
@@ -1062,7 +1064,7 @@ export interface PublicGroupMonitorLastCompleteSummary {
 export interface PublicGroupMonitorView {
 	station_id: number
 	station_name: string
-	range: "90m" | "yesterday" | "24h" | "7d" | "30d"
+	range: "90m" | "yesterday" | "24h"
 	configuration_key?: string
 	updated_at: string
 	stale?: boolean

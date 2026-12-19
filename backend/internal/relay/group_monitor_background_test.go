@@ -43,6 +43,70 @@ func backgroundMonitorResponse(value any) (*http.Response, error) {
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(encoded)))}, nil
 }
 
+func TestPublicMonitorBackground90mUsesBoundedStatisticsProbeAndScopedFallback(t *testing.T) {
+	service, inputs, config := backgroundMonitorFixture(t, 2)
+	store := &monitorStatisticsMemoryStore{}
+	service.monitorStatisticsStore = store
+	started := time.Now().UTC()
+	var sharedUsageReads, scopedUsageReads atomic.Int32
+	var maxSharedPage atomic.Int32
+	service.client = &http.Client{Transport: snapshotTestTransport(func(request *http.Request) (*http.Response, error) {
+		query := request.URL.Query()
+		if request.URL.Path == "/api/v1/admin/ops/request-errors" {
+			return backgroundMonitorResponse(remoteRequestErrorPage{Page: 1, Pages: 1, PageSize: monitorWindowErrorPageSize, Items: []remoteRequestError{}})
+		}
+		if request.URL.Path != "/api/v1/admin/usage" {
+			return nil, fmt.Errorf("unexpected monitor endpoint: %s", request.URL.Path)
+		}
+		if query.Has("group_id") {
+			scopedUsageReads.Add(1)
+			return backgroundMonitorResponse(remoteUsagePage{Page: 1, Pages: 1, PageSize: monitorWindowPageSize, Items: []remoteUsage{}})
+		}
+		sharedUsageReads.Add(1)
+		page, err := strconv.Atoi(query.Get("page"))
+		if err != nil || page < 1 {
+			return nil, fmt.Errorf("invalid shared usage page %q", query.Get("page"))
+		}
+		for previous := maxSharedPage.Load(); int32(page) > previous; previous = maxSharedPage.Load() {
+			if maxSharedPage.CompareAndSwap(previous, int32(page)) {
+				break
+			}
+		}
+		date, err := time.Parse(time.DateOnly, query.Get("start_date"))
+		if err != nil {
+			return nil, fmt.Errorf("invalid UTC date filter %q", query.Get("start_date"))
+		}
+		stamp := started.Add(-time.Duration(page) * time.Second)
+		if !date.Equal(started.Truncate(24 * time.Hour)) {
+			stamp = date.Add(24*time.Hour - time.Duration(page)*time.Second)
+		}
+		return backgroundMonitorResponse(remoteUsagePage{
+			Page: page, Pages: monitorStatisticsSharedPages + 1, PageSize: monitorWindowPageSize, Total: monitorStatisticsSharedPages + 1,
+			Items: []remoteUsage{{ID: int64(date.Unix())*100 + int64(page), GroupID: int64(page%2 + 1), RequestID: fmt.Sprintf("bounded-probe-%s-%d", date.Format(time.DateOnly), page), CreatedAt: stamp.Format(time.RFC3339Nano)}},
+		})
+	})}
+
+	view, err := service.loadPublicGroupMonitor(context.Background(), inputs.station.ID, config, 0, &inputs, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if maxSharedPage.Load() != monitorStatisticsSharedPages || sharedUsageReads.Load() < monitorStatisticsSharedPages || scopedUsageReads.Load() == 0 {
+		t.Fatalf("90m did not use bounded shared probe and per-group recovery: shared=%d maxPage=%d scoped=%d", sharedUsageReads.Load(), maxSharedPage.Load(), scopedUsageReads.Load())
+	}
+	if !publicMonitorComplete(view) || !view.SummaryComplete || view.Range != publicMonitorDefaultRange || len(view.Groups) != 2 {
+		t.Fatalf("90m statistics path changed public window semantics or failed recovery: range=%q complete=%t summary=%+v groups=%d", view.Range, publicMonitorComplete(view), view.Summary, len(view.Groups))
+	}
+	for _, group := range view.Groups {
+		if len(group.Buckets) != 18 || !group.DataComplete || group.Status != "idle" {
+			t.Fatalf("90m group=%d lost strict completeness or empty-window semantics: complete=%t status=%q buckets=%d", group.ExternalID, group.DataComplete, group.Status, len(group.Buckets))
+		}
+	}
+	_, writes, _, _ := store.snapshot()
+	if len(writes) == 0 {
+		t.Fatal("90m completed reads did not persist durable interval coverage")
+	}
+}
+
 func TestPublicMonitorBackgroundCompletesMoreThanOneHundredSharedUsagePages(t *testing.T) {
 	const total = 130_001
 	const groupCount = 8
@@ -161,6 +225,7 @@ func TestPublicMonitorBackgroundScopedFallbackPublishesSuccessfulPeers(t *testin
 	service.publicMonitorSnapshotStore = store
 	latest := time.Now().UTC().Add(-time.Minute)
 	var sharedUsage, sharedErrors, scopedUsage, scopedErrors, failedReads atomic.Int32
+	var scopedByGroup [groupCount + 1]atomic.Int32
 	service.client = &http.Client{Transport: snapshotTestTransport(func(request *http.Request) (*http.Response, error) {
 		query := request.URL.Query()
 		if request.URL.Path == "/api/v1/admin/ops/request-errors" {
@@ -182,6 +247,10 @@ func TestPublicMonitorBackgroundScopedFallbackPublishesSuccessfulPeers(t *testin
 		}
 		scopedUsage.Add(1)
 		groupID, _ := strconv.ParseInt(query.Get("group_id"), 10, 64)
+		if groupID < 1 || groupID > groupCount {
+			return nil, fmt.Errorf("unexpected scoped group id: %d", groupID)
+		}
+		scopedByGroup[groupID].Add(1)
 		if groupID == 1 {
 			failedReads.Add(1)
 			return &http.Response{StatusCode: http.StatusInternalServerError, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("offline hot group failure"))}, nil
@@ -193,70 +262,133 @@ func TestPublicMonitorBackgroundScopedFallbackPublishesSuccessfulPeers(t *testin
 		return backgroundMonitorResponse(page)
 	})}
 
-	view, err := service.loadPublicGroupMonitor(context.Background(), inputs.station.ID, config, 0, &inputs, true)
+	// With no warm window, the first usage recovery batch is exactly groups 1-2.
+	// Subsequent rounds must rotate over the remaining shared-failure candidates
+	// instead of allowing the failed hot group to starve the rest of the station.
+	wantSelected := [][]int64{{1, 2}, {3, 4}, {5, 6}, {7, 8}}
+	completedAt := make(map[int64]time.Time, groupCount)
+	var previousFrame time.Time
+	for round, selected := range wantSelected {
+		view, err := service.loadPublicGroupMonitor(context.Background(), inputs.station.ID, config, 0, &inputs, true)
+		if err != nil {
+			t.Fatalf("round %d refresh: %v", round+1, err)
+		}
+		if round > 0 && !view.UpdatedAt.After(previousFrame) {
+			t.Fatalf("round %d reused or backdated the frame time: current=%s previous=%s", round+1, view.UpdatedAt, previousFrame)
+		}
+		previousFrame = view.UpdatedAt
+		if view.SummaryComplete || publicMonitorComplete(view) || view.LastCompleteSummary != nil || view.Refreshing || len(service.monitorBootstraps) != 0 {
+			t.Fatalf("round %d manufactured a complete frame or detached work", round+1)
+		}
+		if view.UpdatedAt.IsZero() || len(view.Groups) != groupCount {
+			t.Fatalf("round %d has invalid frame metadata: time=%s groups=%d", round+1, view.UpdatedAt, len(view.Groups))
+		}
+
+		selectedSet := map[int64]bool{selected[0]: true, selected[1]: true}
+		newlyComplete := 0
+		for _, group := range view.Groups {
+			if group.ExternalID == 1 {
+				wantIssue := "collecting"
+				if round == 0 {
+					wantIssue = "upstream_error"
+				}
+				if group.DataComplete || group.CollectionIssue != wantIssue || group.CacheSampleStatus != cacheSampleStatusIncomplete {
+					t.Fatalf("failed hot group claimed completion in round %d: issue=%q want=%q group=%+v", round+1, group.CollectionIssue, wantIssue, group)
+				}
+				continue
+			}
+			if !selectedSet[group.ExternalID] {
+				if previousAt, wasCompleted := completedAt[group.ExternalID]; wasCompleted && group.DataComplete {
+					if !group.UpdatedAt.Equal(previousAt) {
+						t.Fatalf("round %d rewrote unselected group's completed history %d: updated=%s want=%s", round+1, group.ExternalID, group.UpdatedAt, previousAt)
+					}
+					continue
+				}
+				if group.DataComplete || group.CollectionIssue != "collecting" {
+					t.Fatalf("round %d unselected group %d claimed new coverage: complete=%t issue=%q", round+1, group.ExternalID, group.DataComplete, group.CollectionIssue)
+				}
+				continue
+			}
+			if !group.DataComplete || !group.UpdatedAt.Equal(view.UpdatedAt) || !group.collectedAt.Equal(view.UpdatedAt) || group.CacheSampleStatus != cacheSampleStatusReady || group.CacheSampleCount != 60 || group.FirstTokenMS == nil || *group.FirstTokenMS != 321 {
+				t.Fatalf("successful peer %d in round %d lost actual completion: complete=%t issue=%s samples=%d captured=%s frame=%s", group.ExternalID, round+1, group.DataComplete, group.CollectionIssue, group.CacheSampleCount, group.UpdatedAt, view.UpdatedAt)
+			}
+			completedAt[group.ExternalID] = group.UpdatedAt
+			newlyComplete++
+		}
+		wantNewlyComplete := len(selected)
+		if selectedSet[1] {
+			wantNewlyComplete--
+		}
+		if newlyComplete != wantNewlyComplete {
+			t.Fatalf("round %d completed %d peers, want %d (excluding failed group 1)", round+1, newlyComplete, len(selected)-1)
+		}
+
+		_, writes, _ := store.observations()
+		wantWrites := len(completedAt) // only immediate completed-peer progress writes
+		if len(writes) != wantWrites {
+			t.Fatalf("round %d persisted %d rows, want %d completed-peer writes only", round+1, len(writes), wantWrites)
+		}
+		for _, write := range writes {
+			var persisted persistedPublicMonitorGroup
+			if err := json.Unmarshal([]byte(write.SnapshotJSON), &persisted); err != nil {
+				t.Fatal(err)
+			}
+			id := persisted.Group.ExternalID
+			capture, ok := completedAt[id]
+			if !ok {
+				t.Fatalf("round %d persisted failed/deferred group %d", round+1, id)
+			}
+			persistenceAssertGroupWrite(t, write, inputs, config.key, id, capture)
+		}
+		if _, ok := store.storedSnapshot(inputs.station.ID, config.key, inputs.scope); ok {
+			t.Fatalf("round %d independent completed peers manufactured a station summary", round+1)
+		}
+	}
+
+	if sharedUsage.Load() != int32(len(wantSelected)) || sharedErrors.Load() != int32(len(wantSelected)) || scopedUsage.Load() != 9 || failedReads.Load() != 2 || scopedErrors.Load() != 0 {
+		t.Fatalf("fallback exceeded bounded per-kind rotation: shared=%d/%d scoped=%d/%d failedGroup1=%d", sharedUsage.Load(), sharedErrors.Load(), scopedUsage.Load(), scopedErrors.Load(), failedReads.Load())
+	}
+	for id := int64(1); id <= groupCount; id++ {
+		want := int32(1)
+		if id == 1 {
+			want = 2 // one failed request plus the permitted transient 5xx retry
+		}
+		if got := scopedByGroup[id].Load(); got != want {
+			t.Fatalf("group %d scoped worker calls=%d, want %d", id, got, want)
+		}
+	}
+
+	// The cache's mixed projection keeps each peer's real collection time; a
+	// later round must not make an older group's history look newly collected.
+	cached, err := service.loadPublicGroupMonitor(context.Background(), inputs.station.ID, config, 0, &inputs, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if view.SummaryComplete || publicMonitorComplete(view) || view.LastCompleteSummary != nil || view.Refreshing || len(service.monitorBootstraps) != 0 {
-		t.Fatal("failed hot group manufactured a complete frame or detached work")
+	if cached.SummaryComplete || publicMonitorComplete(cached) || cached.LastCompleteSummary != nil {
+		t.Fatal("mixed-time peer history was presented as a complete station summary")
 	}
-	if sharedUsage.Load() != 1 || sharedErrors.Load() != 1 || scopedUsage.Load() != groupCount+1 || failedReads.Load() != 2 || scopedErrors.Load() != 0 {
-		t.Fatalf("fallback repeated completed work: shared=%d/%d scoped=%d/%d hot=%d", sharedUsage.Load(), sharedErrors.Load(), scopedUsage.Load(), scopedErrors.Load(), failedReads.Load())
-	}
-	for _, group := range view.Groups {
+	for _, group := range cached.Groups {
 		if group.ExternalID == 1 {
-			if group.DataComplete || group.CollectionIssue != "upstream_error" || group.CacheSampleStatus != cacheSampleStatusIncomplete {
-				t.Fatalf("failed group claimed completion: %+v", group)
+			if group.DataComplete {
+				t.Fatal("failed hot group acquired fabricated complete history")
 			}
 			continue
 		}
-		if !group.DataComplete || !group.UpdatedAt.Equal(view.UpdatedAt) || group.CacheSampleStatus != cacheSampleStatusReady || group.CacheSampleCount != 60 || group.FirstTokenMS == nil || *group.FirstTokenMS != 321 {
-			t.Fatalf("successful peer %d was discarded with failed group", group.ExternalID)
+		wantAt, ok := completedAt[group.ExternalID]
+		if !ok || !group.DataComplete || !group.UpdatedAt.Equal(wantAt) {
+			t.Fatalf("group %d history time changed: complete=%t updated=%s want=%s", group.ExternalID, group.DataComplete, group.UpdatedAt, wantAt)
 		}
 	}
-	_, progressWrites, _ := store.observations()
-	if len(progressWrites) != groupCount-1 {
-		t.Fatalf("completed peers were not saved during collection: writes=%d, want %d", len(progressWrites), groupCount-1)
-	}
-	seen := make(map[int64]bool)
-	for _, write := range progressWrites {
-		var persisted persistedPublicMonitorGroup
-		if err := json.Unmarshal([]byte(write.SnapshotJSON), &persisted); err != nil {
-			t.Fatal(err)
+	for id := int64(2); id <= groupCount; id++ {
+		scope := publicMonitorGroupScope(publicMonitorSourceScope(inputs.station), id)
+		stored, ok := store.storedSnapshot(inputs.station.ID, config.key, scope)
+		if !ok {
+			t.Fatalf("group %d has no durable completed history", id)
 		}
-		id := persisted.Group.ExternalID
-		if id <= 1 || id > groupCount || seen[id] {
-			t.Fatalf("invalid or duplicate completed peer: %d", id)
-		}
-		persistenceAssertGroupWrite(t, write, inputs, config.key, id, view.UpdatedAt)
-		seen[id] = true
+		persistenceAssertGroupWrite(t, stored, inputs, config.key, id, completedAt[id])
 	}
-	service.persistPublicMonitorGroups(context.Background(), inputs, config, 0, view)
-	_, writes, _ := store.observations()
-	if len(writes) != 2*(groupCount-1) {
-		t.Fatalf("tail save lost or duplicated peers beyond its single pass: writes=%d", len(writes))
-	}
-	tail := make(map[int64]bool)
-	for _, write := range writes[len(progressWrites):] {
-		var persisted persistedPublicMonitorGroup
-		if err := json.Unmarshal([]byte(write.SnapshotJSON), &persisted); err != nil {
-			t.Fatal(err)
-		}
-		id := persisted.Group.ExternalID
-		if !seen[id] || tail[id] {
-			t.Fatalf("tail saved an uncompleted or duplicate peer: %d", id)
-		}
-		persistenceAssertGroupWrite(t, write, inputs, config.key, id, view.UpdatedAt)
-		tail[id] = true
-	}
-	for _, progress := range progressWrites {
-		stored, ok := store.storedSnapshot(inputs.station.ID, config.key, progress.ScopeHash)
-		if !ok || stored.SnapshotJSON != progress.SnapshotJSON || !stored.SnapshotAt.Equal(progress.SnapshotAt) {
-			t.Fatal("same-timestamp tail write changed a peer's original completed projection")
-		}
-	}
-	if _, ok := store.storedSnapshot(inputs.station.ID, config.key, inputs.scope); ok {
-		t.Fatal("independent completed peers manufactured a persisted station summary")
+	if _, ok := store.storedSnapshot(inputs.station.ID, config.key, publicMonitorGroupScope(publicMonitorSourceScope(inputs.station), 1)); ok {
+		t.Fatal("failed group 1 was persisted as a complete group")
 	}
 }
 

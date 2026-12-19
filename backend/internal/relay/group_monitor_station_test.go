@@ -310,6 +310,39 @@ func TestMonitorStationDeltaUnmonitoredPaginationDoesNotEstablishCoverage(t *tes
 	}
 }
 
+func TestMonitorStationBackgroundPaginationLimitDoesNotRestartPerGroup(t *testing.T) {
+	now := time.Date(2026, 11, 30, 4, 3, 0, 0, time.UTC)
+	var usageReads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/admin/usage" {
+			id := usageReads.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": remoteUsagePage{Total: 1_000_000, Pages: 1_000_000, Items: []remoteUsage{{ID: int64(id), GroupID: 999, CreatedAt: now.Format(time.RFC3339Nano)}}}})
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"items":[],"total":0}}`))
+	}))
+	defer server.Close()
+	service := &Service{client: server.Client(), adminReadInterval: time.Nanosecond}
+	groups, monitored, config := seedStationMonitorWindows(service, server.URL, now)
+	var scopedFallbacks atomic.Int32
+	ctx := context.WithValue(context.Background(), monitorBackgroundCollectionKey{}, true)
+	ctx = context.WithValue(ctx, monitorGroupScheduleKey{}, monitorGroupScheduleFunc(func(int, monitorFetchKind) {
+		scopedFallbacks.Add(1)
+	}))
+	results, done := service.fetchMonitorStationDeltas(ctx, server.URL, "fixture-key", groups, monitored, now.Add(time.Second), config)
+	if done[monitorFetchUsage] || !done[monitorFetchErrors] || usageReads.Load() != monitorBackgroundMaxPages || len(results) != len(groups)*2 {
+		t.Fatalf("bounded background scan did not preserve partial completeness: done=%v reads=%d results=%d", done, usageReads.Load(), len(results))
+	}
+	if scopedFallbacks.Load() != 0 {
+		t.Fatalf("pagination limit restarted %d group-scoped scans", scopedFallbacks.Load())
+	}
+	for _, result := range results {
+		if result.kind == monitorFetchUsage && monitorCollectionIssue(result.err) != "pagination_limit" {
+			t.Fatalf("usage result lost incomplete reason: %q", monitorCollectionIssue(result.err))
+		}
+	}
+}
+
 func TestPublicMonitorStationDeltaFallsBackToGroupScopedMissingAttribution(t *testing.T) {
 	cipher, err := crypto.NewCipher("offline-station-monitor-fixture")
 	if err != nil {

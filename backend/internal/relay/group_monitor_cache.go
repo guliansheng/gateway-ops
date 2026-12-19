@@ -25,9 +25,10 @@ const (
 )
 
 var (
-	errMonitorPaginationLimit   = errors.New("monitor window exceeds pagination limit")
-	errMonitorInvalidPagination = errors.New("monitor window pagination ended before all declared rows were collected")
-	errMonitorInvalidResponse   = errors.New("invalid monitor window response")
+	errMonitorPaginationLimit    = errors.New("monitor window exceeds pagination limit")
+	errMonitorInvalidPagination  = errors.New("monitor window pagination ended before all declared rows were collected")
+	errMonitorInvalidResponse    = errors.New("invalid monitor window response")
+	errMonitorAmbiguousDuplicate = errors.New("monitor window contains duplicate events without stable identities")
 )
 
 // Only successfully collected intervals enter this cache. Events are private,
@@ -291,7 +292,7 @@ func monitorCollectionIssue(err error) string {
 		return "timeout"
 	case errors.Is(err, errMonitorPaginationLimit):
 		return "pagination_limit"
-	case errors.Is(err, errMonitorInvalidPagination), errors.Is(err, errMonitorInvalidResponse), errors.Is(err, errRemoteJSONResponseTooLarge):
+	case errors.Is(err, errMonitorInvalidPagination), errors.Is(err, errMonitorInvalidResponse), errors.Is(err, errMonitorAmbiguousDuplicate), errors.Is(err, errRemoteJSONResponseTooLarge):
 		return "invalid_response"
 	}
 	var status remoteHTTPStatusError

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -88,6 +89,77 @@ func TestErrorMonitorEventsOnlyIncludesUserVisibleFinalFailures(t *testing.T) {
 	}
 	if got[0].failureReason != monitorFailureUpstream {
 		t.Fatalf("failure reason = %q, want upstream response error", got[0].failureReason)
+	}
+}
+
+func TestIsUnavailableModel404Classifier(t *testing.T) {
+	cases := []struct {
+		name string
+		item remoteRequestError
+		want bool
+	}{
+		{name: "dedicated machine type", item: remoteRequestError{StatusCode: 404, Type: "model_not_found"}, want: true},
+		{name: "model ID matches requested model", item: remoteRequestError{StatusCode: 404, RequestedModel: "custom-model-v2", Message: "The model custom-model-v2 does not exist"}, want: true},
+		{name: "structured model mismatch remains counted", item: remoteRequestError{StatusCode: 404, RequestedModel: "requested-model", Message: "The model endpoint does not exist"}, want: false},
+		{name: "no ID standard phrase", item: remoteRequestError{StatusCode: 404, Message: "This model is unavailable"}, want: true},
+		{name: "model endpoint missing is not model missing", item: remoteRequestError{StatusCode: 404, RequestedModel: "gpt-5", Message: "The model endpoint was not found"}, want: false},
+		{name: "model account missing is not model missing", item: remoteRequestError{StatusCode: 404, RequestedModel: "gpt-5", Message: "The model account was not found"}, want: false},
+		{name: "explicitly named model without structured field", item: remoteRequestError{StatusCode: 404, Message: "Model arbitrary-item does not exist"}, want: true},
+		{name: "Chinese model phrase", item: remoteRequestError{StatusCode: 404, RequestedModel: "custom-model-v2", Message: "所请求的模型 custom-model-v2 不可用"}, want: true},
+		{name: "Chinese unrelated account error", item: remoteRequestError{StatusCode: 404, RequestedModel: "gpt-5", Message: "账号不存在（提示：模型不可用）"}, want: false},
+		{name: "non-404 model error remains failure", item: remoteRequestError{StatusCode: 403, Type: "model_not_found"}, want: false},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			if got := isUnavailableModel404(test.item); got != test.want {
+				t.Fatalf("isUnavailableModel404(%+v) = %t, want %t", test.item, got, test.want)
+			}
+		})
+	}
+}
+
+func TestErrorMonitorEventsExcludeOnlyModelUnavailable404(t *testing.T) {
+	base := remoteRequestError{
+		CreatedAt: "2026-08-18T12:00:00Z", ErrorPhase: "upstream", ErrorOwner: "provider",
+		StatusCode: http.StatusNotFound, GroupID: 28, RequestedModel: "gpt-5.6",
+	}
+	items := []remoteRequestError{
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "model_not_found"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Type: "MODEL-UNAVAILABLE"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Type: "model_not_found"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Type: "model_not_supported"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "模型无法使用"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "The model gpt-5.6 does not exist or you do not have access to it"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "model gpt-5.6 not supported"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "The model 'gpt-5.6' was not found"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "no such model"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "This model is unavailable"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "Requested model gpt-5.6 does not exist"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "The model gpt-5.6 is missing"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "The model endpoint was not found"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "The model account was not found"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "账号不存在（提示：模型不可用）"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "account not found"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Type: "upstream_error", Message: "account not found while resolving model credentials"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "account unavailable for model gpt-5.6"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "account for model gpt-5.6 not found"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "you do not have access to account for model gpt-5.6"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "account not found"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 403, GroupID: 28, RequestedModel: "gpt-5.6", Message: "model not found"},
+		{CreatedAt: base.CreatedAt, ErrorPhase: base.ErrorPhase, ErrorOwner: base.ErrorOwner, StatusCode: 404, GroupID: 28, RequestedModel: "gpt-5.6", Message: "resource not found"},
+	}
+	got := errorMonitorEvents(items, 28)
+	if len(got) != 11 {
+		t.Fatalf("included model-unavailable/account/resource failures = %#v, want only account/resource 404s and model 403", got)
+	}
+	group := buildPublicGroupMonitorGroupFromEvents(storage.RelayGroup{ExternalID: 28}, append([]monitorEvent{{success: true, createdAt: time.Date(2026, 8, 18, 12, 0, 0, 0, time.UTC)}}, got...), true, time.Date(2026, 8, 18, 12, 1, 0, 0, time.UTC))
+	if group.SuccessCount != 1 || group.FailureCount != 11 {
+		t.Fatalf("group counts included excluded 404 model errors: success=%d failure=%d", group.SuccessCount, group.FailureCount)
+	}
+	start, _ := time.Parse(time.RFC3339, base.CreatedAt)
+	facts := monitorMetricEvents(storage.RelayStation{APIKeyCipher: "fixture"}, monitorFetchErrors, got, []int64{28}, start.Add(-time.Minute), start.Add(time.Minute))
+	if len(facts) != 11 {
+		t.Fatalf("durable error facts = %d, want only the eleven retained non-model errors", len(facts))
 	}
 }
 

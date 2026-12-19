@@ -137,7 +137,14 @@ function monitorView(range, stationID = 1, { configurationKey = `station-${stati
   groups.push({ ...groups[0], external_id: 105, name: "无请求", success_count: 0, failure_count: 0, first_token_ms: null, cache_rate: null, cache_sample_count: 0, cache_prompt_tokens: 0, cache_read_tokens: 0, cache_rate_prompt_tokens: 0, cache_rate_read_tokens: 0, cache_sample_status: "insufficient", buckets: [{ start_at: now, end_at: now, total: 0, success_count: 0, failure_count: 0, data_complete: true }] })
   for (const [index, [name, issue]] of [["分页上限组", "pagination_limit"], ["超时组", "timeout"], ["日志异常组", "upstream_error"], ["响应异常组", "invalid_response"], ["后台采集组", "collecting"], ["旧版不完整组", undefined]].entries()) {
     const ready = issue === "upstream_error"
-    groups.push({ ...groups[0], external_id: 106 + index, name, description: "", platform: "openai", rate_multiplier: 1, enabled: true, group_status: "active", status: "available", data_complete: false, collection_issue: issue, success_count: 1000000, failure_count: 0, first_token_ms: 1, cache_rate: ready ? 0.25 : 1, cache_sample_count: 1000000, cache_prompt_tokens: 1000000000000, cache_read_tokens: 1000000000000, cache_rate_prompt_tokens: ready ? 4000000 : 1000000000000, cache_rate_read_tokens: ready ? 1000000 : 1000000000000, cache_sample_status: ready ? "ready" : "incomplete", buckets: [{ start_at: now, end_at: now, total: 1000000, success_count: 1000000, failure_count: 0, availability: 1, first_token_ms: 1, data_complete: false }] })
+    const buckets = name === "分页上限组"
+      ? [
+          { start_at: new Date(Date.parse(now) - 120000).toISOString(), end_at: new Date(Date.parse(now) - 60000).toISOString(), total: 10, success_count: 9, failure_count: 1, availability: 0.9, first_token_ms: 240, data_complete: true },
+          { start_at: new Date(Date.parse(now) - 60000).toISOString(), end_at: now, total: 1000000, success_count: 1000000, failure_count: 0, availability: 1, first_token_ms: 1, data_complete: false },
+          { start_at: now, end_at: new Date(Date.parse(now) + 60000).toISOString(), total: 1000000, success_count: 1000000, failure_count: 0, availability: 1, first_token_ms: 1, data_complete: false },
+        ]
+      : [{ start_at: now, end_at: now, total: 1000000, success_count: 1000000, failure_count: 0, availability: 1, first_token_ms: 1, data_complete: false }]
+    groups.push({ ...groups[0], external_id: 106 + index, name, description: "", platform: "openai", rate_multiplier: 1, enabled: true, group_status: "active", status: "available", data_complete: false, collection_issue: issue, success_count: 1000000, failure_count: 0, first_token_ms: 1, cache_rate: ready ? 0.25 : 1, cache_sample_count: 1000000, cache_prompt_tokens: 1000000000000, cache_read_tokens: 1000000000000, cache_rate_prompt_tokens: ready ? 4000000 : 1000000000000, cache_rate_read_tokens: ready ? 1000000 : 1000000000000, cache_sample_status: ready ? "ready" : "incomplete", buckets })
   }
   if (range === "24h") {
     for (const group of groups) {
@@ -390,20 +397,39 @@ try {
     const card = page.locator("article").filter({ has: page.getByRole("heading", { name, exact: true }) })
     assert.equal(await card.getByText("未知", { exact: true }).count(), 1, "an incomplete group is visibly unknown rather than healthy")
     assert.equal(await card.getByText("正常", { exact: true }).count(), 0, "an incomplete group must not claim a healthy status")
-    assert.deepEqual(await card.locator("[data-public-monitor-metrics]").evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), ["—", "—", "—"], "all incomplete measurements render unknown instead of fabricated zero/current values")
-    const bar = card.locator('button[role="listitem"]').first()
-    assert.match(await bar.getAttribute("class"), /bg-zinc-300/)
-    assert.doesNotMatch(await bar.getAttribute("class"), /bg-emerald|bg-yellow|bg-red/)
-    assert.match(await bar.getAttribute("aria-label"), /未知，—$/)
+    assert.deepEqual(await card.locator("[data-public-monitor-metrics]").evaluate((el) => [...el.children].map((metric) => metric.lastElementChild.textContent)), ["—", "—", "—"], "group-level KPI gates keep incomplete measurements unknown")
+    const bars = card.locator('button[role="listitem"]')
+    if (name === "分页上限组") {
+      assert.equal(await bars.count(), 3, "one incomplete group has one explicitly complete bucket and two incomplete buckets")
+      const completeBucket = bars.nth(0)
+      assert.match(await completeBucket.getAttribute("class"), /bg-emerald-600/, "a complete bucket is colored from its own availability despite the incomplete group")
+      assert.match(await completeBucket.getAttribute("aria-label"), /可用率 ≥90%，10 次请求/)
+      for (const index of [1, 2]) {
+        assert.match(await bars.nth(index).getAttribute("class"), /bg-zinc-300/)
+        assert.doesNotMatch(await bars.nth(index).getAttribute("class"), /bg-emerald|bg-yellow|bg-red/)
+        assert.match(await bars.nth(index).getAttribute("aria-label"), /未知，—$/)
+      }
+    } else {
+      const bar = bars.first()
+      assert.match(await bar.getAttribute("class"), /bg-zinc-300/)
+      assert.doesNotMatch(await bar.getAttribute("class"), /bg-emerald|bg-yellow|bg-red/)
+      assert.match(await bar.getAttribute("aria-label"), /未知，—$/)
+    }
     assert.doesNotMatch(await card.innerText(), /日志量超出|本次采集超时|日志源暂时异常|历史日志等待更新|数据不完整/)
   }
-  const incompleteBar = page.locator("article").filter({ has: page.getByRole("heading", { name: "分页上限组", exact: true }) }).locator('button[role="listitem"]').first()
-  await incompleteBar.hover()
+  const partialCard = page.locator("article").filter({ has: page.getByRole("heading", { name: "分页上限组", exact: true }) })
+  await partialCard.locator('button[role="listitem"]').first().hover()
   await page.getByRole("tooltip").waitFor()
-  const partialTooltip = await page.getByRole("tooltip").innerText()
+  const completeTooltip = await page.getByRole("tooltip").innerText()
+  assert.match(completeTooltip, /可用率/)
+  assert.match(completeTooltip, /首 Token 240ms/)
+  await page.getByRole("heading", { name: "渠道状态", exact: true }).hover()
+  await partialCard.locator('button[role="listitem"]').nth(1).hover()
+  await page.waitForFunction(() => [...document.querySelectorAll('[role="tooltip"]')].some((tooltip) => tooltip.textContent?.includes("· 未知")))
+  const partialTooltip = await page.getByRole("tooltip").last().innerText()
   assert.doesNotMatch(partialTooltip, /可用率|首 Token|已采集|数据不完整|100\.0%|1ms/)
   await page.getByRole("heading", { name: "渠道状态", exact: true }).hover()
-  console.log("PASS: complete-group summary excludes fake 100% samples; ready cache groups stay token-weighted; incomplete cards and timeline are neutral with issue-specific hints")
+  console.log("PASS: bucket completeness reveals one complete bucket inside a partial group, while group summary/KPIs and remaining huge incomplete buckets stay neutral")
   const candyCard = page.locator("article").filter({has:page.getByRole("heading",{name:"可用率90%",exact:true})})
   const candyLabel = /2026\/1\/1 12:34.*candy-model/
   const candyBar = candyCard.getByLabel("降智检测", { exact: true }).getByLabel(candyLabel)
@@ -513,13 +539,12 @@ try {
   await response90m
   await page.getByRole("heading", { name: "可用率90%", exact: true }).waitFor()
   assert.match(await monitorHeader.innerText(), /11 组 · 汇总 —/)
-  const response7d = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/group-monitor") && new URL(response.url()).searchParams.get("range") === "7d")
-  await page.getByRole("tab", { name: "7d", exact: true }).click()
-  await response7d
-  await page.getByRole("heading", { name: "可用率90%", exact: true }).waitFor()
-  assert.match(await monitorHeader.innerText(), /11 组 · 汇总 —/)
+  assert.equal(await page.getByRole("tab").count(), 3, "public monitor exposes only the supported three ranges")
+  assert.equal(await page.getByRole("tab", { name: "7d", exact: true }).count(), 0)
+  assert.equal(await page.getByRole("tab", { name: "30d", exact: true }).count(), 0)
   assert.ok(monitorRequests.filter((range) => range === "90m").length >= 4)
-  assert.ok(monitorRequests.includes("24h") && monitorRequests.includes("7d"), "range switches request their own window")
+  assert.ok(monitorRequests.includes("24h") && monitorRequests.includes("yesterday"), "supported range switches request their own window")
+  assert.ok(!monitorRequests.includes("7d") && !monitorRequests.includes("30d"), "removed ranges are never requested")
   assert.equal(writes.length, writesBeforePublicRefresh, "public monitor refreshes and range switches never send writes")
   console.log("PASS: failed refresh retains completed stats; all-incomplete summary stays unknown; range switches fetch and render their own window")
   if (artifacts) await page.screenshot({ path: `${artifacts}/group-monitor-desktop.png`, fullPage: true })
@@ -863,18 +888,18 @@ try {
   await statePage.getByRole("tab", { name: "24小时", exact: true }).click()
   await rangeRequest
   assert.equal(await statePage.getByRole("heading", { name: "冷启动完成分组", exact: true }).count(), 0, "old range never flashes under new tab")
-  monitorReplies.set("1:7d", singleMonitorView(1, "7d", "七天独立分组"))
-  await statePage.getByRole("tab", { name: "7d", exact: true }).click()
-  await statePage.getByRole("heading", { name: "七天独立分组", exact: true }).waitFor()
+  monitorReplies.set("1:90m", singleMonitorView(1, "90m", "90分钟独立分组"))
+  await statePage.getByRole("tab", { name: "90m", exact: true }).click()
+  await statePage.getByRole("heading", { name: "90分钟独立分组", exact: true }).waitFor()
   rangeGate.release()
   await delayedRangeResponse
   await statePage.clock.runFor(50)
   assert.equal(await statePage.getByRole("heading", { name: "迟到24h响应不得展示", exact: true }).count(), 0, "completed late old-range response never replaces selected-range result")
 
   const stationGate = monitorGate()
-  monitorReplies.set("1:7d", async () => { await stationGate.promise; return singleMonitorView(1, "7d", "迟到站一响应不得展示") })
-  const stationRequest = statePage.waitForRequest((request) => new URL(request.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(request.url()).searchParams.get("range") === "7d")
-  const lateStationResponse = statePage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(response.url()).searchParams.get("range") === "7d")
+  monitorReplies.set("1:90m", async () => { await stationGate.promise; return singleMonitorView(1, "90m", "迟到站一响应不得展示") })
+  const stationRequest = statePage.waitForRequest((request) => new URL(request.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(request.url()).searchParams.get("range") === "90m")
+  const lateStationResponse = statePage.waitForResponse((response) => new URL(response.url()).pathname === "/api/public/relay-stations/1/group-monitor" && new URL(response.url()).searchParams.get("range") === "90m")
   await clickRefresh()
   await stationRequest
   await statePage.getByRole("link", { name: "监控测试站二", exact: true }).click()
@@ -883,7 +908,7 @@ try {
   await lateStationResponse
   await statePage.clock.runFor(50)
   assert.equal(await statePage.getByRole("heading", { name: "迟到站一响应不得展示", exact: true }).count(), 0)
-  assert.equal(await statePage.getByRole("heading", { name: "七天独立分组", exact: true }).count(), 0, "late station response never replaces the new station")
+  assert.equal(await statePage.getByRole("heading", { name: "90分钟独立分组", exact: true }).count(), 0, "late station response never replaces the new station")
   assert.equal(await statePage.getByRole("heading", { name: "隔离站二分组", exact: true }).count(), 1)
   console.log("PASS: rapid range/station switches ignore late responses even when the transport ignores abort")
   monitorReplies.set("2:90m", singleMonitorView(1, "90m", "错误站点响应不得展示"))

@@ -12,7 +12,7 @@ func TestPublicMonitorRejectsUnsupportedTimeRangesBeforeQuerying(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	registerPublicRelayStations(router.Group("/api/public"), &Deps{})
-	for _, query := range []string{"12h", "all", "", "0", "90m%26range=30d"} {
+	for _, query := range []string{"12h", "7d", "30d", "all", "", "0", "90m%26range=30d"} {
 		t.Run(query, func(t *testing.T) {
 			request := httptest.NewRequest(http.MethodGet, "/api/public/relay-stations/1/group-monitor?range="+query, nil)
 			response := httptest.NewRecorder()

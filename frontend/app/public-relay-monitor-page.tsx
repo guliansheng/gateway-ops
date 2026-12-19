@@ -14,15 +14,13 @@ import { availabilityBand, availabilityBands, availabilityBar } from "@/lib/grou
 import { PUBLIC_MONITOR_POLL_INTERVAL_MS, PublicMonitorPolling } from "@/lib/public-monitor-polling"
 
 const refreshSeconds = PUBLIC_MONITOR_POLL_INTERVAL_MS / 1000
-const monitorRanges = ["90m", "yesterday", "24h", "7d", "30d"] as const
+const monitorRanges = ["90m", "yesterday", "24h"] as const
 type MonitorRange = (typeof monitorRanges)[number]
 
 const rangeConfig: Record<MonitorRange, { label: string; description: string; bucketMS: number; bucketCount: number }> = {
   "90m": { label: "90m", description: "近 90 分钟 · 每格 5 分钟", bucketMS: 5 * 60 * 1000, bucketCount: 18 },
   yesterday: { label: "昨天", description: "昨天 · 每格 1 小时", bucketMS: 60 * 60 * 1000, bucketCount: 24 },
   "24h": { label: "24小时", description: "近 24 小时 · 每格 1 小时", bucketMS: 60 * 60 * 1000, bucketCount: 24 },
-  "7d": { label: "7d", description: "近 7 天 · 每格 6 小时", bucketMS: 6 * 60 * 60 * 1000, bucketCount: 28 },
-  "30d": { label: "30d", description: "近 30 天 · 每格 1 天", bucketMS: 24 * 60 * 60 * 1000, bucketCount: 30 },
 }
 
 const statuses: Record<PublicGroupMonitorStatus, { label: string; tone: string }> = {
@@ -59,7 +57,7 @@ function time(raw?: string | null, full = false) {
 function rangeTime(raw: string | null | undefined, range: MonitorRange) {
   const date = new Date(raw || "")
   if (Number.isNaN(date.getTime())) return "—"
-  if (range === "30d" || range === "7d" || range === "yesterday") return date.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })
+  if (range === "yesterday") return date.toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })
   return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false })
 }
 
@@ -88,7 +86,7 @@ function Timeline({ group, range, stale }: { group: PublicGroupMonitorGroup; ran
     <div className="mb-2 flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground"><span>{rangeConfig[range].description}</span><span>被动监控</span></div>
     <div className="flex h-6 items-end gap-1" role="list" aria-label={`${group.name}时间趋势，可用率越高柱形越高`}>
       {buckets.map((bucket) => {
-        const complete = group.data_complete === true && bucket.data_complete === true
+        const complete = bucket.data_complete === true
         const { shape, label } = availabilityBar(complete ? bucket : { ...bucket, data_complete: false })
         const status = complete ? `${stale ? "上次" : ""}${label}` : "未知"
         return <Tooltip key={bucket.start_at} delayDuration={120}>

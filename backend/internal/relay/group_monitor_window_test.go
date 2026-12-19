@@ -60,6 +60,21 @@ func TestMonitorBucketsKeepAllRequestsAndFiveMinuteBoundaries(t *testing.T) {
 	}
 }
 
+func TestModelUnavailable404DoesNotLowerGroupBucketAvailability(t *testing.T) {
+	now := time.Date(2026, 10, 21, 12, 3, 0, 0, time.UTC)
+	items := []remoteRequestError{
+		{CreatedAt: now.Add(-time.Minute).Format(time.RFC3339), ErrorPhase: "upstream", ErrorOwner: "provider", StatusCode: 404, GroupID: 28, RequestedModel: "model-a", Message: "model_not_found"},
+		{CreatedAt: now.Add(-time.Minute).Format(time.RFC3339), ErrorPhase: "upstream", ErrorOwner: "provider", StatusCode: 404, GroupID: 28, RequestedModel: "model-b", Message: "account not found"},
+	}
+	usage := []monitorEvent{{success: true, createdAt: now.Add(-time.Minute), groupID: 28, model: "model-a"}}
+	failures := errorMonitorEvents(items, 28)
+	buckets, _, _, _ := buildMonitorBuckets(usage, failures, true, now)
+	last := buckets[len(buckets)-1]
+	if last.Total != 2 || last.SuccessCount != 1 || last.FailureCount != 1 || last.Availability == nil || *last.Availability != 0.5 {
+		t.Fatalf("model-unavailable 404 affected bucket availability: bucket=%+v failures=%+v", last, failures)
+	}
+}
+
 func TestMonitorWindowRangesUseExpectedAlignedBuckets(t *testing.T) {
 	now := time.Date(2026, 10, 21, 12, 3, 0, 0, time.UTC)
 	tests := []struct {
@@ -69,8 +84,6 @@ func TestMonitorWindowRangesUseExpectedAlignedBuckets(t *testing.T) {
 	}{
 		{rangeKey: "90m", count: 18, bucket: 5 * time.Minute},
 		{rangeKey: "24h", count: 24, bucket: time.Hour},
-		{rangeKey: "7d", count: 28, bucket: 6 * time.Hour},
-		{rangeKey: "30d", count: 30, bucket: 24 * time.Hour},
 	}
 	for _, test := range tests {
 		t.Run(test.rangeKey, func(t *testing.T) {
@@ -88,8 +101,10 @@ func TestMonitorWindowRangesUseExpectedAlignedBuckets(t *testing.T) {
 			}
 		})
 	}
-	if _, valid := NormalizePublicMonitorRange("12h"); valid {
-		t.Fatal("unsupported range was accepted")
+	for _, unsupported := range []string{"12h", "7d", "30d"} {
+		if _, valid := NormalizePublicMonitorRange(unsupported); valid {
+			t.Fatalf("unsupported range %q was accepted", unsupported)
+		}
 	}
 }
 

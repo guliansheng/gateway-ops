@@ -634,10 +634,12 @@ func TestPublicMonitorSummarySnapshotRestoreRejectsExplicitMixedWholeButAcceptsL
 // exercised without changing existing fixtures or touching a real database.
 type summarySnapshotLegacyStore struct {
 	monitorGroupHistoryStore
-	candidates []storage.RelayPublicMonitorSnapshot
+	candidates     []storage.RelayPublicMonitorSnapshot
+	candidateReads int
 }
 
 func (store *summarySnapshotLegacyStore) PublicMonitorSnapshotCandidates(_ context.Context, stationID uint, rangeKey string, _ time.Time) ([]storage.RelayPublicMonitorSnapshot, error) {
+	store.candidateReads++
 	var rows []storage.RelayPublicMonitorSnapshot
 	for _, row := range store.candidates {
 		if row.RelayStationID == stationID && row.RangeKey == rangeKey {
@@ -686,6 +688,30 @@ func TestPublicMonitorSummarySnapshotLegacyCandidateDistinguishesMissingAndFalse
 			}
 			summarySnapshotAssert(t, publicMonitorCompleteSummary(got), summarySnapshotWant(at, 2))
 		})
+	}
+}
+
+func TestPublicMonitorDurableStatisticsDoNotRestoreLegacyAggregateSummary(t *testing.T) {
+	inputs := summarySnapshotInputs(t, 2)
+	config, _ := monitorWindowConfigFor("90m")
+	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Millisecond)
+	legacyScope := legacyPublicMonitorScope(inputs.station, inputs.groups)
+	view := summarySnapshotCompleteView(inputs, at)
+	view.ConfigurationKey = publicMonitorConfigurationKey(legacyScope)
+	row := persistenceSnapshot(t, inputs, view)
+	row.ScopeHash = legacyScope
+	store := &summarySnapshotLegacyStore{candidates: []storage.RelayPublicMonitorSnapshot{row}}
+	service := &Service{
+		publicMonitorSnapshotStore: store,
+		monitorStatisticsStore:     &monitorStatisticsMemoryStore{},
+		publicMonitorScopes:        map[uint]string{inputs.station.ID: inputs.scope},
+	}
+	got, found := service.restorePublicMonitorSnapshot(context.Background(), inputs, config, 0)
+	if found || got.SummaryComplete || got.Summary.Total != 0 {
+		t.Fatalf("legacy aggregate from pre-filter semantics was restored as current: found=%v summary=%+v", found, got.Summary)
+	}
+	if store.candidateReads != 0 {
+		t.Fatalf("statistics-mode restore inspected %d legacy aggregate candidate batches", store.candidateReads)
 	}
 }
 

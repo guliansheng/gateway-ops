@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -109,6 +110,8 @@ type PublicGroupMonitorGroup struct {
 	CacheRateReadTokens   int64                      `json:"cache_rate_read_tokens"`
 	CacheSampleStatus     string                     `json:"cache_sample_status"`
 	FirstTokenMS          *int64                     `json:"first_token_ms,omitempty"`
+	SourceCollectedAt     *time.Time                 `json:"source_collected_at,omitempty"`
+	SourceUpdatedAt       *time.Time                 `json:"source_updated_at,omitempty"`
 	// Collection time is independent of UpdatedAt, which is the window cutoff
 	// (and remains fixed throughout the day for yesterday).
 	collectedAt time.Time
@@ -199,11 +202,14 @@ const (
 )
 
 type monitorFetchResult struct {
-	index  int
-	kind   monitorFetchKind
-	usage  []monitorEvent
-	errors []monitorEvent
-	err    error
+	index     int
+	kind      monitorFetchKind
+	usage     []monitorEvent
+	errors    []monitorEvent
+	err       error
+	deferred  bool
+	scheduled bool
+	scoped    bool
 }
 
 // A completed model probe changes presentation, not the source, monitored set or
@@ -419,14 +425,34 @@ func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID
 		return PublicGroupMonitor{}, fmt.Errorf("decrypt admin API key: %w", err)
 	}
 	if refresh {
+		monitoredGroups := make([]storage.RelayGroup, len(monitored))
+		for index, groupIndex := range monitored {
+			monitoredGroups[index] = groups[groupIndex]
+		}
+		plan := s.newMonitorRecoveryPlan(stationID, revision, station.BaseURL, apiKey, monitoredGroups, allMonitoredIndexes(len(monitored)), config.key)
+		ctx = context.WithValue(ctx, monitorRecoveryPlanKey{}, plan)
+	}
+	ctx = context.WithValue(ctx, monitorStationIdentityKey{}, stationID)
+	ctx = context.WithValue(ctx, monitorStationScopeKey{}, scope)
+	if refresh {
 		progressInputs := publicMonitorInputs{station: *station, scope: scope, groups: make([]storage.RelayGroup, 0, len(monitored))}
 		for _, index := range monitored {
 			progressInputs.groups = append(progressInputs.groups, groups[index])
 		}
 		ctx = context.WithValue(ctx, monitorProgressKey{}, s.monitorProgress(ctx, progressInputs, config, revision, now))
+		if s.monitorStatisticsStore != nil {
+			// Use the same bounded, durable collector for every public range.
+			// The legacy 90m scan can otherwise hold this station's refresh slot
+			// for nearly the whole round when the shared request queue is busy.
+			return s.buildPublicMonitorStatistics(ctx, progressInputs, config, revision, now)
+		}
 	}
 
-	results := make(chan monitorFetchResult, len(monitored)*2)
+	// Up to four station results per group can be emitted (partial rows plus
+	// deferred markers for both kinds), in addition to the two scoped workers.
+	// Keep this bounded channel large enough that batch completion cannot block
+	// while workers are waiting for jobs to close.
+	results := make(chan monitorFetchResult, len(monitored)*6)
 	jobs := make(chan struct {
 		index int
 		kind  monitorFetchKind
@@ -442,7 +468,7 @@ func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID
 			defer workers.Done()
 			for job := range jobs {
 				group := groups[monitored[job.index]]
-				result := monitorFetchResult{index: job.index, kind: job.kind}
+				result := monitorFetchResult{index: job.index, kind: job.kind, scoped: true}
 				result.usage, result.err = s.fetchMonitorWindowForConfig(ctx, station.BaseURL, apiKey, group.ExternalID, job.kind, now, config)
 				if job.kind == monitorFetchErrors {
 					result.errors = result.usage
@@ -477,6 +503,12 @@ func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID
 	batchDone := make([][2]bool, len(monitored))
 	for _, result := range batchResults {
 		batchDone[result.index][result.kind] = true
+		if result.scheduled {
+			// The scoped worker was already enqueued by the bounded recovery
+			// scheduler. Mark this pair handled so the generic fallback below
+			// cannot fan the deferred batch back out to every group.
+			continue
+		}
 		results <- result
 	}
 	for index := range monitored {
@@ -491,8 +523,13 @@ func (s *Service) buildPublicGroupMonitorRevision(ctx context.Context, stationID
 	close(results)
 
 	perGroup := make([]monitorGroupFetchState, len(monitored))
+	collectedResults := make([]monitorFetchResult, 0, len(monitored)*2)
 	for result := range results {
 		perGroup[result.index].accept(result)
+		collectedResults = append(collectedResults, result)
+	}
+	if plan, ok := ctx.Value(monitorRecoveryPlanKey{}).(*monitorRecoveryPlan); ok {
+		s.finishMonitorRecoveryPlan(plan, collectedResults)
 	}
 	for index, groupIndex := range monitored {
 		item := monitorGroupFromFetch(groups[groupIndex], perGroup[index], now, config)
@@ -557,6 +594,8 @@ func clonePublicGroupMonitor(view PublicGroupMonitor) PublicGroupMonitor {
 		for i := range groups {
 			group := &groups[i]
 			group.LatestCallAt = cloneTimePointer(group.LatestCallAt)
+			group.SourceCollectedAt = cloneTimePointer(group.SourceCollectedAt)
+			group.SourceUpdatedAt = cloneTimePointer(group.SourceUpdatedAt)
 			group.CacheRate = cloneFloat64Pointer(group.CacheRate)
 			group.FirstTokenMS = cloneInt64Pointer(group.FirstTokenMS)
 			if group.Calls != nil {
@@ -697,6 +736,87 @@ func isStreamingUsage(item remoteUsage) bool {
 	}
 }
 
+var unavailableModel404WithoutID = regexp.MustCompile(`(?i)^(?:the\s+|this\s+|requested\s+)?model\s+(?:(?:is|was)\s+)?(?:not found|does not exist|unavailable|not available|unsupported|not supported|missing|cannot be used|can not be used|can't be used)\b`)
+var unavailableModel404WithID = regexp.MustCompile(`(?i)^(?:the\s+|this\s+|requested\s+)?model\s+['"\x60]?([a-z0-9][a-z0-9._:/-]*)['"\x60]?\s+(?:(?:is|was)\s+)?(?:not found|does not exist|unavailable|not available|unsupported|not supported|missing|cannot be used|can not be used|can't be used)\b`)
+var noSuchModel404Message = regexp.MustCompile(`(?i)^(?:unsupported|unavailable|unknown|nonexistent|no such)\s+model(?:\s+([a-z0-9][a-z0-9._:/-]*))?\s*[.!?]?$`)
+var unavailableModel404ChineseMessage = regexp.MustCompile(`^(?:(?:请求的|所请求的|该|此)\s*)?模型(?:\s+([a-z0-9][a-z0-9._:/-]*))?\s*(?:不存在|不可用|无法使用|不支持|未配置|找不到(?:该)?模型)`)
+
+func normalizeMonitorModelIdentifier(value string) string {
+	return strings.ToLower(strings.Trim(strings.TrimSpace(value), "'\"`"))
+}
+
+func trustedUnavailableModelIdentifier(item remoteRequestError, candidate string) bool {
+	candidate = normalizeMonitorModelIdentifier(candidate)
+	if candidate == "" {
+		return true
+	}
+	knownModels := []string{item.RequestedModel, item.UpstreamModel, item.Model}
+	matchedStructuredModel := false
+	for _, known := range knownModels {
+		known = normalizeMonitorModelIdentifier(known)
+		if known == "" {
+			continue
+		}
+		matchedStructuredModel = true
+		if candidate == known {
+			return true
+		}
+	}
+	if matchedStructuredModel {
+		return false
+	}
+	// A missing structured model field is common in older upstream error rows.
+	// Reject common API resource nouns so e.g. "model endpoint not found"
+	// cannot be mistaken for a missing inference model. Other identifiers are
+	// accepted only in this explicitly model-oriented message grammar.
+	switch candidate {
+	case "account", "accounts", "endpoint", "endpoints", "route", "routes", "service", "services", "deployment", "deployments", "credential", "credentials", "key", "keys", "token", "tokens", "user", "users", "group", "groups", "channel", "channels", "request", "requests", "resource", "resources", "configuration", "config", "model-list", "models":
+		return false
+	default:
+		return true
+	}
+}
+
+func isUnavailableModel404(item remoteRequestError) bool {
+	if item.StatusCode != http.StatusNotFound {
+		return false
+	}
+	normalizeType := func(value string) string {
+		return strings.Join(strings.Fields(strings.NewReplacer("_", " ", "-", " ").Replace(strings.ToLower(value))), " ")
+	}
+	normalizeText := func(value string) string {
+		return strings.Join(strings.Fields(strings.ReplaceAll(strings.ToLower(value), "_", " ")), " ")
+	}
+	// Only treat a dedicated model error type as authoritative. Do not mix an
+	// unrelated Type and Message to infer that an account/resource 404 is a
+	// model error.
+	switch normalizeType(item.Type) {
+	case "model not found", "model does not exist", "model unavailable", "model not available", "model unsupported", "model not supported":
+		return true
+	}
+	message := normalizeText(item.Message)
+	// A few upstreams put the machine-readable model reason in Message rather
+	// than Type. Accept only the exact normalized reason, not arbitrary text
+	// containing these words.
+	switch normalizeType(message) {
+	case "model not found", "model does not exist", "model unavailable", "model not available", "model unsupported", "model not supported":
+		return true
+	}
+	if unavailableModel404WithoutID.MatchString(message) {
+		return true
+	}
+	if matches := unavailableModel404WithID.FindStringSubmatch(message); len(matches) > 0 && trustedUnavailableModelIdentifier(item, matches[1]) {
+		return true
+	}
+	if matches := noSuchModel404Message.FindStringSubmatch(message); len(matches) > 0 && trustedUnavailableModelIdentifier(item, matches[1]) {
+		return true
+	}
+	if matches := unavailableModel404ChineseMessage.FindStringSubmatch(message); len(matches) > 0 && trustedUnavailableModelIdentifier(item, matches[1]) {
+		return true
+	}
+	return false
+}
+
 func errorMonitorEvents(items []remoteRequestError, groupID int64) []monitorEvent {
 	events := make([]monitorEvent, 0, len(items))
 	for _, item := range items {
@@ -719,7 +839,7 @@ func errorMonitorEvents(items []remoteRequestError, groupID int64) []monitorEven
 		if message == "" || strings.HasPrefix(strings.ToLower(message), "recovered upstream error") {
 			continue
 		}
-		if item.StatusCode < http.StatusBadRequest || item.StatusCode >= 600 || item.StatusCode == 499 {
+		if item.StatusCode < http.StatusBadRequest || item.StatusCode >= 600 || item.StatusCode == 499 || isUnavailableModel404(item) {
 			continue
 		}
 		created, ok := parseMonitorTime(item.CreatedAt)
@@ -749,7 +869,9 @@ func monitorFailureReason(item remoteRequestError) string {
 		return false
 	}
 	switch {
-	case containsAny("model_not_found", "model_not_supported", "model not found", "unsupported model", "model is not supported", "model does not exist", "does not exist or you do not have access", "不支持该模型", "未配置模型", "no available account"):
+	case item.StatusCode == http.StatusNotFound && isUnavailableModel404(item):
+		return monitorFailureModelUnavailable
+	case item.StatusCode != http.StatusNotFound && containsAny("model_not_found", "model_not_supported", "model not found", "unsupported model", "model is not supported", "model does not exist", "does not exist or you do not have access", "模型不存在", "模型不可用", "模型无法使用", "不支持该模型", "未配置模型", "no available account"):
 		return monitorFailureModelUnavailable
 	case containsAny("insufficient", "quota", "credit", "balance", "额度不足", "余额不足"):
 		return "可用额度不足"

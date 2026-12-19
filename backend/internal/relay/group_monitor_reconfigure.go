@@ -16,7 +16,9 @@ import (
 // from another station, endpoint or credential.
 func publicMonitorSourceScope(station storage.RelayStation) string {
 	h := sha256.New()
-	_ = json.NewEncoder(h).Encode([]any{"public-monitor-source-v1", station.ID, station.BaseURL, station.APIKeyCipher})
+	// v2 separates pre-filtered error facts from projections using the corrected
+	// rule that excludes only explicit model-unavailable 404 responses.
+	_ = json.NewEncoder(h).Encode([]any{"public-monitor-source-v2", station.ID, station.BaseURL, station.APIKeyCipher})
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 

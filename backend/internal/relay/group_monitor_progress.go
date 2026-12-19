@@ -21,27 +21,79 @@ func scheduleMonitorGroup(ctx context.Context, index int, kind monitorFetchKind)
 }
 
 func publishMonitorProgress(ctx context.Context, result monitorFetchResult) {
+	// Queue markers are scheduler control flow, not fetched measurements. They
+	// must never publish a zero-valued group as a successful refresh.
+	if result.scheduled {
+		return
+	}
 	if progress, ok := ctx.Value(monitorProgressKey{}).(monitorProgressFunc); ok {
 		progress(result)
 	}
 }
 
 type monitorGroupFetchState struct {
-	usage, errors         []monitorEvent
-	usageOK, errorsOK     bool
-	usageDone, errorsDone bool
-	issue                 string
+	usage, errors                       []monitorEvent
+	usageOK, errorsOK                   bool
+	usageDone, errorsDone               bool
+	usageIssue, errorsIssue             string
+	usageIssueScoped, errorsIssueScoped bool
 }
 
 func (state *monitorGroupFetchState) accept(result monitorFetchResult) {
-	if result.err != nil {
-		state.issue = mergeMonitorCollectionIssue(state.issue, monitorCollectionIssue(result.err))
+	issue := ""
+	if result.scheduled {
+		return
+	}
+	if result.deferred {
+		// Deferred means no attempt was made for this pair. Never let it overwrite
+		// an actual shared partial/error or a successful scoped result.
+		if result.kind == monitorFetchUsage && state.usageDone || result.kind == monitorFetchErrors && state.errorsDone {
+			return
+		}
+		issue = "collecting"
+		if result.err != nil && result.err != errMonitorCollecting {
+			issue = monitorCollectionIssue(result.err)
+		}
+	} else if result.err != nil {
+		issue = monitorCollectionIssue(result.err)
+	}
+	complete := result.err == nil && !result.deferred
+	merge := func(previous []monitorEvent, previousDone, previousOK bool, previousIssue string, incoming []monitorEvent) ([]monitorEvent, bool, bool, string) {
+		if result.deferred && previousDone && !previousOK {
+			// A real incomplete shared attempt can still contribute useful rows,
+			// while the scoped retry marker says this pair is being rotated in the
+			// background. Keep the rows, but report pending recovery rather than
+			// making the old shared error look like a new scoped failure.
+			combined := append(append([]monitorEvent(nil), previous...), incoming...)
+			return mergeMonitorWindowEvents(nil, combined, time.Time{}, time.Now(), time.Time{}, true), true, false, "collecting"
+		}
+		if !result.deferred && previousDone && previousOK && !complete {
+			return previous, previousDone, previousOK, previousIssue
+		}
+		if result.deferred && previousDone {
+			return previous, previousDone, previousOK, previousIssue
+		}
+		if !result.deferred && previousDone && !previousOK && !complete && previousIssue == "collecting" && !result.scoped {
+			// A later shared partial cannot undo a pending marker for a pair that
+			// was not selected for scoped recovery in this round.
+			combined := append([]monitorEvent(nil), previous...)
+			combined = append(combined, incoming...)
+			return mergeMonitorWindowEvents(nil, combined, time.Time{}, time.Now(), time.Time{}, true), true, false, "collecting"
+		}
+		if !result.deferred && previousDone && !previousOK && !complete && previousIssue != "collecting" {
+			// Keep useful rows from the shared partial scan if a selected scoped
+			// retry also fails; the original issue best describes the truncation.
+			combined := append([]monitorEvent(nil), previous...)
+			combined = append(combined, incoming...)
+			return mergeMonitorWindowEvents(nil, combined, time.Time{}, time.Now(), time.Time{}, true), true, false, previousIssue
+		}
+		return incoming, true, complete, issue
 	}
 	if result.kind == monitorFetchUsage {
-		state.usage, state.usageOK, state.usageDone = result.usage, result.err == nil, true
-	} else {
-		state.errors, state.errorsOK, state.errorsDone = result.errors, result.err == nil, true
+		state.usage, state.usageDone, state.usageOK, state.usageIssue = merge(state.usage, state.usageDone, state.usageOK, state.usageIssue, result.usage)
+		return
 	}
+	state.errors, state.errorsDone, state.errorsOK, state.errorsIssue = merge(state.errors, state.errorsDone, state.errorsOK, state.errorsIssue, result.errors)
 }
 
 func monitorGroupFromFetch(group storage.RelayGroup, state monitorGroupFetchState, now time.Time, config monitorWindowConfig) PublicGroupMonitorGroup {
@@ -49,7 +101,8 @@ func monitorGroupFromFetch(group storage.RelayGroup, state monitorGroupFetchStat
 	failures := filterRecoveredMonitorFailures(state.usage, state.errors)
 	events := append(append(make([]monitorEvent, 0, len(state.usage)+len(failures)), state.usage...), failures...)
 	item := buildPublicGroupMonitorGroupFromEvents(group, events, complete, monitorWindowEnd(now, config))
-	item.collectedAt, item.CollectionIssue = now, state.issue
+	item.collectedAt = now
+	item.CollectionIssue = mergeMonitorCollectionIssue(state.usageIssue, state.errorsIssue)
 	var summary cacheRateSummary
 	item.Buckets, item.CacheRate, item.FirstTokenMS, summary = buildMonitorBucketsFromEvents(events, complete, state.usageOK, now, config)
 	item.CacheSampleCount, item.CachePromptTokens, item.CacheReadTokens = summary.SampleCount, summary.PromptTokens, summary.ReadTokens

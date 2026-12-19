@@ -21,13 +21,51 @@ const (
 	publicMonitorRefreshConcurrency       = 2
 	publicMonitorRefreshRetry             = 15 * time.Second
 	publicMonitorRefreshAhead             = groupMonitorCacheTTL / 2
+	publicMonitorYesterdayRefresh         = 30 * time.Minute
 	publicMonitorActiveFor                = 2 * time.Minute
 )
+
+// Long windows often take most of their bounded collection budget. Re-reading
+// from page one immediately after such a scan can monopolize both background
+// slots. Keep 90m's responsive cadence, but let other windows cool down by at
+// least the time their last full attempt actually took. Yesterday is closed and
+// fixed to a local calendar date, so it only needs a bounded late-arrival check.
+func publicMonitorRefreshDelay(rangeKey string, elapsed time.Duration) time.Duration {
+	if rangeKey == publicMonitorDefaultRange {
+		return publicMonitorRefreshAhead
+	}
+	if rangeKey == "yesterday" && elapsed < publicMonitorYesterdayRefresh {
+		return publicMonitorYesterdayRefresh
+	}
+	if elapsed < publicMonitorRefreshRetry {
+		return publicMonitorRefreshRetry
+	}
+	return elapsed
+}
+
+func publicMonitorRefreshDelayForWindow(rangeKey string, elapsed time.Duration, scanned monitorWindowConfig, now time.Time, complete bool) time.Duration {
+	if rangeKey == "yesterday" && !scanned.calendarStart.IsZero() {
+		current := monitorWindowConfigAt(now, monitorWindowConfig{key: "yesterday"})
+		if !current.calendarStart.Equal(scanned.calendarStart) {
+			// A scan crossing local midnight completed the prior day's fixed
+			// window. Do not apply its late-arrival cooldown to the new day.
+			return publicMonitorRefreshRetry
+		}
+		if !complete {
+			// A fixed-day window can still need many bounded recovery rounds. The
+			// late-arrival interval is only for a successfully covered day; using it
+			// after pagination/timeout would strand rotating group recovery for 30m.
+			return max(publicMonitorRefreshRetry, elapsed)
+		}
+	}
+	return publicMonitorRefreshDelay(rangeKey, elapsed)
+}
 
 var errMonitorConfigurationChanged = errors.New("monitor configuration changed during collection")
 
 type publicMonitorRefresh struct {
 	running     bool
+	stationID   uint
 	revision    uint64
 	scope       string
 	nextAttempt time.Time
@@ -51,6 +89,7 @@ type publicMonitorSnapshotStore interface {
 func (s *Service) EnablePublicMonitorSnapshotPersistence() {
 	if s.stations != nil {
 		s.publicMonitorSnapshotStore = s.stations
+		s.monitorStatisticsStore = s.stations
 	}
 }
 
@@ -121,10 +160,13 @@ func (s *Service) restorePublicMonitorSnapshot(ctx context.Context, inputs publi
 		if err == nil && snapshot != nil {
 			view, ok = decodePersistedPublicMonitorSnapshot(*snapshot, inputs, config, time.Now().UTC())
 		}
-		if err == nil && !ok {
+		if err == nil && !ok && s.monitorStatisticsStore == nil {
+			// Legacy complete frames predate the model-unavailable 404 exclusion.
+			// In durable-statistics mode they cannot be safely reclassified from
+			// aggregate display data, so do not promote them as current history.
 			view, ok = s.restoreLegacyPublicMonitorSnapshot(loadCtx, inputs, config)
 		}
-		if err == nil && !ok {
+		if err == nil && !ok && s.monitorStatisticsStore == nil {
 			view, ok = s.restoreReconfiguredPublicMonitorSnapshot(loadCtx, inputs, config)
 		}
 		if err == nil {
@@ -216,7 +258,7 @@ func decodePersistedPublicMonitorSnapshot(snapshot storage.RelayPublicMonitorSna
 // to project onto the original metrics without pretending they were recollected.
 func publicMonitorScope(station storage.RelayStation, groups []storage.RelayGroup) string {
 	h := sha256.New()
-	_ = json.NewEncoder(h).Encode([]any{"public-monitor-data-v2", station.ID, station.BaseURL, station.APIKeyCipher})
+	_ = json.NewEncoder(h).Encode([]any{"public-monitor-data-v4", station.ID, station.BaseURL, station.APIKeyCipher})
 	ids := make([]int64, 0, len(groups))
 	for _, group := range groups {
 		if group.MonitorEnabled {
@@ -689,6 +731,11 @@ func (s *Service) queuePublicMonitorRefresh(inputs publicMonitorInputs, config m
 	for key, refresh := range s.publicMonitorRefreshes {
 		if refresh.running {
 			active++
+			// Statistics gaps are shared by range, so keep one collector per station.
+			if s.monitorStatisticsStore != nil && refresh.stationID == stationID {
+				s.publicMonitorMu.Unlock()
+				return false
+			}
 		} else if !now.Before(refresh.nextAttempt) {
 			delete(s.publicMonitorRefreshes, key)
 		}
@@ -714,18 +761,35 @@ func (s *Service) queuePublicMonitorRefresh(inputs publicMonitorInputs, config m
 		}
 	}
 	background, cancel := context.WithCancel(background)
-	refresh := &publicMonitorRefresh{running: true, revision: revision, scope: inputs.scope, cancel: cancel}
+	refresh := &publicMonitorRefresh{running: true, stationID: stationID, revision: revision, scope: inputs.scope, cancel: cancel}
 	s.publicMonitorRefreshes[cacheKey] = refresh
 	s.publicMonitorMu.Unlock()
 	go func() {
 		defer done()
 		defer cancel()
+		started := time.Now()
+		if config.key == publicMonitorDefaultRange {
+			s.publishMonitorStatisticsRanges(background, inputs, revision, config.key, started.UTC())
+		}
 		view, err := s.loadPublicGroupMonitor(background, stationID, config, revision, &inputs, true)
+		if config.key == publicMonitorDefaultRange {
+			s.publishMonitorStatisticsRanges(background, inputs, revision, config.key, time.Now().UTC())
+		}
+		// An incomplete scan must retry in a bounded cadence so rotating recovery
+		// can make progress; do not apply the long yesterday late-arrival interval
+		// until a complete fixed-day frame exists.
+		elapsed := time.Since(started)
+		complete := err == nil && publicMonitorComplete(view)
 		retry := publicMonitorRefreshRetry
+		if config.key != publicMonitorDefaultRange {
+			retry = publicMonitorRefreshDelayForWindow(config.key, elapsed, config, time.Now(), complete)
+		}
 		if err == nil {
-			if publicMonitorComplete(view) {
+			if complete {
 				s.persistPublicMonitorSnapshot(background, inputs, config, revision, view)
-				retry = publicMonitorRefreshAhead
+				if config.key == publicMonitorDefaultRange {
+					retry = publicMonitorRefreshAhead
+				}
 			}
 			s.persistPublicMonitorGroups(background, inputs, config, revision, view)
 		}
@@ -780,8 +844,13 @@ func (s *Service) rememberPublicMonitorVisit(stationID uint, rangeKey string, no
 // publicMonitorWarmRangesLocked requires publicMonitorMu. Expiration changes
 // scheduling only: no memory projection, durable history or watermark is erased.
 func (s *Service) publicMonitorWarmRangesLocked(stationID uint, now time.Time) []string {
+	if s.monitorStatisticsStore != nil {
+		// Durable collection continues without a viewer. Reuse the existing two
+		// projection workers and source-wide pacing for the supported range turns.
+		return []string{publicMonitorDefaultRange, "yesterday", "24h"}
+	}
 	ranges := []string{publicMonitorDefaultRange}
-	for _, rangeKey := range []string{"yesterday", "24h", "7d", "30d"} {
+	for _, rangeKey := range []string{"yesterday", "24h"} {
 		key := fmt.Sprintf("%d:%s", stationID, rangeKey)
 		if at, exists := s.publicMonitorVisited[key]; exists {
 			if !now.Before(at.Add(publicMonitorActiveFor)) {
@@ -828,12 +897,14 @@ func (s *Service) WarmPublicMonitors(ctx context.Context) (int, error) {
 			s.publicMonitorWarmRanges = make(map[uint]int)
 		}
 		start := s.publicMonitorWarmRanges[stationID] % len(ranges)
-		s.publicMonitorWarmRanges[stationID] = (start + 1) % len(ranges)
 		s.publicMonitorMu.Unlock()
 		for offset := 0; offset < len(ranges); offset++ {
 			config, _ := monitorWindowConfigFor(ranges[(start+offset)%len(ranges)])
 			cacheKey := fmt.Sprintf("%d:%s", stationID, config.key)
 			if s.publicMonitorNeedsWarmup(cacheKey, inputs.scope, revision, time.Now()) && s.queuePublicMonitorRefresh(inputs, config, revision) {
+				s.publicMonitorMu.Lock()
+				s.publicMonitorWarmRanges[stationID] = (start + offset + 1) % len(ranges)
+				s.publicMonitorMu.Unlock()
 				queued++
 				break // one turn per station prevents a large range monopolizing slots
 			}

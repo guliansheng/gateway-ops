@@ -20,11 +20,17 @@ const monitorWindowErrorPageSize = 500
 const monitorWindowMaxPages = 100
 const monitorBackgroundMaxPages = 200
 
+type monitorPageLimitKey struct{}
+
 func monitorWindowPageLimit(ctx context.Context) int {
+	limit := monitorWindowMaxPages
 	if monitorIsBackgroundCollection(ctx) {
-		return monitorBackgroundMaxPages
+		limit = monitorBackgroundMaxPages
 	}
-	return monitorWindowMaxPages
+	if override, ok := ctx.Value(monitorPageLimitKey{}).(int); ok && override > 0 {
+		return min(limit, override)
+	}
+	return limit
 }
 
 const minCacheSampleRequests = 50
@@ -49,6 +55,8 @@ func monitorWindowConfigFor(raw string) (monitorWindowConfig, bool) {
 		return monitorWindowConfigAt(time.Now(), monitorWindowConfig{key: "yesterday", bucketDuration: time.Hour}), true
 	case "24h":
 		return monitorWindowConfig{key: "24h", windowDuration: 24 * time.Hour, bucketDuration: time.Hour, bucketCount: 24}, true
+	// Retain internal window definitions for legacy cache decoding and tests;
+	// public requests are restricted by NormalizePublicMonitorRange below.
 	case "7d":
 		return monitorWindowConfig{key: "7d", windowDuration: 7 * 24 * time.Hour, bucketDuration: 6 * time.Hour, bucketCount: 28}, true
 	case "30d":
@@ -61,7 +69,15 @@ func monitorWindowConfigFor(raw string) (monitorWindowConfig, bool) {
 // NormalizePublicMonitorRange validates and canonicalizes the public range query.
 func NormalizePublicMonitorRange(raw string) (string, bool) {
 	config, ok := monitorWindowConfigFor(raw)
-	return config.key, ok
+	if !ok {
+		return "", false
+	}
+	switch config.key {
+	case "90m", "yesterday", "24h":
+		return config.key, true
+	default:
+		return "", false
+	}
 }
 
 func monitorWindowConfigAt(now time.Time, config monitorWindowConfig) monitorWindowConfig {
@@ -176,6 +192,9 @@ func (s *Service) fetchMonitorInterval(ctx context.Context, baseURL, key string,
 				resultErr = scanBudget.check()
 			}
 		}
+		if resultErr == nil {
+			s.captureMonitorStatistics(ctx, groupID, kind, since, now.Add(time.Nanosecond), events)
+		}
 		// One bounded summary per shared scan: never log request URLs, API keys,
 		// upstream payloads, event identities or raw error strings.
 		if groupID == monitorAllGroups && s.adminReadLogger != nil {
@@ -236,6 +255,7 @@ func (s *Service) fetchMonitorInterval(ctx context.Context, baseURL, key string,
 		pages.close()
 	}()
 	seen := map[string]struct{}{}
+	seenAnonymous := map[[32]byte]struct{}{}
 	seenRows := map[string]struct{}{}
 	seenPages := map[[32]byte]struct{}{}
 	for nextPage := 1; nextPage <= monitorWindowPageLimit(ctx); nextPage++ {
@@ -313,18 +333,27 @@ func (s *Service) fetchMonitorInterval(ctx context.Context, baseURL, key string,
 				continue
 			}
 			id := monitorWindowEventKey(event)
-			if groupID == monitorAllGroups && id != "" {
-				id = strconv.FormatInt(event.groupID, 10) + ":" + id
-			}
 			if id != "" {
+				if groupID == monitorAllGroups {
+					id = strconv.FormatInt(event.groupID, 10) + ":" + id
+				}
 				if _, ok := seen[id]; ok {
 					continue
 				}
 				seen[id] = struct{}{}
+			} else {
+				fingerprint := monitorStationAnonymousEventFingerprint(event)
+				if _, ok := seenAnonymous[fingerprint]; ok {
+					return events, errMonitorAmbiguousDuplicate
+				}
+				seenAnonymous[fingerprint] = struct{}{}
 			}
 			eventBytes += monitorEventBytes(event)
 			if len(events) >= monitorWindowCacheEvents || eventBytes > monitorWindowCacheBytes {
 				return events, errMonitorPaginationLimit
+			}
+			if err := scanBudget.claimBytes([]monitorEvent{event}); err != nil {
+				return events, err
 			}
 			events = append(events, event)
 		}

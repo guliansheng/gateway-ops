@@ -32,18 +32,30 @@ type monitorScanBudget struct {
 	activeNS atomic.Int64
 	gateNS   atomic.Int64
 	httpNS   atomic.Int64
+	pages    atomic.Int64
+	rows     atomic.Int64
+	bytes    atomic.Int64
+}
+
+func withMonitorScanBudget(ctx context.Context) (context.Context, *monitorScanBudget) {
+	if existing := monitorBudgetFor(ctx); existing != nil {
+		return ctx, existing
+	}
+	budget := &monitorScanBudget{}
+	if monitorIsBackgroundCollection(ctx) {
+		budget.limits = monitorScanLimits{active: monitorBackgroundActiveBudget, admission: monitorBackgroundAdmissionTimeout}
+		if override, ok := ctx.Value(monitorScanLimitsKey{}).(monitorScanLimits); ok {
+			budget.limits = override
+		}
+	}
+	return context.WithValue(ctx, monitorScanBudgetKey{}, budget), budget
 }
 
 func newMonitorScanBudget(ctx context.Context) (context.Context, *monitorScanBudget) {
-	limits := monitorScanLimits{}
-	if monitorIsBackgroundCollection(ctx) {
-		limits = monitorScanLimits{active: monitorBackgroundActiveBudget, admission: monitorBackgroundAdmissionTimeout}
-		if override, ok := ctx.Value(monitorScanLimitsKey{}).(monitorScanLimits); ok {
-			limits = override
-		}
+	if existing := monitorBudgetFor(ctx); existing != nil {
+		return ctx, existing
 	}
-	budget := &monitorScanBudget{limits: limits}
-	return context.WithValue(ctx, monitorScanBudgetKey{}, budget), budget
+	return withMonitorScanBudget(ctx)
 }
 
 func monitorBudgetFor(ctx context.Context) *monitorScanBudget {
@@ -65,6 +77,67 @@ func (b *monitorScanBudget) check() error {
 	return nil
 }
 
+// Check before selecting more work or entering the shared admission queue.
+// claimPage still reserves atomically after admission, including prefetch races.
+func (b *monitorScanBudget) checkNextPage() error {
+	if err := b.check(); err != nil {
+		return err
+	}
+	if b != nil && b.limits.admission > 0 && b.pages.Load() >= monitorBackgroundMaxPages {
+		return errMonitorPaginationLimit
+	}
+	return nil
+}
+
+func (b *monitorScanBudget) claimPage() error {
+	if b == nil || b.limits.admission <= 0 {
+		return nil
+	}
+	for {
+		current := b.pages.Load()
+		if current >= monitorBackgroundMaxPages {
+			return errMonitorPaginationLimit
+		}
+		if b.pages.CompareAndSwap(current, current+1) {
+			return nil
+		}
+	}
+}
+
+func (b *monitorScanBudget) claimRows(count int) error {
+	if b == nil || b.limits.admission <= 0 || count <= 0 {
+		return nil
+	}
+	for {
+		current := b.rows.Load()
+		if int64(count) > int64(monitorStationShardEvents)-current {
+			return errMonitorPaginationLimit
+		}
+		if b.rows.CompareAndSwap(current, current+int64(count)) {
+			return nil
+		}
+	}
+}
+
+func (b *monitorScanBudget) claimBytes(events []monitorEvent) error {
+	if b == nil || b.limits.admission <= 0 {
+		return nil
+	}
+	var count int64
+	for _, event := range events {
+		count += int64(monitorEventBytes(event))
+	}
+	for {
+		current := b.bytes.Load()
+		if count > int64(monitorStationShardBytes)-current {
+			return errMonitorPaginationLimit
+		}
+		if b.bytes.CompareAndSwap(current, current+count) {
+			return nil
+		}
+	}
+}
+
 func (b *monitorScanBudget) addActive(start time.Time) {
 	if b != nil {
 		b.activeNS.Add(int64(time.Since(start)))
@@ -75,7 +148,7 @@ func (b *monitorScanBudget) addActive(start time.Time) {
 // still bounded by both a per-admission no-progress limit and the scan wall limit.
 func (s *Service) acquireMonitorPage(ctx context.Context, endpoint, key string) (func(), error) {
 	budget := monitorBudgetFor(ctx)
-	if err := budget.check(); err != nil {
+	if err := budget.checkNextPage(); err != nil {
 		return nil, err
 	}
 	gateCtx := ctx
@@ -85,12 +158,18 @@ func (s *Service) acquireMonitorPage(ctx context.Context, endpoint, key string) 
 	}
 	defer cancel()
 	started := time.Now()
-	release, err := s.acquireAdminRead(gateCtx, endpoint, key)
+	release, err := s.acquireAdminRead(withMonitorAdminRead(gateCtx), endpoint, key)
 	if budget != nil {
 		budget.gateNS.Add(int64(time.Since(started)))
 	}
 	if err != nil && ctx.Err() == nil && errors.Is(gateCtx.Err(), context.DeadlineExceeded) {
 		return nil, errMonitorAdmissionTimeout
+	}
+	if err == nil {
+		if claimErr := budget.claimPage(); claimErr != nil {
+			release()
+			return nil, claimErr
+		}
 	}
 	return release, err
 }

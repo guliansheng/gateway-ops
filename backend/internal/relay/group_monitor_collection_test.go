@@ -72,7 +72,7 @@ func TestFetchMonitorWindowHighTrafficRemainsComplete(t *testing.T) {
 
 func TestFetchMonitorWindowErrorsUseExactSelectedRange(t *testing.T) {
 	now := time.Date(2026, 10, 21, 12, 3, 0, 123456789, time.UTC)
-	for _, rangeKey := range []string{"90m", "24h", "7d", "30d"} {
+	for _, rangeKey := range []string{"90m", "24h"} {
 		t.Run(rangeKey, func(t *testing.T) {
 			config, _ := monitorWindowConfigFor(rangeKey)
 			since := monitorWindowStart(now, config)

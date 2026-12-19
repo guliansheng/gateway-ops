@@ -121,6 +121,8 @@ func TestPublicMonitorProgressWarmMajorityDoesNotWaitForSharedColdKind(t *testin
 	}
 	service.publicMonitorSnapshotStore = store
 	var sharedUsage, sharedErrors, scopedUsage, scopedErrors atomic.Int32
+	sharedUsageStarted := make(chan struct{})
+	var sharedUsageOnce sync.Once
 	service.client = &http.Client{Transport: snapshotTestTransport(func(request *http.Request) (*http.Response, error) {
 		query := request.URL.Query()
 		id, _ := strconv.ParseInt(query.Get("group_id"), 10, 64)
@@ -152,6 +154,7 @@ func TestPublicMonitorProgressWarmMajorityDoesNotWaitForSharedColdKind(t *testin
 			return backgroundMonitorResponse(remoteUsagePage{Page: 1, Pages: 1, Total: 1, Items: []remoteUsage{{ID: 8, GroupID: 8, CreatedAt: at.Format(time.RFC3339Nano)}}})
 		}
 		sharedUsage.Add(1)
+		sharedUsageOnce.Do(func() { close(sharedUsageStarted) })
 		return backgroundMonitorResponse(remoteUsagePage{Page: 1, Pages: 1, Items: []remoteUsage{}})
 	})}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -166,12 +169,13 @@ func TestPublicMonitorProgressWarmMajorityDoesNotWaitForSharedColdKind(t *testin
 	}()
 	awaitSnapshotSignal(t, blocked)
 	awaitSnapshotSignal(t, persisted)
+	awaitSnapshotSignal(t, sharedUsageStarted)
 	view, found := service.cachedPublicMonitorSnapshot(fmt.Sprintf("%d:90m", inputs.station.ID), inputs.scope, 0, time.Now())
 	if !found || !view.Groups[7].DataComplete || view.SummaryComplete || view.LastCompleteSummary != nil {
 		t.Fatal("cold group could not complete independently of a slow warm shared kind")
 	}
 	if scopedUsage.Load() != 1 || scopedErrors.Load() != 1 || sharedUsage.Load() != 1 || sharedErrors.Load() != 1 {
-		t.Fatal("warm/cold split duplicated history work")
+		t.Fatalf("warm/cold split duplicated history work: shared=%d/%d scoped=%d/%d", sharedUsage.Load(), sharedErrors.Load(), scopedUsage.Load(), scopedErrors.Load())
 	}
 	releaseOnce.Do(func() { close(release) })
 	select {
@@ -225,8 +229,10 @@ func TestPublicMonitorProgressSharedFailureSchedulesFallbackBeforeOtherKindEnds(
 	finished := make(chan error, 1)
 	go func() {
 		view, err := service.loadPublicGroupMonitor(ctx, inputs.station.ID, config, 0, &inputs, true)
-		if err == nil && !publicMonitorComplete(view) {
-			err = fmt.Errorf("successful fallback did not produce coherent final frame")
+		if err == nil {
+			if publicMonitorComplete(view) || view.SummaryComplete || !view.Groups[0].DataComplete || !view.Groups[1].DataComplete || view.Groups[2].DataComplete {
+				err = fmt.Errorf("bounded fallback did not preserve the selected groups or overclaimed a full frame")
+			}
 		}
 		finished <- err
 	}()
@@ -241,8 +247,8 @@ func TestPublicMonitorProgressSharedFailureSchedulesFallbackBeforeOtherKindEnds(
 	case <-ctx.Done():
 		t.Fatal("shared kind failure could not use independent fallback")
 	}
-	if sharedUsage.Load() != 1 || sharedErrors.Load() != 1 || scopedUsage.Load() != 8 || scopedErrors.Load() != 0 {
-		t.Fatalf("fallback repeated completed work: shared=%d/%d scoped=%d/%d", sharedUsage.Load(), sharedErrors.Load(), scopedUsage.Load(), scopedErrors.Load())
+	if sharedUsage.Load() != 1 || sharedErrors.Load() != 1 || scopedUsage.Load() != monitorRecoveryBatchSize || scopedErrors.Load() != 0 {
+		t.Fatalf("fallback exceeded its bounded rotation: shared=%d/%d scoped=%d/%d", sharedUsage.Load(), sharedErrors.Load(), scopedUsage.Load(), scopedErrors.Load())
 	}
 }
 

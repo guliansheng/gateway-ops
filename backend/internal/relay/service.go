@@ -124,8 +124,20 @@ type Service struct {
 	monitorBackgroundWorkers       sync.WaitGroup
 	monitorWindowMu                sync.Mutex
 	monitorWindows                 map[string]monitorWindowSnapshot
+	monitorStationShardMu          sync.Mutex
+	monitorStationShards           map[string]monitorStationDayShard
+	monitorStationShardCursors     map[string]*monitorStationShardCursor
 	monitorPageOnce                sync.Once
 	monitorPageSlots               chan struct{}
+	monitorStatisticsStore         monitorStatisticsStore
+	monitorStatisticsMu            sync.Mutex
+	monitorStatisticsRunning       map[uint]bool
+	monitorStatisticsCursors       map[string]string
+	monitorStatisticsGroups        map[string]int64
+	monitorStatisticsScoped        map[string]time.Time
+	monitorStatisticsPrunedAt      time.Time
+	monitorRecoveryMu              sync.Mutex
+	monitorRecoveryCursors         map[string]monitorRecoveryState
 	monitorSourceMu                sync.Mutex
 	monitorSourceCooldowns         map[string]time.Time
 	monitorBootstrapMu             sync.Mutex
