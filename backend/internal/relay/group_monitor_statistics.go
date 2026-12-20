@@ -467,6 +467,24 @@ func (s *Service) captureMonitorStatistics(ctx context.Context, groupID int64, k
 	_ = s.saveMonitorStatisticsInterval(ctx, capture, ids, kind, start, end, events)
 }
 
+// A shared job may need one probe plus one scoped read for every peer when
+// that probe cannot establish coverage. Size the attempt budget from the plan
+// so a station with more groups than the base batch can still finish one
+// coherent frame; the round wall and per-kind active budgets remain the hard
+// limits on actual work.
+func monitorStatisticsAttemptLimit(pending [2][]monitorStatisticsInterval) int {
+	limit := monitorStatisticsBatch
+	for _, jobs := range pending {
+		for _, job := range jobs {
+			limit++
+			if len(job.groups) > 1 {
+				limit += len(job.groups)
+			}
+		}
+	}
+	return limit
+}
+
 func monitorStatisticsJobKey(stationID uint, source string, job monitorStatisticsInterval) string {
 	day := job.day
 	if day.IsZero() {
@@ -741,8 +759,9 @@ func (s *Service) buildPublicMonitorStatistics(ctx context.Context, inputs publi
 	var collectionErr error
 	var lastDates [2]string
 	attempts := 0
+	attemptLimit := monitorStatisticsAttemptLimit(pending)
 	nextKind := monitorFetchUsage
-	for attempts < monitorStatisticsBatch && ctx.Err() == nil {
+	for attempts < attemptLimit && ctx.Err() == nil {
 		kind := nextKind
 		if len(pending[kind]) == 0 {
 			kind = 1 - kind

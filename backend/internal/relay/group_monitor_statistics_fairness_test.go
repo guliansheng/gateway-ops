@@ -112,12 +112,12 @@ func TestMonitorStatisticsRecoveryFinishesPeersBeforeProbingOlderDates(t *testin
 	if _, err := service.buildPublicMonitorStatistics(context.Background(), inputs, config, 0, now); err != nil {
 		t.Fatal(err)
 	}
-	if len(attempts) != monitorStatisticsBatch {
-		t.Fatalf("attempts=%d, want bounded batch %d", len(attempts), monitorStatisticsBatch)
+	if len(attempts) != 2*(groupCount+1) {
+		t.Fatalf("attempts=%d, want every planned peer after two shared probes (%d)", len(attempts), 2*(groupCount+1))
 	}
 	_, writes, _, _ := store.snapshot()
-	if len(writes) != monitorStatisticsBatch-2 {
-		t.Fatalf("completed writes=%d, want %d scoped peers after two shared probes", len(writes), monitorStatisticsBatch-2)
+	if len(writes) != 2*groupCount {
+		t.Fatalf("completed writes=%d, want %d scoped peers after two shared probes", len(writes), 2*groupCount)
 	}
 	var completed [2]map[int64]bool
 	completed[0], completed[1] = map[int64]bool{}, map[int64]bool{}
@@ -128,8 +128,8 @@ func TestMonitorStatisticsRecoveryFinishesPeersBeforeProbingOlderDates(t *testin
 		completed[write.kind][write.groups[0]] = true
 	}
 	for kind, groups := range completed {
-		if len(groups) != (monitorStatisticsBatch-2)/2 {
-			t.Fatalf("kind %d completed %d peers, want %d", kind, len(groups), (monitorStatisticsBatch-2)/2)
+		if len(groups) != groupCount {
+			t.Fatalf("kind %d completed %d peers, want %d", kind, len(groups), groupCount)
 		}
 	}
 	for index, attempt := range attempts {
@@ -140,6 +140,41 @@ func TestMonitorStatisticsRecoveryFinishesPeersBeforeProbingOlderDates(t *testin
 		if !strings.HasPrefix(attempt, wantKind+selectedDay.Format(time.DateOnly)+":") {
 			t.Fatalf("attempt %d=%s skipped peers or stopped alternating log kinds", index, attempt)
 		}
+	}
+}
+
+func TestMonitorStatisticsRoundCoversAllGroupsBeyondFixedBatch(t *testing.T) {
+	const groupCount = monitorStatisticsBatch + 8
+	service, inputs, _ := backgroundMonitorFixture(t, groupCount)
+	store := &monitorStatisticsMemoryStore{}
+	service.monitorStatisticsStore = store
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	config, _ := monitorWindowConfigFor("90m")
+	requests := 0
+	service.client = &http.Client{Transport: snapshotTestTransport(func(request *http.Request) (*http.Response, error) {
+		requests++
+		if request.URL.Query().Get("group_id") == "" {
+			// Unattributed shared output forces the per-group fallback, as the
+			// production high-volume station does when the probe hits its limit.
+			return backgroundMonitorResponse(map[string]any{"items": []map[string]any{{
+				"id": 1, "created_at": now.Add(-time.Minute).Format(time.RFC3339Nano),
+			}}, "total": 1, "pages": 1})
+		}
+		return backgroundMonitorResponse(map[string]any{"items": []any{}, "total": 0, "pages": 1})
+	})}
+	view, err := service.buildPublicMonitorStatistics(context.Background(), inputs, config, 0, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests != 2*(groupCount+1) {
+		t.Fatalf("requests=%d, want two shared probes and one scoped read per peer (%d)", requests, 2*(groupCount+1))
+	}
+	if !publicMonitorComplete(view) || !view.SummaryComplete {
+		t.Fatalf("round left an incomplete frame for %d groups: stale=%t summary=%t", groupCount, view.Stale, view.SummaryComplete)
+	}
+	_, writes, _, _ := store.snapshot()
+	if len(writes) != 2*groupCount {
+		t.Fatalf("writes=%d, want %d scoped peer intervals", len(writes), 2*groupCount)
 	}
 }
 
