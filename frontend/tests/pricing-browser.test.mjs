@@ -26,9 +26,11 @@ const pricing = {
     item("prices-pending", "其他", { price_source: "unavailable", input_price: null, output_price: null, official_pricing: null }),
     item("paint-alias", "Google", { billing_mode: "per_request", price_source: "group_image_pricing", groups: ["生图分组"], image_price_1k: 0.03, image_price_2k: 0.04, image_price_4k: 0.06 }),
     item("paint-1k-only", "Google", { billing_mode: "per_request", price_source: "group_image_pricing", groups: ["生图分组"], image_price_1k: 0, image_price_2k: null, image_price_4k: null }),
+    item("deepseek-channel-match", "DeepSeek", { channel_id: 11, channel_name: "国模", groups: ["Z-优先分组"], input_price: 2e-6, output_price: 6e-6, official_pricing: { input_price: 2e-6, output_price: 6e-6 }, official_pricing_source: "channel_pricing", intervals: [{ min_tokens: 0, max_tokens: null, input_price: 2e-6, output_price: 6e-6 }] }),
+    item("deepseek-channel-match", "DeepSeek", { channel_id: 12, channel_name: "其他渠道", groups: ["A-后置分组"], input_price: 3e-6, output_price: 9e-6, official_pricing: { input_price: 3e-6, output_price: 9e-6 }, official_pricing_source: "channel_pricing", intervals: [{ min_tokens: 0, max_tokens: null, input_price: 3e-6, output_price: 9e-6 }] }),
     item("hidden-request-price", "其他", { billing_mode: "per_request", per_request_price: 10 }),
   ],
-  summary: { models: 8, companies: 5, channels: 1, companies_list: [], platforms: [], billing_modes: ["token", "per_request"] },
+  summary: { models: 10, companies: 5, channels: 1, companies_list: [], platforms: [], billing_modes: ["token", "per_request"] },
 }
 const errors = []
 let browser
@@ -129,6 +131,33 @@ try {
   assert.equal(await page.getByText("部分分组价格暂未读取完整", { exact: true }).count(), 0, "background collection must not add a warning strip")
   assert.equal(await page.getByText(pricing.warnings[0], { exact: true }).count(), 0)
   await page.getByRole("button", { name: "重置", exact: true }).click()
+  const channelTable = modelTable("deepseek-channel-match")
+  const channelArticle = page.locator("article").filter({ has: page.getByRole("heading", { name: "deepseek-channel-match", exact: true }) })
+  const pickGroup = (name) => page.getByRole("complementary", { name: "价格筛选" }).getByRole("button", { name: new RegExp(name) }).click()
+  const openChannelRules = async () => {
+    const details = channelArticle.locator("details")
+    if (!(await details.evaluate((el) => el.open))) await details.locator("summary").click()
+  }
+  await pickGroup("Z-优先分组")
+  assert.equal(await page.getByRole("heading", { name: "deepseek-channel-match", exact: true }).count(), 1)
+  let channelRows = await channelTable.getByRole("row").allTextContents()
+  assert.ok(channelRows.some((text) => text.includes("国模")), "selected group keeps its own channel reference price")
+  assert.ok(channelRows.every((text) => !text.includes("其他渠道")), "selected group hides channels that only price other groups")
+  await openChannelRules()
+  assert.equal(await channelArticle.getByRole("region", { name: "国模定价规则" }).count(), 1)
+  assert.equal(await channelArticle.getByRole("region", { name: "其他渠道定价规则" }).count(), 0)
+  await page.getByRole("button", { name: "重置", exact: true }).click()
+  await pickGroup("A-后置分组")
+  channelRows = await channelTable.getByRole("row").allTextContents()
+  assert.ok(channelRows.some((text) => text.includes("其他渠道")), "selected group keeps its own channel reference price")
+  assert.ok(channelRows.every((text) => !text.includes("国模")), "selected group hides channels that only price other groups")
+  await openChannelRules()
+  assert.equal(await channelArticle.getByRole("region", { name: "其他渠道定价规则" }).count(), 1)
+  assert.equal(await channelArticle.getByRole("region", { name: "国模定价规则" }).count(), 0)
+  await page.getByRole("button", { name: "重置", exact: true }).click()
+  channelRows = await channelTable.getByRole("row").allTextContents()
+  assert.ok(channelRows.some((text) => text.includes("国模")) && channelRows.some((text) => text.includes("其他渠道")), "all groups show every channel reference price")
+  console.log("PASS: channel reference prices and rules follow the selected public group")
   if (process.env.BROWSER_ARTIFACT_DIR) await page.screenshot({ path: `${process.env.BROWSER_ARTIFACT_DIR}/model-pricing-desktop.png`, fullPage: true })
   for (const width of [1280, 390, 320]) {
     await page.setViewportSize({ width, height: 844 })

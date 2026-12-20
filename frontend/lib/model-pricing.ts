@@ -55,6 +55,11 @@ export function publicPricingItems(data: PublicModelPricingView): PublicModelPri
   })
 }
 
+export function pricingItemsForGroups(items: PublicModelPricingItem[], groups: PublicPricingGroup[]): PublicModelPricingItem[] {
+  const names = new Set(groups.map((group) => group.name))
+  return items.filter((item) => item.groups?.some((name) => names.has(name)))
+}
+
 export function pricingReferences(items: PublicModelPricingItem[]): PublicModelPricingItem[] {
   const eligible = items.filter((item) => item.price_source !== "group_image_pricing")
   const references = eligible.filter((item) => hasPricing(item.official_pricing))

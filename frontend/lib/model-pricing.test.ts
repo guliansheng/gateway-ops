@@ -3,7 +3,7 @@ import { test } from "node:test"
 import type { PublicModelPricingItem, PublicModelPricingView } from "./api-types"
 // Node's native TypeScript runner requires the extension; the app tsconfig forbids TS extensions.
 // @ts-expect-error -- this test runs directly without emitting JavaScript.
-import { formatModelPrice, pricingColumns, pricingKind, pricingReferences, pricingValue, publicPricingGroups, publicPricingItems, referenceLabel } from "./model-pricing.ts"
+import { formatModelPrice, pricingColumns, pricingItemsForGroups, pricingKind, pricingReferences, pricingValue, publicPricingGroups, publicPricingItems, referenceLabel } from "./model-pricing.ts"
 
 function item(overrides: Partial<PublicModelPricingItem> = {}): PublicModelPricingItem {
   return {
@@ -88,4 +88,13 @@ test("different channels retain their own original prices and source labels", ()
   assert.equal(pricingReferences([first, first]).length, 1)
   assert.equal(pricingReferences([item()]).length, 1)
   assert.equal(referenceLabel(item()), "原价待确认")
+})
+
+test("channel reference prices follow the selected public groups", () => {
+  const first = item({ channel_id: 1, channel_name: "国模", groups: ["Z-优先"], official_pricing: { input_price: 1.5e-6 }, official_pricing_source: "channel_pricing" })
+  const second = item({ channel_id: 2, channel_name: "其他渠道", groups: ["A-同序较大ID"], official_pricing: { input_price: 3e-6 }, official_pricing_source: "channel_pricing" })
+  const groups = publicPricingGroups(view([]))
+  assert.deepEqual(pricingReferences(pricingItemsForGroups([first, second], [groups[0]])).map((entry) => entry.channel_name), ["国模"])
+  assert.deepEqual(pricingReferences(pricingItemsForGroups([first, second], [groups[2]])).map((entry) => entry.channel_name), ["其他渠道"])
+  assert.deepEqual(pricingReferences(pricingItemsForGroups([first, second], groups)).map((entry) => entry.channel_name), ["国模", "其他渠道"])
 })
