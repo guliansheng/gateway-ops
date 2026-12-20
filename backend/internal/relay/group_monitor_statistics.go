@@ -33,8 +33,8 @@ const (
 	monitorStatisticsRecheck        = 6 * time.Hour
 	monitorStatisticsRecentCheck    = 30 * time.Minute
 	monitorStatisticsBatch          = 32
-	monitorStatisticsSharedPages    = 8
-	monitorStatisticsSharedTimeout  = 30 * time.Second
+	monitorStatisticsSharedPages    = 16
+	monitorStatisticsSharedTimeout  = 60 * time.Second
 )
 
 type monitorMetricCaptureKey struct{}
@@ -528,7 +528,18 @@ func (s *Service) rememberMonitorStatisticsScoped(stationID uint, source string,
 		}
 		delete(s.monitorStatisticsScoped, oldestKey)
 	}
-	s.monitorStatisticsScoped[monitorStatisticsJobKey(stationID, source, job)] = now.Add(time.Hour)
+	s.monitorStatisticsScoped[monitorStatisticsJobKey(stationID, source, job)] = now.Add(monitorStatisticsScopedSuppression(job))
+}
+
+// A shared probe that failed on a short moving tail can be retried soon: its
+// volume is small and a slow shared gate must not force an hour of per-group
+// reads that cannot finish inside the round wall. Long historical windows keep
+// the longer suppression because probing them again is expensive.
+func monitorStatisticsScopedSuppression(job monitorStatisticsInterval) time.Duration {
+	if !job.end.IsZero() && job.end.Sub(job.start) <= 2*time.Hour {
+		return 5 * time.Minute
+	}
+	return time.Hour
 }
 
 func (s *Service) monitorStatisticsGroupJob(stationID uint, source string, job monitorStatisticsInterval) monitorStatisticsInterval {

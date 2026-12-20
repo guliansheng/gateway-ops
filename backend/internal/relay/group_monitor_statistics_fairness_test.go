@@ -53,6 +53,28 @@ func TestMonitorStatisticsSchedulingKeySurvivesMovingBoundaries(t *testing.T) {
 	}
 }
 
+func TestMonitorStatisticsShortWindowSuppressionRetriesSooner(t *testing.T) {
+	day := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	short := monitorStatisticsInterval{day: day, start: day.Add(8 * time.Hour), end: day.Add(9*time.Hour + 30*time.Minute), kind: monitorFetchUsage, groups: []int64{1, 2}}
+	long := monitorStatisticsInterval{day: day.AddDate(0, 0, 1), start: day.AddDate(0, 0, 1), end: day.AddDate(0, 0, 2), kind: monitorFetchUsage, groups: []int64{1, 2}}
+	service := &Service{}
+	now := day.Add(10 * time.Hour)
+	service.rememberMonitorStatisticsScoped(3, "source-a", short, now)
+	if !service.monitorStatisticsScopedJob(3, "source-a", short, now.Add(4*time.Minute)) {
+		t.Fatal("short moving-tail suppression expired before the retry interval")
+	}
+	if service.monitorStatisticsScopedJob(3, "source-a", short, now.Add(5*time.Minute)) {
+		t.Fatal("short moving-tail suppression outlived its retry interval")
+	}
+	service.rememberMonitorStatisticsScoped(3, "source-a", long, now)
+	if !service.monitorStatisticsScopedJob(3, "source-a", long, now.Add(59*time.Minute)) {
+		t.Fatal("long historical suppression expired early")
+	}
+	if service.monitorStatisticsScopedJob(3, "source-a", long, now.Add(time.Hour)) {
+		t.Fatal("long historical suppression did not expire")
+	}
+}
+
 func TestMonitorStatisticsPlanGroupsColdAndCoveredPrefixesOnSameDay(t *testing.T) {
 	day := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
 	start, end := day.Add(2*time.Hour), day.Add(12*time.Hour)
