@@ -33,7 +33,7 @@ function SnapshotUpdateHint({ snapshot }: { snapshot: ChannelStatisticsSnapshot 
   }) : null
 
   return (
-    <span data-snapshot-updated-at className="ml-auto whitespace-nowrap text-[10px] font-normal leading-4 text-muted-foreground">
+    <span data-snapshot-updated-at className="ml-auto whitespace-nowrap text-xs font-normal leading-5 text-foreground">
       {formatted ? <time dateTime={updatedAt} className="font-mono tabular-nums">{formatted}</time> : <span>暂无已完成快照</span>}
     </span>
   )
