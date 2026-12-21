@@ -81,7 +81,7 @@ func TestPublicMonitorBackground90mUsesBoundedStatisticsProbeAndScopedFallback(t
 			stamp = date.Add(24*time.Hour - time.Duration(page)*time.Second)
 		}
 		return backgroundMonitorResponse(remoteUsagePage{
-			Page: page, Pages: monitorStatisticsSharedPages + 1, PageSize: monitorWindowPageSize, Total: monitorStatisticsSharedPages + 1,
+			Page: page, Pages: monitorStatisticsTailPages + 1, PageSize: monitorWindowPageSize, Total: monitorStatisticsTailPages + 1,
 			Items: []remoteUsage{{ID: int64(date.Unix())*100 + int64(page), GroupID: int64(page%2 + 1), RequestID: fmt.Sprintf("bounded-probe-%s-%d", date.Format(time.DateOnly), page), CreatedAt: stamp.Format(time.RFC3339Nano)}},
 		})
 	})}
@@ -90,7 +90,7 @@ func TestPublicMonitorBackground90mUsesBoundedStatisticsProbeAndScopedFallback(t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if maxSharedPage.Load() != monitorStatisticsSharedPages || sharedUsageReads.Load() < monitorStatisticsSharedPages || scopedUsageReads.Load() == 0 {
+	if maxSharedPage.Load() != monitorStatisticsTailPages || sharedUsageReads.Load() < monitorStatisticsTailPages || scopedUsageReads.Load() == 0 {
 		t.Fatalf("90m did not use bounded shared probe and per-group recovery: shared=%d maxPage=%d scoped=%d", sharedUsageReads.Load(), maxSharedPage.Load(), scopedUsageReads.Load())
 	}
 	if !publicMonitorComplete(view) || !view.SummaryComplete || view.Range != publicMonitorDefaultRange || len(view.Groups) != 2 {

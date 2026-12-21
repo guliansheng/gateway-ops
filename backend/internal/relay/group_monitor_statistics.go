@@ -35,6 +35,14 @@ const (
 	monitorStatisticsBatch          = 32
 	monitorStatisticsSharedPages    = 16
 	monitorStatisticsSharedTimeout  = 60 * time.Second
+	// A short moving tail is read in one shared pass. Its volume fits the
+	// round's per-kind budget; a small probe would keep failing on busy
+	// stations and fall back to per-group reads that cannot finish in the
+	// round wall. Long closed windows keep the small probe so a huge
+	// historical read fails fast.
+	monitorStatisticsTailPages   = 128
+	monitorStatisticsTailTimeout = 7 * time.Minute
+	monitorStatisticsTailSpan    = 2 * time.Hour
 )
 
 type monitorMetricCaptureKey struct{}
@@ -105,19 +113,35 @@ func monitorStatisticsPlan(rows []storage.RelayMonitorCoverage, ids []int64, sta
 	ordered := append([]storage.RelayMonitorCoverage(nil), rows...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Start < ordered[j].Start })
 	calendarDay := channelStatisticsIsMidnight(start) && channelStatisticsIsMidnight(end.In(start.Location())) && start.AddDate(0, 0, 1).Equal(end)
-	first := start.UTC().Truncate(24 * time.Hour)
-	if calendarDay {
-		first = start
+	// A short rolling tail is read in one pass even when it crosses UTC
+	// midnight. Splitting it into two date queries would spend the per-kind
+	// page budget twice and leave the tail incomplete for the rest of the
+	// round on a busy station.
+	type statisticsSpan struct {
+		day, start, until time.Time
 	}
-	for day := first; day.Before(end); day = day.AddDate(0, 0, 1) {
-		intervalStart := day
-		if start.After(intervalStart) {
-			intervalStart = start
+	var spans []statisticsSpan
+	if !calendarDay && end.Sub(start) <= monitorStatisticsTailSpan {
+		spans = append(spans, statisticsSpan{day: end.UTC().Truncate(24 * time.Hour), start: start, until: end})
+	} else {
+		first := start.UTC().Truncate(24 * time.Hour)
+		if calendarDay {
+			first = start
 		}
-		until := day.AddDate(0, 0, 1)
-		if until.After(end) {
-			until = end
+		for day := first; day.Before(end); day = day.AddDate(0, 0, 1) {
+			intervalStart := day
+			if start.After(intervalStart) {
+				intervalStart = start
+			}
+			until := day.AddDate(0, 0, 1)
+			if until.After(end) {
+				until = end
+			}
+			spans = append(spans, statisticsSpan{day: day, start: intervalStart, until: until})
 		}
+	}
+	for _, span := range spans {
+		day, intervalStart, until := span.day, span.start, span.until
 		for _, kind := range []monitorFetchKind{monitorFetchUsage, monitorFetchErrors} {
 			for _, id := range ids {
 				complete, collected := monitorStatisticsCoverage(ordered, id, kind, intervalStart.UnixNano(), until.UnixNano())
@@ -143,7 +167,7 @@ func monitorStatisticsPlan(rows []storage.RelayMonitorCoverage, ids []int64, sta
 						fetchStart = intervalStart
 					}
 				}
-				jobKey := fmt.Sprintf("%d:%d:%d:%t", kind, day.UnixNano(), until.UnixNano(), complete)
+				jobKey := fmt.Sprintf("%d:%d:%d:%t:%d", kind, day.UnixNano(), until.UnixNano(), complete, fetchStart.UnixNano())
 				if position, exists := positions[jobKey]; exists {
 					work[position].groups = append(work[position].groups, id)
 					work[position].starts[id] = fetchStart
@@ -536,10 +560,17 @@ func (s *Service) rememberMonitorStatisticsScoped(stationID uint, source string,
 // reads that cannot finish inside the round wall. Long historical windows keep
 // the longer suppression because probing them again is expensive.
 func monitorStatisticsScopedSuppression(job monitorStatisticsInterval) time.Duration {
-	if !job.end.IsZero() && job.end.Sub(job.start) <= 2*time.Hour {
+	if !job.end.IsZero() && job.end.Sub(job.start) <= monitorStatisticsTailSpan {
 		return 5 * time.Minute
 	}
 	return time.Hour
+}
+
+func monitorStatisticsSharedLimits(job monitorStatisticsInterval) (int, time.Duration) {
+	if !job.end.IsZero() && job.end.Sub(job.start) <= monitorStatisticsTailSpan {
+		return monitorStatisticsTailPages, monitorStatisticsTailTimeout
+	}
+	return monitorStatisticsSharedPages, monitorStatisticsSharedTimeout
 }
 
 func (s *Service) monitorStatisticsGroupJob(stationID uint, source string, job monitorStatisticsInterval) monitorStatisticsInterval {
@@ -580,8 +611,9 @@ func (s *Service) collectMonitorStatistics(ctx context.Context, capture monitorM
 	if len(ids) > 1 {
 		// Keep the shared probe bounded; completed shared reads are saved under
 		// the round context and the independent storage deadline.
-		fetchParent = context.WithValue(fetchParent, monitorPageLimitKey{}, monitorStatisticsSharedPages)
-		fetchCtx, stop = context.WithTimeout(fetchParent, monitorStatisticsSharedTimeout)
+		pages, timeout := monitorStatisticsSharedLimits(job)
+		fetchParent = context.WithValue(fetchParent, monitorPageLimitKey{}, pages)
+		fetchCtx, stop = context.WithTimeout(fetchParent, timeout)
 	} else {
 		// A scoped read may wait in the shared fair queue. Let the existing
 		// per-kind active budget and admission no-progress timeout decide when

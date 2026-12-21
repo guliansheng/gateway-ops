@@ -83,18 +83,30 @@ func TestMonitorStatisticsPlanGroupsColdAndCoveredPrefixesOnSameDay(t *testing.T
 		statisticsCoverageAt(2, monitorFetchUsage, start, day.Add(8*time.Hour), end),
 	}
 	plan := monitorStatisticsPlan(rows, []int64{1, 2, 3}, start, end, end)
-	usage := planForKind(t, plan, monitorFetchUsage)
-	if !reflect.DeepEqual(usage.groups, []int64{1, 2, 3}) || !usage.day.Equal(day) || !usage.start.Equal(start) || !usage.end.Equal(end) {
-		t.Fatalf("mixed-prefix plan lost cold peers or changed bounds: %+v", usage)
-	}
-	if len(plan) != 2 {
-		t.Fatalf("same-day peers split into %d jobs, want one per kind", len(plan))
-	}
 	wantStarts := map[int64]time.Time{1: day.Add(10*time.Hour - monitorWindowOverlap), 2: day.Add(8*time.Hour - monitorWindowOverlap), 3: start}
-	for id, want := range wantStarts {
-		if !usage.starts[id].Equal(want) {
-			t.Fatalf("group %d lost its own missing prefix: got %s want %s", id, usage.starts[id], want)
+	usageJobs := 0
+	for _, job := range plan {
+		if job.kind != monitorFetchUsage {
+			continue
 		}
+		if len(job.groups) != 1 {
+			t.Fatalf("peers with different missing prefixes shared one job: %+v", job)
+		}
+		id := job.groups[0]
+		if !job.starts[id].Equal(wantStarts[id]) || !job.start.Equal(wantStarts[id]) {
+			t.Fatalf("group %d lost its own missing prefix: start=%s map=%s want %s", id, job.start, job.starts[id], wantStarts[id])
+		}
+		if !job.day.Equal(day) || !job.end.Equal(end) {
+			t.Fatalf("group %d changed its interval identity: %+v", id, job)
+		}
+		usageJobs++
+	}
+	if usageJobs != 3 {
+		t.Fatalf("usage plan has %d jobs, want one per missing prefix", usageJobs)
+	}
+	errors := planForKind(t, plan, monitorFetchErrors)
+	if !reflect.DeepEqual(errors.groups, []int64{1, 2, 3}) || !errors.start.Equal(start) || !errors.end.Equal(end) {
+		t.Fatalf("peers without coverage did not share one cold job: %+v", errors)
 	}
 }
 

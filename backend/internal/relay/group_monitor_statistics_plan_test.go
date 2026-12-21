@@ -53,6 +53,26 @@ func TestMonitorStatisticsPlanKeepsShanghaiYesterdayAsOneNativeDatePerKind(t *te
 	}
 }
 
+func TestMonitorStatisticsPlanKeepsShortTailCrossingMidnightAsOneJob(t *testing.T) {
+	start := time.Date(2026, time.December, 20, 23, 50, 0, 0, time.UTC)
+	end := time.Date(2026, time.December, 21, 1, 20, 0, 0, time.UTC)
+	plan := monitorStatisticsPlan(nil, []int64{1, 2}, start, end, end)
+	if len(plan) != 2 {
+		t.Fatalf("plan has %d jobs, want one shared job per kind: %+v", len(plan), plan)
+	}
+	for _, job := range plan {
+		if !job.start.Equal(start) || !job.end.Equal(end) {
+			t.Errorf("kind %d interval=%s..%s, want the whole short tail %s..%s", job.kind, job.start, job.end, start, end)
+		}
+		if !reflect.DeepEqual(job.groups, []int64{1, 2}) {
+			t.Errorf("kind %d groups=%v, want one shared job for [1 2]", job.kind, job.groups)
+		}
+		if !job.day.Equal(time.Date(2026, time.December, 21, 0, 0, 0, 0, time.UTC)) {
+			t.Errorf("kind %d day=%s, want the UTC day containing the window end", job.kind, job.day)
+		}
+	}
+}
+
 func TestMonitorStatisticsPlanPreservesNewYorkDSTCalendarDays(t *testing.T) {
 	location, err := time.LoadLocation("America/New_York")
 	if err != nil {
