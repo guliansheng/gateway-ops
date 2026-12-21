@@ -354,15 +354,16 @@ function profit(business, id) { return business.getByTestId(`channel-profit-${id
 function kpi(page, label) { return page.locator('[data-slot="card"]').filter({ has: page.getByText(label, { exact: true }) }).first() }
 function channelCard(page, name) { return page.locator('[data-slot="card"]').filter({ has: page.getByText(name, { exact: true }) }).last() }
 async function assertSnapshotUpdateHint(page, updatedAt) {
-  const trigger = page.getByRole("button", { name: "查看当前快照更新时间", exact: true })
-  assert.equal(await trigger.count(), 1, "only the profit KPI has a snapshot hint")
-  assert.ok(await trigger.evaluate((button) => button.parentElement.querySelector("span")?.textContent.endsWith("收益")), "the hint is beside the profit label")
-  await trigger.click()
-  await settle(page)
-  const tooltip = page.locator('[data-slot="tooltip-content"]').filter({ hasText: "当前快照更新时间" })
-  await tooltip.waitFor({ state: "visible" })
+  const hint = page.locator("[data-snapshot-updated-at]")
+  assert.equal(await hint.count(), 1, "only the profit KPI shows a snapshot update time")
+  const card = kpi(page, "今日收益")
+  assert.equal(await card.locator("[data-snapshot-updated-at]").count(), 1, "the update time belongs to the profit KPI")
+  assert.equal(await card.getByRole("button", { name: "查看当前快照更新时间" }).count(), 0, "update time is not hidden behind a hover trigger")
+  assert.ok(await hint.isVisible(), "update time is visible without hovering")
+  assert.equal(await page.locator('[data-slot="tooltip-content"]').filter({ hasText: "当前快照更新时间" }).count(), 0, "no hover-only snapshot tooltip exists")
+  assert.ok(await hint.evaluate((node) => node.previousElementSibling?.textContent?.endsWith("收益")), "the update time sits to the right of the profit label")
   if (updatedAt) {
-    const timestamp = tooltip.locator("time").first()
+    const timestamp = hint.locator("time").first()
     assert.equal(await timestamp.getAttribute("datetime"), updatedAt, "hint keeps the original displayed snapshot timestamp")
     const expected = await page.evaluate((iso) => new Date(iso).toLocaleString("zh-CN", {
       year: "numeric", month: "2-digit", day: "2-digit",
@@ -370,13 +371,9 @@ async function assertSnapshotUpdateHint(page, updatedAt) {
     }), updatedAt)
     assert.equal(await timestamp.innerText(), expected, "hint uses local date and time down to seconds")
   } else {
-    assert.match(await tooltip.innerText(), /暂无已完成快照/)
-    assert.equal(await tooltip.locator("time").count(), 0, "cold/invalid data never invents an update time")
+    assert.match(await hint.innerText(), /暂无已完成快照/)
+    assert.equal(await hint.locator("time").count(), 0, "cold/invalid data never invents an update time")
   }
-  await page.keyboard.press("Escape")
-  await page.mouse.move(0, 0)
-  await trigger.evaluate((button) => button.blur())
-  await settle(page)
 }
 function row(business, id) { return business.locator(`li[data-channel-id="${id}"]`) }
 async function rowIDs(business) {
@@ -1146,16 +1143,11 @@ try {
   await assertSnapshotUpdateHint(saved.page, originalProvenance.updated_at)
   for (const width of [320, 360, 390]) {
     await saved.page.setViewportSize({ width, height: 844 })
-    const trigger = saved.page.getByRole("button", { name: "查看当前快照更新时间", exact: true })
-    await trigger.click()
-    await settle(saved.page)
-    const tooltip = saved.page.locator('[data-slot="tooltip-content"]').filter({ hasText: "当前快照更新时间" })
-    const box = await tooltip.boundingBox()
-    assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1, `${width}px snapshot tooltip stays within the viewport`)
+    const hint = saved.page.locator("[data-snapshot-updated-at]")
+    assert.ok(await hint.isVisible(), `${width}px snapshot update time is visible without hover`)
+    const box = await hint.boundingBox()
+    assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1, `${width}px snapshot update time stays within the viewport`)
     assert.ok(await saved.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${width}px snapshot hint does not overflow the page`)
-    await saved.page.keyboard.press("Escape")
-    await saved.page.mouse.move(0, 0)
-    await trigger.evaluate((button) => button.blur())
     await settle(saved.page)
   }
   await saved.page.setViewportSize({ width: 1440, height: 1000 })

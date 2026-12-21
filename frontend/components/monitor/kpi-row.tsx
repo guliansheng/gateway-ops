@@ -33,20 +33,9 @@ function SnapshotUpdateHint({ snapshot }: { snapshot: ChannelStatisticsSnapshot 
   }) : null
 
   return (
-    <Tooltip delayDuration={150}>
-      <TooltipTrigger asChild>
-        <button type="button" className="-my-1 inline-flex size-6 shrink-0 items-center justify-center rounded-sm outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring" aria-label="查看当前快照更新时间">
-          <Info className="size-3.5" aria-hidden="true" />
-        </button>
-      </TooltipTrigger>
-      <TooltipContent side="bottom" align="start" sideOffset={8} className="max-w-[calc(100vw-24px)] border border-border bg-popover p-3 text-popover-foreground shadow-lg">
-        <div className="space-y-1">
-          <div className="font-medium">当前快照更新时间</div>
-          {formatted ? <time dateTime={updatedAt} className="font-mono tabular-nums">{formatted}</time> : <div className="text-muted-foreground">暂无已完成快照</div>}
-          {formatted ? <div className="text-muted-foreground">按本地时区显示，与当前显示的收益金额对应。</div> : null}
-        </div>
-      </TooltipContent>
-    </Tooltip>
+    <span data-snapshot-updated-at className="ml-auto whitespace-nowrap text-[10px] font-normal leading-4 text-muted-foreground">
+      {formatted ? <time dateTime={updatedAt} className="font-mono tabular-nums">{formatted}</time> : <span>暂无已完成快照</span>}
+    </span>
   )
 }
 
@@ -317,7 +306,7 @@ export function KpiRow({ range = "today", variant = "overview" }: { range?: Rela
             className="flex flex-row items-start justify-between gap-0 border border-border p-4 shadow-none"
           >
             <div className="flex min-w-0 flex-col">
-              <div className="flex items-center gap-1 text-xs text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-x-1 gap-y-0.5 text-xs text-muted-foreground">
                 <span>{k.label}</span>
                 {k.labelHint}
               </div>
